@@ -532,7 +532,18 @@ async fn exchange(
     if !origin_allowed(&app, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if client(&app, &input.client_id).is_none() {
+    let legacy_refresh = input.grant_type == "refresh_token"
+        && input
+            .client_id
+            .strip_prefix("client_")
+            .is_some_and(|suffix| {
+                suffix.len() == 43
+                    && suffix
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+            });
+    // Imported refresh grants already bind a verified public client to its token hash.
+    if !legacy_refresh && client(&app, &input.client_id).is_none() {
         return failure("invalid_client");
     }
     let client_id = hash(&input.client_id);
@@ -592,9 +603,15 @@ async fn exchange(
         grant.scope.name(),
         hash(&grant.resource)
     );
-    match app.receiver.sign("gh-oauth1", &value, ACCESS) {
+    let lifetime = ACCESS.min(Duration::from_secs(
+        grant.expires.saturating_sub(crate::commerce::now()),
+    ));
+    if lifetime.is_zero() {
+        return failure("invalid_grant");
+    }
+    match app.receiver.sign("gh-oauth1", &value, lifetime) {
         Ok(token) => Json(
-            json!({"access_token":token,"token_type":"Bearer","expires_in":ACCESS.as_secs(),
+            json!({"access_token":token,"token_type":"Bearer","expires_in":lifetime.as_secs(),
             "refresh_token":refresh,"scope":grant.scope.name()}),
         )
         .into_response(),
