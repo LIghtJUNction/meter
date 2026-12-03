@@ -1,6 +1,7 @@
 mod accounts;
 mod auth;
 mod commerce;
+mod core_wallet;
 mod http_client;
 mod manage;
 mod mcp_oauth;
@@ -85,6 +86,7 @@ struct Config {
     oauth: oauth::OAuthConfig,
     #[serde(default)]
     commerce: CommerceConfig,
+    lmm_wallet: Option<core_wallet::Config>,
 }
 
 struct App {
@@ -96,6 +98,7 @@ struct App {
     meter_key: ring::hmac::Key,
     meter_proof: ring::hmac::Tag,
     commerce: Option<Commerce>,
+    lmm_wallet: Option<core_wallet::Wallet>,
     state_dir: File,
     _lease: File,
     traffic: Mutex<TrafficLedger>,
@@ -195,6 +198,23 @@ impl App {
             b"meter internal credential verification",
         );
         let meter_proof = ring::hmac::sign(&usage_key, key.as_bytes());
+        let lmm_wallet = if let Some(wallet) = &settings.lmm_wallet {
+            if settings.commerce.enabled {
+                return Err(
+                    "LMM relay billing and Meter traffic purchases cannot both be enabled".into(),
+                );
+            }
+            let credential = token(&wallet.token_env)?;
+            if credential == key
+                || credential == token(&settings.session_key_env)?
+                || credential == token(&settings.receiver_key_env)?
+            {
+                return Err("LMM relay billing requires an independent credential".into());
+            }
+            Some(core_wallet::Wallet::open(wallet, credential)?)
+        } else {
+            None
+        };
         let commerce = Commerce::open(settings.commerce.clone(), &settings.state_dir)?;
         let traffic = TrafficLedger::open_for_store(&state_dir, settings.existing_ledger)?;
         Ok(Self {
@@ -206,6 +226,7 @@ impl App {
             meter_key: usage_key,
             meter_proof,
             commerce,
+            lmm_wallet,
             state_dir,
             _lease: lease,
             traffic: Mutex::new(traffic),
@@ -346,6 +367,13 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     } else {
         ""
     };
+    let mut html = format!(
+        "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a>{admin}</p>{announcement}{welcome}<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p><details><summary>旧版客户端</summary><form method=post action=/account/token><button>签发兼容令牌</button></form></details><form method=post action=/account/logout><button>Sign out</button></form>"
+    );
+    if app.lmm_wallet.is_some() {
+        html.push_str("<h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p>");
+        return page(&html).into_response();
+    }
     let Ok((period, end)) = app.period() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -360,8 +388,10 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let remaining = quota
         .remaining_bytes
         .map_or_else(|| "Unlimited".to_owned(), |n| n.to_string());
-    let mut html = format!(
-        "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a>{admin}</p>{announcement}{welcome}<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p><details><summary>旧版客户端</summary><form method=post action=/account/token><button>签发兼容令牌</button></form></details><form method=post action=/account/logout><button>Sign out</button></form><h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
+    use std::fmt::Write as _;
+    let _ = write!(
+        html,
+        "<h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
     );
     if let Some(billing) = &app.commerce {
         let can_purchase = app.can_purchase_traffic(subject);
@@ -672,6 +702,12 @@ async fn reserve(
     }
     if usage.bytes > 4 * 1024 * 1024 {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if let Some(wallet) = &app.lmm_wallet {
+        return wallet
+            .reserve(subject, usage.uploaded, usage.bytes)
+            .await
+            .into_response();
     }
     let subject = subject.to_owned();
     let outcome = tokio::task::spawn_blocking(move || {

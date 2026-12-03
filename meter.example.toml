@@ -19,3 +19,8 @@ redirect_uri = "https://mcp.example.com/oauth/callback/github"
 enabled = false
 environment = "test"
 # Fill in the existing provider configuration before enabling checkout.
+
+# Optional LMM API wallet billing. Keep Meter commerce disabled in this mode.
+# [lmm_wallet]
+# socket = "/run/lmm/private.sock"
+# token_env = "METER_LMM_RELAY_TOKEN"
