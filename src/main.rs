@@ -1,17 +1,19 @@
+mod accounts;
 mod auth;
 mod commerce;
 mod http_client;
+mod manage;
 mod oauth;
 mod portal;
 mod traffic;
 mod user_policy;
+mod username;
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env,
     error::Error as StdError,
     fs::{self, File, OpenOptions},
-    io::Read,
     net::SocketAddr,
     os::{
         fd::AsRawFd,
@@ -51,6 +53,8 @@ enum Problem {
     TrafficQuotaExceeded,
     TrafficGrantConflict,
     TrafficPeriodMismatch,
+    NameTaken,
+    RenameLimit,
 }
 
 impl std::fmt::Display for Problem {
@@ -74,6 +78,8 @@ struct Config {
     #[serde(default)]
     banned_github_ids: BTreeSet<u64>,
     #[serde(default)]
+    admin_github_ids: BTreeSet<u64>,
+    #[serde(default)]
     unlimited_github_ids: BTreeSet<u64>,
     oauth: oauth::OAuthConfig,
     #[serde(default)]
@@ -91,7 +97,7 @@ struct App {
     state_dir: File,
     _lease: File,
     traffic: Mutex<TrafficLedger>,
-    banned: BTreeSet<u64>,
+    directory: Mutex<accounts::Directory>,
 }
 
 fn token(setting: &str) -> Result<String> {
@@ -121,45 +127,6 @@ fn private_file(file: &File) -> Result<()> {
         );
     }
     Ok(())
-}
-
-#[derive(Deserialize)]
-struct LegacyAccounts {
-    accounts: BTreeMap<String, LegacyAccount>,
-}
-
-#[derive(Deserialize)]
-struct LegacyAccount {
-    subject: String,
-    #[serde(default)]
-    banned: bool,
-}
-
-fn legacy_bans(directory: &File) -> Result<BTreeSet<u64>> {
-    let path =
-        PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join("accounts.json");
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    private_file(&file)?;
-    const MAX_ACCOUNTS_BYTES: u64 = 16 * 1024 * 1024;
-    let mut bytes = Vec::new();
-    file.take(MAX_ACCOUNTS_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_ACCOUNTS_BYTES {
-        return Err("legacy accounts exceed the size limit".into());
-    }
-    let accounts: LegacyAccounts = serde_json::from_slice(&bytes)?;
-    let mut banned = BTreeSet::new();
-    for (key, account) in accounts.accounts {
-        if key != account.subject || !commerce::valid_subject(&key) {
-            return Err("legacy account key does not match a valid GitHub ID".into());
-        }
-        if account.banned {
-            banned.insert(key.parse()?);
-        }
-    }
-    Ok(banned)
 }
 
 impl App {
@@ -215,10 +182,7 @@ impl App {
             return Err("account state already has a writer".into());
         }
 
-        let mut banned = settings.banned_github_ids.clone();
-        if settings.existing_ledger {
-            banned.extend(legacy_bans(&state_dir)?);
-        }
+        let directory = accounts::Directory::open(&state_dir, settings.existing_ledger)?;
         let github = oauth::Github::new(settings.oauth.clone())?;
         let sessions = Credentials::load(&settings.session_key_env)?;
         let receiver = Credentials::load(&settings.receiver_key_env)?;
@@ -241,7 +205,7 @@ impl App {
             state_dir,
             _lease: lease,
             traffic: Mutex::new(traffic),
-            banned,
+            directory: Mutex::new(directory),
         })
     }
 
@@ -256,7 +220,19 @@ impl App {
 
     fn allowed(&self, subject: &str) -> bool {
         commerce::valid_subject(subject)
-            && subject.parse().is_ok_and(|id| !self.banned.contains(&id))
+            && subject
+                .parse()
+                .is_ok_and(|id| !self.settings.banned_github_ids.contains(&id))
+            && self
+                .directory
+                .lock()
+                .is_ok_and(|directory| directory.allowed(subject))
+    }
+
+    fn is_admin(&self, subject: &str) -> bool {
+        subject
+            .parse()
+            .is_ok_and(|id| self.settings.admin_github_ids.contains(&id))
     }
 
     fn verify_meter(&self, headers: &HeaderMap) -> bool {
@@ -330,9 +306,37 @@ fn page(body: &str) -> Html<String> {
 }
 
 async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let announcement = {
+        let Ok(directory) = app.directory.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        manage::message("服务器公告", directory.announcement())
+    };
     let Some(subject) = app.subject(&headers) else {
-        return page("<h1>Meter</h1><p><a href=/oauth/github>Sign in with GitHub</a></p>")
-            .into_response();
+        return page(&format!(
+            "<h1>Meter</h1>{announcement}<p><a href=/oauth/github>Sign in with GitHub</a></p>"
+        ))
+        .into_response();
+    };
+    let lookup = {
+        let app = app.clone();
+        let subject = subject.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut directory = app.directory.lock().map_err(|_| Problem::Storage)?;
+            directory.register(&subject).map_err(|_| Problem::Storage)?;
+            Ok::<_, Problem>(directory.account(&subject))
+        })
+        .await
+    };
+    let Ok(Ok(account)) = lookup else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let account_name = manage::escape(&account.name());
+    let welcome = manage::message("个人欢迎词", &account.announcement);
+    let admin = if app.is_admin(subject) {
+        r#" · <a href="/account/admin">用户管理</a>"#
+    } else {
+        ""
     };
     let Ok((period, end)) = app.period() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -349,7 +353,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         .remaining_bytes
         .map_or_else(|| "Unlimited".to_owned(), |n| n.to_string());
     let mut html = format!(
-        "<h1>Account github-{subject}</h1><form method=post action=/account/token><button>Get MCP token</button></form><form method=post action=/account/logout><button>Sign out</button></form><h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
+        "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a>{admin}</p>{announcement}{welcome}<form method=post action=/account/token><button>Get MCP token</button></form><form method=post action=/account/logout><button>Sign out</button></form><h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
     );
     if let Some(billing) = &app.commerce {
         let subject = subject.to_owned();
@@ -404,7 +408,11 @@ async fn issue(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Ok(token) = app.receiver.issue_github_token(subject) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    page(&format!("<h1>MCP token</h1><p>Use your account name github-{subject} and this token. The token expires in 30 days.</p><textarea readonly rows=4 cols=60>{token}</textarea><p><a href=/account>Back</a></p>")).into_response()
+    let Ok(directory) = app.directory.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let name = manage::escape(&directory.account(subject).name());
+    page(&format!("<h1>MCP 令牌</h1><p>连接用户名：<code>{name}</code>。令牌 30 天内有效。</p><textarea readonly rows=4 cols=60>{token}</textarea><p><a href=/account>返回账号</a></p>")).into_response()
 }
 
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -556,6 +564,8 @@ async fn webhook(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -
 struct Usage {
     uploaded: bool,
     bytes: u64,
+    #[serde(default)]
+    username: Option<String>,
 }
 
 async fn reserve(
@@ -572,6 +582,22 @@ async fn reserve(
     let Some(subject) = account.strip_prefix("github-").filter(|s| app.allowed(s)) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if let Some(username) = &usage.username {
+        if usage.bytes != 0 {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let Ok(directory) = app.directory.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        return if directory.matches_name(subject, username) {
+            StatusCode::NO_CONTENT.into_response()
+        } else {
+            StatusCode::FORBIDDEN.into_response()
+        };
+    }
+    if usage.bytes == 0 {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if usage.bytes > 4 * 1024 * 1024 {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -633,6 +659,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/account/traffic", get(account))
         .route("/account/token", post(issue))
         .route("/account/logout", post(logout))
+        .merge(manage::routes())
         .route(oauth::LOGIN_PATH, get(oauth))
         .route(oauth::CALLBACK_PATH, get(oauth))
         .route("/account/traffic/orders", post(purchase))

@@ -1,0 +1,289 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::PathBuf,
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{Problem, Result, commerce, private_file, random, username};
+
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ALIASES: usize = 64;
+const MAX_NOTICE_CHARS: usize = 2048;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct Accounts {
+    #[serde(default)]
+    announcement: String,
+    accounts: BTreeMap<String, Account>,
+    #[serde(flatten)]
+    previous_fields: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(super) struct Account {
+    subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) handle: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        rename = "handle_aliases"
+    )]
+    aliases: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    username_renames: Option<Renames>,
+    #[serde(default)]
+    pub(super) banned: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(super) announcement: String,
+    #[serde(flatten)]
+    previous_fields: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Renames {
+    period: String,
+    count: u32,
+}
+
+pub(super) struct Directory {
+    root: PathBuf,
+    db: Accounts,
+    failed: bool,
+}
+
+impl Account {
+    pub(super) fn name(&self) -> String {
+        self.handle
+            .clone()
+            .unwrap_or_else(|| format!("github-{}", self.subject))
+    }
+}
+
+impl Directory {
+    pub(super) fn open(directory: &File, established: bool) -> Result<Self> {
+        let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let db: Accounts = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(root.join("accounts.json"))
+        {
+            Ok(file) => {
+                private_file(&file)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_BYTES {
+                    return Err("account directory exceeds the size limit".into());
+                }
+                serde_json::from_slice(&bytes)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !established => {
+                Accounts::default()
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut names = BTreeMap::new();
+        for (id, account) in &db.accounts {
+            if id != &account.subject || !commerce::valid_subject(id) {
+                return Err("invalid account identity".into());
+            }
+            for alias in account.handle.iter().chain(account.aliases.iter()) {
+                if !valid_saved_name(alias, id)
+                    || names
+                        .insert(alias.to_ascii_lowercase(), id)
+                        .is_some_and(|owner| owner != id)
+                {
+                    return Err("invalid or conflicting stored account name".into());
+                }
+            }
+        }
+        Ok(Self {
+            root,
+            db,
+            failed: false,
+        })
+    }
+
+    pub(super) fn allowed(&self, subject: &str) -> bool {
+        !self.failed
+            && !self
+                .db
+                .accounts
+                .get(subject)
+                .is_some_and(|account| account.banned)
+    }
+
+    pub(super) fn matches_name(&self, subject: &str, name: &str) -> bool {
+        if !self.allowed(subject) {
+            return false;
+        }
+        name.eq_ignore_ascii_case(&format!("github-{subject}"))
+            || name.eq_ignore_ascii_case(&format!("gh-{subject}"))
+            || self.db.accounts.get(subject).is_some_and(|a| {
+                a.handle
+                    .iter()
+                    .chain(a.aliases.iter())
+                    .any(|alias| alias.eq_ignore_ascii_case(name))
+            })
+    }
+
+    pub(super) fn account(&self, subject: &str) -> Account {
+        self.db
+            .accounts
+            .get(subject)
+            .cloned()
+            .unwrap_or_else(|| Account {
+                subject: subject.to_owned(),
+                previous_fields: BTreeMap::from([
+                    ("username".into(), Value::String(format!("gh-{subject}"))),
+                    (
+                        "github_login".into(),
+                        Value::String(format!("github-{subject}")),
+                    ),
+                    ("keys".into(), Value::Array(Vec::new())),
+                ]),
+                ..Account::default()
+            })
+    }
+
+    pub(super) fn accounts(&self) -> &BTreeMap<String, Account> {
+        &self.db.accounts
+    }
+
+    pub(super) fn announcement(&self) -> &str {
+        &self.db.announcement
+    }
+
+    pub(super) fn register(&mut self, subject: &str) -> Result<()> {
+        if self.db.accounts.contains_key(subject) {
+            return Ok(());
+        }
+        let mut next = self.db.clone();
+        next.accounts
+            .insert(subject.to_owned(), self.account(subject));
+        self.save(next)
+    }
+
+    pub(super) fn rename(
+        &mut self,
+        subject: &str,
+        name: &str,
+        period: &str,
+    ) -> std::result::Result<(), Problem> {
+        let name = username::normalize(name.trim()).map_err(|_| Problem::Invalid)?;
+        let mut account = self.account(subject);
+        if account.handle.as_deref() == Some(name.as_str()) {
+            return Ok(());
+        }
+        if self.db.accounts.iter().any(|(owner, other)| {
+            owner != subject
+                && other
+                    .handle
+                    .iter()
+                    .chain(other.aliases.iter())
+                    .any(|alias| alias.eq_ignore_ascii_case(&name))
+        }) {
+            return Err(Problem::NameTaken);
+        }
+        if account.handle.is_some() {
+            if account
+                .username_renames
+                .as_ref()
+                .is_some_and(|r| r.period.as_str() >= period && r.count >= 1)
+            {
+                return Err(Problem::RenameLimit);
+            }
+            if account.aliases.len() >= MAX_ALIASES && !account.aliases.contains(&name) {
+                return Err(Problem::Limit);
+            }
+            account.username_renames = Some(Renames {
+                period: period.to_owned(),
+                count: 1,
+            });
+        }
+        account.aliases.remove(&name);
+        if let Some(previous) = account.handle.replace(name) {
+            account.aliases.insert(previous);
+        }
+        account.previous_fields.remove("generated_handle");
+        let mut next = self.db.clone();
+        next.accounts.insert(subject.to_owned(), account);
+        self.save(next).map_err(|_| Problem::Storage)
+    }
+
+    pub(super) fn welcome(
+        &mut self,
+        subject: &str,
+        text: &str,
+    ) -> std::result::Result<(), Problem> {
+        let mut next = self.db.clone();
+        let mut account = self.account(subject);
+        account.announcement = notice(text)?;
+        next.accounts.insert(subject.to_owned(), account);
+        self.save(next).map_err(|_| Problem::Storage)
+    }
+
+    pub(super) fn server_notice(&mut self, text: &str) -> std::result::Result<(), Problem> {
+        let mut next = self.db.clone();
+        next.announcement = notice(text)?;
+        self.save(next).map_err(|_| Problem::Storage)
+    }
+
+    pub(super) fn ban(&mut self, subject: &str, banned: bool) -> std::result::Result<(), Problem> {
+        let mut next = self.db.clone();
+        let account = next.accounts.get_mut(subject).ok_or(Problem::Invalid)?;
+        account.banned = banned;
+        self.save(next).map_err(|_| Problem::Storage)
+    }
+
+    fn save(&mut self, next: Accounts) -> Result<()> {
+        if self.failed {
+            return Err("account directory failed to persist".into());
+        }
+        let bytes = serde_json::to_vec(&next)?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("account directory exceeds the size limit".into());
+        }
+        let temporary = self.root.join(format!(".accounts-{}.tmp", random()?));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temporary, self.root.join("accounts.json"))?;
+            File::open(&self.root)?.sync_all()
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(temporary);
+            self.failed = true;
+            return Err(error.into());
+        }
+        self.db = next;
+        Ok(())
+    }
+}
+
+fn valid_saved_name(raw: &str, subject: &str) -> bool {
+    raw == format!("gh-{subject}")
+        || raw == format!("github-{subject}")
+        || username::normalize(raw).is_ok()
+}
+
+fn notice(text: &str) -> std::result::Result<String, Problem> {
+    if text.chars().count() > MAX_NOTICE_CHARS
+        || text
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+    {
+        return Err(Problem::Invalid);
+    }
+    Ok(text.trim().to_owned())
+}

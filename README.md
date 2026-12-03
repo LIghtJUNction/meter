@@ -8,6 +8,12 @@ Build with `cargo build --locked`. Copy `meter.example.toml`, configure the HTTP
 
 Run `target/debug/meter /path/to/meter.toml`. The reverse proxy should forward the public Host and route `/account`, `/account/*`, `/oauth/github`, and `/oauth/callback/github` to Meter. Send the configured Waffo webhook URL to `/payments/waffo/webhook`. Keep `/internal/reserve` accessible only from the receiver.
 
+## Account administration
+
+Users can set a connection name and a private welcome message at `/account/settings`. Meter preserves migrated names, previous aliases, and monthly rename history in the account directory. The receiver accepts the new name with the same account token. Accounting uses the durable GitHub ID.
+
+Set `admin_github_ids` to the operators’ numeric GitHub IDs. The `/account/admin` page manages user bans, remaining monthly quota, and the public server announcement.
+
 ## Payments and quota
 
 Meter binds checkout prices and inventory to its server configuration. The browser return page displays order state. Only a verified Waffo event can move an order to paid. The existing quota journal records credits by order ID and handles replay after a crash between crediting and updating the order status.
@@ -18,4 +24,4 @@ A receiver can reserve traffic through `POST /internal/reserve`. Send its GitHub
 
 The legacy traffic journal and Waffo order ledger retain their formats and file locks. Do not run the old portal and Meter as concurrent writers. Exercise the account and order migration on sanitized inputs, reconcile the existing paid and granted orders, and verify the Waffo sandbox flow and receiver metering before enabling production checkout.
 
-The released SSMCP v0.12.1 receiver does not call the Meter quota endpoint yet. Production traffic cutover requires that integration and a verified reader for the legacy account policy.
+Use an SSMCP receiver built with Meter support for quotas and Meter-managed publisher names. SSMCP v0.12.1 can still publish from client devices over the existing transport protocol.

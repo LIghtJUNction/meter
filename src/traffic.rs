@@ -498,7 +498,6 @@ impl TrafficLedger {
         )
     }
 
-    #[cfg(test)]
     pub(super) fn set_remaining(
         &mut self,
         directory: &File,

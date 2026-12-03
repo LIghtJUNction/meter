@@ -7,6 +7,7 @@ metering_key_env = "METER_INTERNAL_KEY"
 # Set to true when adopting an existing traffic.jsonl.
 existing_ledger = false
 unlimited_github_ids = []
+admin_github_ids = []
 banned_github_ids = []
 
 [oauth.github]
