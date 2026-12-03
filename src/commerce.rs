@@ -159,7 +159,6 @@ pub(crate) enum Error {
     Configuration,
     Invalid,
     SoldOut,
-    PendingOrder,
     NotFound,
     Conflict,
     Storage,

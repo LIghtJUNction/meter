@@ -97,10 +97,11 @@ fn duplicate_form_is_idempotent_and_subject_is_server_bound() {
         store.reserve(&c, "123", &nonce(1), 2, 110),
         Err(Error::Conflict)
     ));
-    assert!(matches!(
-        store.reserve(&c, "123", &nonce(2), 1, 110),
-        Err(Error::PendingOrder)
-    ));
+    assert_eq!(
+        store.reserve(&c, "123", &nonce(2), 2, 110).unwrap().id,
+        first.id
+    );
+    assert_eq!(store.available_gb("1970-01", 3).unwrap(), 2);
     assert!(matches!(
         store.owned("999", &first.id),
         Err(Error::NotFound)

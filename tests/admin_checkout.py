@@ -123,6 +123,11 @@ utc_offset_minutes = {offset}
                 assert "Reserved" in request("GET", detail, 123)[2]
                 assert request("GET", detail, 456)[0] == 404
                 assert request("POST", path, 123, order)[1]["Location"] == detail
+                duplicate = dict(order, nonce="9" * 32, quantity=2)
+                status, headers, _ = request("POST", path, 123, duplicate)
+                assert status == 303 and headers["Location"] == detail
+                _, _, pending = request("GET", "/account/traffic", 123)
+                assert detail in pending and "Create order" not in pending
                 ledger = json.loads((root / "state/commerce/orders.json").read_text())
                 assert len(ledger["orders"]) == 1
                 assert next(iter(ledger["orders"].values()))["subject"] == "123"

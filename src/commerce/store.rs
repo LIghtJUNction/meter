@@ -340,10 +340,6 @@ impl OrderStore {
             return Err(Error::Invalid);
         }
         let (period, end) = month(timestamp, config.utc_offset_minutes)?;
-        // Do not offer a payment link across the monthly boundary.
-        if end.saturating_sub(timestamp) < CHECKOUT_SECONDS + 60 {
-            return Err(Error::Expired);
-        }
         if let Some(order) = self
             .database
             .orders
@@ -355,13 +351,16 @@ impl OrderStore {
             }
             return Ok(order.clone());
         }
-        if self
-            .database
-            .orders
-            .values()
-            .any(|o| o.subject == subject && o.period == period && o.state == OrderState::Reserved)
+        if let Some(order) =
+            self.database.orders.values().find(|o| {
+                o.subject == subject && o.period == period && o.state == OrderState::Reserved
+            })
         {
-            return Err(Error::PendingOrder);
+            return Ok(order.clone());
+        }
+        // Do not offer a payment link across the monthly boundary.
+        if end.saturating_sub(timestamp) < CHECKOUT_SECONDS + 60 {
+            return Err(Error::Expired);
         }
         if self.database.orders.len() >= MAX_ORDERS {
             return Err(Error::TooManyOrders);

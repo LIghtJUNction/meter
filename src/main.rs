@@ -36,7 +36,7 @@ use axum::{
 };
 use commerce::{
     Commerce, CommerceConfig, Error,
-    store::{Order, Settlement},
+    store::{Order, OrderState, Settlement},
 };
 use serde::Deserialize;
 use traffic::TrafficLedger;
@@ -370,7 +370,15 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        if let Some((min, max)) = billing.config.quantity_range(stock)
+        if let Some(pending) = orders
+            .iter()
+            .find(|order| order.period == period && order.state == OrderState::Reserved)
+        {
+            html.push_str(&format!(
+                "<h2>待付款订单</h2><p>你已预留 {} GB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>",
+                pending.quantity_gb, pending.id
+            ));
+        } else if let Some((min, max)) = billing.config.quantity_range(stock)
             && can_purchase
             && end.saturating_sub(commerce::now()) >= commerce::CHECKOUT_SECONDS + 60
         {
@@ -500,23 +508,70 @@ async fn order_action(
         Ok(order) => order,
         Err(e) => return failure(e),
     };
+    let detail = format!("/account/traffic/orders/{}", order.id);
     match action {
         Some(false) => match billing.checkout(order, &app.settings.public_url).await {
-            Ok(url) => Redirect::to(&url).into_response(),
-            Err(e) => failure(e),
+            Ok(url) => checkout_link(&url, &detail),
+            Err(e) => order_failure(e, &detail),
         },
-        Some(true) => {
-            let url = format!("/account/traffic/orders/{}", order.id);
-            match billing.reconcile_cancelled(order).await {
-                Ok(()) => Redirect::to(&url).into_response(),
-                Err(e) => failure(e),
+        Some(true) => match billing.reconcile_cancelled(order).await {
+            Ok(()) => Redirect::to(&detail).into_response(),
+            Err(e) => order_failure(e, &detail),
+        },
+        None => order_page(&order, &detail),
+    }
+}
+
+fn checkout_link(url: &str, detail: &str) -> Response {
+    let url = manage::escape(url);
+    page(&format!(
+        r#"<h1>付款</h1><p><a href="{url}" rel="noreferrer">前往 Waffo 收银台</a></p><p><a href="{detail}">返回订单</a></p>"#
+    )).into_response()
+}
+
+fn order_failure(error: Error, detail: &str) -> Response {
+    let message = match error {
+        Error::Expired => "付款链接已过期。若已经付款，请等待到账；若已取消，可在订单页核对。",
+        Error::CancellationUnconfirmed => {
+            "支付平台还没有确认订单已取消。请在收银台取消后，再回到订单页核对。"
+        }
+        Error::Conflict => "订单状态已变化，请返回订单页查看。",
+        _ => "暂时无法打开收银台，订单仍可在订单页查看。",
+    };
+    let mut reply = page(&format!(
+        r#"<h1>订单暂未完成</h1><p>{message}</p><p><a href="{detail}">返回订单</a></p>"#
+    ))
+    .into_response();
+    *reply.status_mut() = failure(error).status();
+    reply
+}
+
+fn order_page(order: &Order, detail: &str) -> Response {
+    let base = commerce::amount(order.base_minor, order.currency_decimals);
+    let mut html = format!(
+        "<h1>订单</h1><p>{} GB，{} {}（税前），{:?}</p>",
+        order.quantity_gb, base, order.currency, order.state
+    );
+    if order.state == OrderState::Reserved {
+        let now = commerce::now();
+        if now < order.checkout_deadline {
+            html.push_str(&format!(
+                r#"<form method="post" action="{detail}/checkout"><button>打开收银台</button></form>"#
+            ));
+        } else {
+            html.push_str("<p>付款链接已过期。若已付款，请等待支付平台确认。</p>");
+            if order
+                .session_expires_at
+                .is_some_and(|expiry| now >= expiry.saturating_add(60))
+            {
+                html.push_str(&format!(
+                    r#"<form method="post" action="{detail}/reconcile"><button>核对已取消订单</button></form>"#
+                ));
             }
         }
-        None => {
-            let base = commerce::amount(order.base_minor, order.currency_decimals);
-            page(&format!("<h1>Order</h1><p>{} GB, {} {} before tax, {:?}</p><form method=post action=/account/traffic/orders/{}/checkout><button>Open checkout</button></form><form method=post action=/account/traffic/orders/{}/reconcile><button>Check cancellation</button></form><p><a href=/account/traffic>Back to orders</a></p>",order.quantity_gb,base,order.currency,order.state,order.id,order.id)).into_response()
-        }
     }
+    html.push_str(r#"<p><a href="/account/traffic">返回流量与订单</a></p>"#);
+    page(&html).into_response()
 }
 
 async fn order(
@@ -667,7 +722,10 @@ fn router(app: Arc<App>) -> Router {
         .merge(manage::routes())
         .route(oauth::LOGIN_PATH, get(oauth))
         .route(oauth::CALLBACK_PATH, get(oauth))
-        .route("/account/traffic/orders", post(purchase))
+        .route(
+            "/account/traffic/orders",
+            get(|| async { Redirect::to("/account/traffic") }).post(purchase),
+        )
         .route("/account/traffic/orders/{id}", get(order))
         .route("/account/traffic/orders/{id}/checkout", post(checkout))
         .route("/account/traffic/orders/{id}/reconcile", post(reconcile))
