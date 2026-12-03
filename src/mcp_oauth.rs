@@ -372,10 +372,11 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
             .decode(request.code_challenge.as_bytes())
             .is_err()
         || !bounded(&request.state, 1, 512)
-        || request
-            .scope
-            .as_deref()
-            .is_some_and(|value| value != scope.name())
+        || request.scope.as_deref().is_some_and(|value| {
+            !value
+                .split_ascii_whitespace()
+                .any(|name| name == scope.name())
+        })
     {
         return failure("invalid_request");
     }

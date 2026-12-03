@@ -1,12 +1,16 @@
 # Meter
 
-Meter handles GitHub sign-in, account tokens, monthly traffic allowances, and Waffo checkout. It runs as a loopback HTTP service behind a TLS-terminating reverse proxy. The SSMCP receiver handles MCP mounts and transport.
+Meter handles GitHub sign-in, OAuth authorization for publishers and remote MCP clients, monthly traffic allowances, and Waffo checkout. It runs as a loopback HTTP service behind a TLS-terminating reverse proxy. The SSMCP receiver handles MCP mounts and transport.
 
 ## Run locally
 
 Build with `cargo build --locked`. Copy `meter.example.toml`, configure the HTTPS origin and GitHub OAuth application, and set the three signing and service credentials plus the GitHub client secret in the environment. Use separate random values for the browser session and metering keys. Use the same receiver signing key as the receiving `ssmcpd`.
 
-Run `target/debug/meter /path/to/meter.toml`. The reverse proxy should forward the public Host and route `/account`, `/account/*`, `/oauth/github`, and `/oauth/callback/github` to Meter. Send the configured Waffo webhook URL to `/payments/waffo/webhook`. Keep `/internal/reserve` accessible only from the receiver.
+Run `target/debug/meter /path/to/meter.toml`. The reverse proxy should forward the public Host and route `/account`, `/account/*`, `/oauth/*`, and `/.well-known/*` to Meter. Send the configured Waffo webhook URL to `/payments/waffo/webhook`. Keep `/internal/reserve` accessible only from the receiver.
+
+## OAuth connections
+
+Set `[meter].public_url` on the receiving daemon to match Meter’s `public_url`. On the device publishing local services, run `ssmcp login <alias-or-user@host>`. A remote MCP client discovers OAuth when it connects to `/mcp` or a specific mount. Both flows use the same GitHub account and issue separate credentials for their requested endpoints. Keep the Meter state directory writable so it can persist rotating refresh grants.
 
 ## Account administration
 
