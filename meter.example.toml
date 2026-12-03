@@ -1,0 +1,20 @@
+listen = "127.0.0.1:18444"
+public_url = "https://mcp.example.com"
+state_dir = "/var/lib/meter"
+session_key_env = "METER_SESSION_KEY"
+receiver_key_env = "SSMCP_TOKEN_KEY"
+metering_key_env = "METER_INTERNAL_KEY"
+# Set to true when adopting an existing traffic.jsonl.
+existing_ledger = false
+unlimited_github_ids = []
+banned_github_ids = []
+
+[oauth.github]
+client_id = "YOUR_GITHUB_CLIENT_ID"
+client_secret_env = "METER_GITHUB_SECRET"
+redirect_uri = "https://mcp.example.com/oauth/callback/github"
+
+[commerce]
+enabled = false
+environment = "test"
+# Fill in the existing provider configuration before enabling checkout.

@@ -1,0 +1,675 @@
+mod auth;
+mod commerce;
+mod http_client;
+mod oauth;
+mod portal;
+mod traffic;
+mod user_policy;
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    error::Error as StdError,
+    fs::{self, File, OpenOptions},
+    io::Read,
+    net::SocketAddr,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use auth::Credentials;
+use axum::{
+    Form, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use commerce::{
+    Commerce, CommerceConfig, Error,
+    store::{Order, Settlement},
+};
+use serde::Deserialize;
+use traffic::TrafficLedger;
+use user_policy::{MonthlyTrafficAllowances, TrafficBudget, TrafficFrame};
+
+type Result<T> = std::result::Result<T, Box<dyn StdError + Send + Sync>>;
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Problem {
+    Storage,
+    Invalid,
+    Limit,
+    TrafficQuotaExceeded,
+    TrafficGrantConflict,
+    TrafficPeriodMismatch,
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl StdError for Problem {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    listen: SocketAddr,
+    public_url: String,
+    state_dir: PathBuf,
+    session_key_env: String,
+    receiver_key_env: String,
+    metering_key_env: String,
+    #[serde(default)]
+    existing_ledger: bool,
+    #[serde(default)]
+    banned_github_ids: BTreeSet<u64>,
+    #[serde(default)]
+    unlimited_github_ids: BTreeSet<u64>,
+    oauth: oauth::OAuthConfig,
+    #[serde(default)]
+    commerce: CommerceConfig,
+}
+
+struct App {
+    settings: Config,
+    github: oauth::Github,
+    sessions: Credentials,
+    receiver: Credentials,
+    meter_key: ring::hmac::Key,
+    meter_proof: ring::hmac::Tag,
+    commerce: Option<Commerce>,
+    state_dir: File,
+    _lease: File,
+    traffic: Mutex<TrafficLedger>,
+    banned: BTreeSet<u64>,
+}
+
+fn token(setting: &str) -> Result<String> {
+    let secret = env::var(setting)?;
+    if secret.len() < 32 || !secret.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!("{setting} must be a printable secret of at least 32 bytes").into());
+    }
+    Ok(secret)
+}
+
+fn random() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| "could not generate randomness")?;
+    Ok(data_encoding::HEXLOWER.encode(&bytes))
+}
+
+fn private_file(file: &File) -> Result<()> {
+    let m = file.metadata()?;
+    // The kernel reports ownership of the open file, independent of its path.
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o777 != 0o600
+        || m.nlink() != 1
+    {
+        return Err(
+            "private files must be regular, single-link, service-owned and mode 0600".into(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct LegacyAccounts {
+    accounts: BTreeMap<String, LegacyAccount>,
+}
+
+#[derive(Deserialize)]
+struct LegacyAccount {
+    subject: String,
+    #[serde(default)]
+    banned: bool,
+}
+
+fn legacy_bans(directory: &File) -> Result<BTreeSet<u64>> {
+    let path =
+        PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join("accounts.json");
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    private_file(&file)?;
+    const MAX_ACCOUNTS_BYTES: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    file.take(MAX_ACCOUNTS_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_ACCOUNTS_BYTES {
+        return Err("legacy accounts exceed the size limit".into());
+    }
+    let accounts: LegacyAccounts = serde_json::from_slice(&bytes)?;
+    let mut banned = BTreeSet::new();
+    for (key, account) in accounts.accounts {
+        if key != account.subject || !commerce::valid_subject(&key) {
+            return Err("legacy account key does not match a valid GitHub ID".into());
+        }
+        if account.banned {
+            banned.insert(key.parse()?);
+        }
+    }
+    Ok(banned)
+}
+
+impl App {
+    fn open(settings: Config) -> Result<Self> {
+        if !settings.listen.ip().is_loopback() {
+            return Err(
+                "meter must listen on loopback; terminate HTTPS at the reverse proxy".into(),
+            );
+        }
+        let url = commerce::https_origin(&settings.public_url)?;
+        if settings.public_url != url.origin().ascii_serialization() {
+            return Err("public_url must be an HTTPS origin without a trailing slash".into());
+        }
+        if !settings.state_dir.is_absolute()
+            || settings
+                .state_dir
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || settings
+                .state_dir
+                .ancestors()
+                .any(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()))
+        {
+            return Err("state_dir must be an absolute path without symlinks or '..'".into());
+        }
+        if !settings.state_dir.exists() && !settings.existing_ledger {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&settings.state_dir)?;
+        }
+        let state_dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&settings.state_dir)?;
+        let metadata = state_dir.metadata()?;
+        // The directory and lease are verified before any ledger is opened for writing.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+            return Err("state_dir must be service-owned and mode 0700".into());
+        }
+        let path =
+            PathBuf::from(format!("/proc/self/fd/{}", state_dir.as_raw_fd())).join("accounts.lock");
+        let lease = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        private_file(&lease)?;
+        // The old portal also locks accounts.lock. Opening it prevents split writers during migration.
+        if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("account state already has a writer".into());
+        }
+
+        let mut banned = settings.banned_github_ids.clone();
+        if settings.existing_ledger {
+            banned.extend(legacy_bans(&state_dir)?);
+        }
+        let github = oauth::Github::new(settings.oauth.clone())?;
+        let sessions = Credentials::load(&settings.session_key_env)?;
+        let receiver = Credentials::load(&settings.receiver_key_env)?;
+        let key = token(&settings.metering_key_env)?;
+        let usage_key = ring::hmac::Key::new(
+            ring::hmac::HMAC_SHA256,
+            b"meter internal credential verification",
+        );
+        let meter_proof = ring::hmac::sign(&usage_key, key.as_bytes());
+        let commerce = Commerce::open(settings.commerce.clone(), &settings.state_dir)?;
+        let traffic = TrafficLedger::open_for_store(&state_dir, settings.existing_ledger)?;
+        Ok(Self {
+            settings,
+            github,
+            sessions,
+            receiver,
+            meter_key: usage_key,
+            meter_proof,
+            commerce,
+            state_dir,
+            _lease: lease,
+            traffic: Mutex::new(traffic),
+            banned,
+        })
+    }
+
+    fn subject<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        let session = portal::cookie(headers, portal::COOKIE)?;
+        self.sessions
+            .github_session(session)?
+            .name()
+            .strip_prefix("github-")
+            .filter(|s| self.allowed(s))
+    }
+
+    fn allowed(&self, subject: &str) -> bool {
+        commerce::valid_subject(subject)
+            && subject.parse().is_ok_and(|id| !self.banned.contains(&id))
+    }
+
+    fn verify_meter(&self, headers: &HeaderMap) -> bool {
+        let mut values = headers.get_all("x-meter-key").iter();
+        values.next().is_some_and(|value| {
+            values.next().is_none()
+                && ring::hmac::verify(&self.meter_key, value.as_bytes(), self.meter_proof.as_ref())
+                    .is_ok()
+        })
+    }
+
+    fn check_origin(&self, headers: &HeaderMap) -> bool {
+        let mut values = headers.get_all(header::ORIGIN).iter();
+        values
+            .next()
+            .is_some_and(|v| v.as_bytes() == self.settings.public_url.as_bytes())
+            && values.next().is_none()
+    }
+
+    fn budget(&self, subject: &str) -> TrafficBudget {
+        let unlimited = subject
+            .parse()
+            .is_ok_and(|id| self.settings.unlimited_github_ids.contains(&id));
+        MonthlyTrafficAllowances::default().budget(false, unlimited)
+    }
+
+    fn period(&self) -> std::result::Result<(String, u64), Error> {
+        commerce::month(commerce::now(), self.settings.commerce.utc_offset_minutes)
+    }
+
+    async fn grant(
+        self: &Arc<Self>,
+        commerce: &Commerce,
+        order: Order,
+    ) -> std::result::Result<(), Error> {
+        let key = order.id.clone();
+        let app = self.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let period = app.period().map_err(|_| Problem::Storage)?.0;
+            app.traffic.lock().map_err(|_| Problem::Storage)?.grant(
+                &app.state_dir,
+                &order.subject,
+                &order.period,
+                &period,
+                &order.id,
+                order.bytes,
+            )
+        })
+        .await
+        .map_err(|_| Error::Storage)?;
+        match outcome {
+            Ok(_) => {
+                commerce
+                    .storage(move |store| store.mark_granted(&key))
+                    .await
+            }
+            Err(Problem::TrafficPeriodMismatch) => {
+                commerce
+                    .storage(move |store| store.mark_expired(&key))
+                    .await
+            }
+            Err(_) => Err(Error::Storage),
+        }
+    }
+}
+
+fn page(body: &str) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>Meter</title><main>{body}</main>"
+    ))
+}
+
+async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(subject) = app.subject(&headers) else {
+        return page("<h1>Meter</h1><p><a href=/oauth/github>Sign in with GitHub</a></p>")
+            .into_response();
+    };
+    let Ok((period, end)) = app.period() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let offset = app.settings.commerce.utc_offset_minutes;
+    let quota = app.traffic.lock().ok().and_then(|db| {
+        db.snapshot(subject, &period, offset, app.budget(subject))
+            .ok()
+    });
+    let Some(quota) = quota else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let remaining = quota
+        .remaining_bytes
+        .map_or_else(|| "Unlimited".to_owned(), |n| n.to_string());
+    let mut html = format!(
+        "<h1>Account github-{subject}</h1><form method=post action=/account/token><button>Get MCP token</button></form><form method=post action=/account/logout><button>Sign out</button></form><h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
+    );
+    if let Some(billing) = &app.commerce {
+        let subject = subject.to_owned();
+        let capacity = billing.config.monthly_sellable_gb;
+        let copy = period.clone();
+        let Ok((stock, orders)) = billing
+            .storage(move |db| Ok((db.available_gb(&copy, capacity)?, db.list(&subject)?)))
+            .await
+        else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if let Some((min, max)) = billing.config.quantity_range(stock)
+            && quota.remaining_bytes.is_some()
+            && end.saturating_sub(commerce::now()) >= commerce::CHECKOUT_SECONDS + 60
+        {
+            let Ok(nonce) = random() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let price = commerce::amount(
+                billing.config.price_per_gb_minor.unwrap_or_default(),
+                billing.config.currency_decimals,
+            );
+            let currency = &billing.config.currency;
+            let expiry = commerce::expiry_label(end, offset).unwrap_or_else(|_| period.clone());
+            html.push_str(&format!("<h2>Buy traffic</h2><p>{price} {currency} before tax per GB. Expires {expiry}.</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>I accept the month-end expiry.</label><button>Create order</button></form>"));
+        }
+        html.push_str("<h2>Orders</h2><ul>");
+        for order in orders {
+            use std::fmt::Write;
+            let _ = write!(
+                html,
+                "<li><a href=/account/traffic/orders/{}>{}</a> · {:?}</li>",
+                order.id, order.period, order.state
+            );
+        }
+        html.push_str("</ul>");
+    }
+    page(&html).into_response()
+}
+
+async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Response {
+    app.github.route(&app.sessions, req).await
+}
+
+async fn issue(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(subject) = app.subject(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !app.check_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(token) = app.receiver.issue_github_token(subject) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    page(&format!("<h1>MCP token</h1><p>Use your account name github-{subject} and this token. The token expires in 30 days.</p><textarea readonly rows=4 cols=60>{token}</textarea><p><a href=/account>Back</a></p>")).into_response()
+}
+
+async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !app.check_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    portal::session("", "; Max-Age=0")
+}
+
+fn failure(error: Error) -> Response {
+    let status = match error {
+        Error::NotFound => StatusCode::NOT_FOUND,
+        Error::Storage | Error::Configuration | Error::Disabled | Error::TooManyOrders => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        Error::Gateway => StatusCode::BAD_GATEWAY,
+        Error::Signature | Error::PaymentMismatch | Error::Invalid | Error::PriceOutOfRange => {
+            StatusCode::BAD_REQUEST
+        }
+        _ => StatusCode::CONFLICT,
+    };
+    status.into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Purchase {
+    nonce: String,
+    period: String,
+    quantity: u64,
+    confirmed: String,
+}
+
+async fn purchase(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(order): Form<Purchase>,
+) -> Response {
+    let Some(subject) = app.subject(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !app.check_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(billing) = &app.commerce else {
+        return failure(Error::Disabled);
+    };
+    if order.confirmed != "yes"
+        || app.budget(subject).unlimited
+        || !app.period().is_ok_and(|period| period.0 == order.period)
+    {
+        return failure(Error::Invalid);
+    }
+    match billing
+        .reserve(subject.to_owned(), order.nonce, order.quantity)
+        .await
+    {
+        Ok(order) => Redirect::to(&format!("/account/traffic/orders/{}", order.id)).into_response(),
+        Err(e) => failure(e),
+    }
+}
+
+async fn order_action(
+    app: Arc<App>,
+    headers: HeaderMap,
+    id: String,
+    action: Option<bool>,
+) -> Response {
+    let Some(subject) = app.subject(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(billing) = &app.commerce else {
+        return failure(Error::Disabled);
+    };
+    if action.is_some() && !app.check_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let subject = subject.to_owned();
+    let order = match billing.storage(move |db| db.owned(&subject, &id)).await {
+        Ok(order) => order,
+        Err(e) => return failure(e),
+    };
+    match action {
+        Some(false) => match billing.checkout(order, &app.settings.public_url).await {
+            Ok(url) => Redirect::to(&url).into_response(),
+            Err(e) => failure(e),
+        },
+        Some(true) => {
+            let url = format!("/account/traffic/orders/{}", order.id);
+            match billing.reconcile_cancelled(order).await {
+                Ok(()) => Redirect::to(&url).into_response(),
+                Err(e) => failure(e),
+            }
+        }
+        None => {
+            let base = commerce::amount(order.base_minor, order.currency_decimals);
+            page(&format!("<h1>Order</h1><p>{} GB, {} {} before tax, {:?}</p><form method=post action=/account/traffic/orders/{}/checkout><button>Open checkout</button></form><form method=post action=/account/traffic/orders/{}/reconcile><button>Check cancellation</button></form><p><a href=/account/traffic>Back to orders</a></p>",order.quantity_gb,base,order.currency,order.state,order.id,order.id)).into_response()
+        }
+    }
+}
+
+async fn order(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    order_action(app, headers, id, None).await
+}
+async fn checkout(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    order_action(app, headers, id, Some(false)).await
+}
+async fn reconcile(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    order_action(app, headers, id, Some(true)).await
+}
+
+async fn webhook(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(billing) = &app.commerce else {
+        return failure(Error::Disabled);
+    };
+    let mut signatures = headers.get_all("x-waffo-signature").iter();
+    let Some(signature) = signatures.next().and_then(|v| v.to_str().ok()) else {
+        return failure(Error::Signature);
+    };
+    if signatures.next().is_some() {
+        return failure(Error::Signature);
+    }
+    match billing.accept_webhook(&body, signature).await {
+        Ok(Settlement::Grant(order)) => match app.grant(billing, *order).await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => failure(e),
+        },
+        Ok(Settlement::Ignored | Settlement::AlreadyGranted | Settlement::Review) => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => failure(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Usage {
+    uploaded: bool,
+    bytes: u64,
+}
+
+async fn reserve(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    axum::Json(usage): axum::Json<Usage>,
+) -> Response {
+    if !app.verify_meter(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(auth::Account::Github(account)) = app.receiver.bearer(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(subject) = account.strip_prefix("github-").filter(|s| app.allowed(s)) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if usage.bytes > 4 * 1024 * 1024 {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let subject = subject.to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let period = app.period().map_err(|_| Problem::Storage)?.0;
+        app.traffic
+            .lock()
+            .map_err(|_| Problem::Storage)?
+            .reserve_frame(
+                &app.state_dir,
+                &subject,
+                &period,
+                app.settings.commerce.utc_offset_minutes,
+                TrafficFrame {
+                    uploaded: usage.uploaded,
+                    bytes: usage.bytes,
+                },
+                app.budget(&subject),
+            )
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        Ok(Err(Problem::TrafficQuotaExceeded)) => StatusCode::PAYMENT_REQUIRED,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+    .into_response()
+}
+
+async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
+    let policy = match req.uri().path() {
+        oauth::LOGIN_PATH | oauth::CALLBACK_PATH => "no-referrer",
+        _ => "same-origin",
+    };
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static(
+            "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static(policy),
+    );
+    response
+}
+
+fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/", get(account))
+        .route("/account", get(account))
+        .route("/account/traffic", get(account))
+        .route("/account/token", post(issue))
+        .route("/account/logout", post(logout))
+        .route(oauth::LOGIN_PATH, get(oauth))
+        .route(oauth::CALLBACK_PATH, get(oauth))
+        .route("/account/traffic/orders", post(purchase))
+        .route("/account/traffic/orders/{id}", get(order))
+        .route("/account/traffic/orders/{id}/checkout", post(checkout))
+        .route("/account/traffic/orders/{id}/reconcile", post(reconcile))
+        .route("/payments/waffo/webhook", post(webhook))
+        .route("/internal/reserve", post(reserve))
+        .route("/healthz", get(|| async { "ok\n" }))
+        .layer(DefaultBodyLimit::max(commerce::pancake::MAX_WEBHOOK))
+        .layer(middleware::from_fn(response_headers))
+        .with_state(app)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let path = args.next().ok_or("usage: meter CONFIG.toml")?;
+    if args.next().is_some() {
+        return Err("usage: meter CONFIG.toml".into());
+    }
+    let settings = toml::from_str(&fs::read_to_string(path)?)?;
+    let app = Arc::new(App::open(settings)?);
+    if let Some(billing) = &app.commerce {
+        let granted = billing.storage(|s| s.granted()).await?;
+        {
+            let traffic = app.traffic.lock().map_err(|_| Problem::Storage)?;
+            for order in &granted {
+                traffic.verify_grant(order)?;
+            }
+        }
+        for order in billing.storage(|s| s.pending_grants()).await? {
+            app.grant(billing, order).await?;
+        }
+    }
+    let listener = tokio::net::TcpListener::bind(app.settings.listen).await?;
+    eprintln!("meter listening on {}", listener.local_addr()?);
+    axum::serve(listener, router(app)).await?;
+    Ok(())
+}

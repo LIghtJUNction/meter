@@ -1,0 +1,31 @@
+[package]
+name = "meter"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Account and traffic billing service"
+license = "MIT"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "tokio"] }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+data-encoding = "2"
+form_urlencoded = "1.2"
+getrandom = "0.4.3"
+hyper = { version = "1.12.0", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
+libc = "0.2.191"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_urlencoded = "0.7"
+sha2 = { version = "0.11.3", default-features = false, features = ["alloc"] }
+time = { version = "0.3", default-features = false }
+tokio = { version = "1.54.1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1.0.12"
