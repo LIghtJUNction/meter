@@ -259,6 +259,10 @@ impl App {
         MonthlyTrafficAllowances::default().budget(false, unlimited)
     }
 
+    fn can_purchase_traffic(&self, subject: &str) -> bool {
+        self.is_admin(subject) || !self.budget(subject).unlimited
+    }
+
     fn period(&self) -> std::result::Result<(String, u64), Error> {
         commerce::month(commerce::now(), self.settings.commerce.utc_offset_minutes)
     }
@@ -356,6 +360,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a>{admin}</p>{announcement}{welcome}<form method=post action=/account/token><button>Get MCP token</button></form><form method=post action=/account/logout><button>Sign out</button></form><h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
     );
     if let Some(billing) = &app.commerce {
+        let can_purchase = app.can_purchase_traffic(subject);
         let subject = subject.to_owned();
         let capacity = billing.config.monthly_sellable_gb;
         let copy = period.clone();
@@ -366,7 +371,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
         if let Some((min, max)) = billing.config.quantity_range(stock)
-            && quota.remaining_bytes.is_some()
+            && can_purchase
             && end.saturating_sub(commerce::now()) >= commerce::CHECKOUT_SECONDS + 60
         {
             let Ok(nonce) = random() else {
@@ -461,7 +466,7 @@ async fn purchase(
         return failure(Error::Disabled);
     };
     if order.confirmed != "yes"
-        || app.budget(subject).unlimited
+        || !app.can_purchase_traffic(subject)
         || !app.period().is_ok_and(|period| period.0 == order.period)
     {
         return failure(Error::Invalid);
