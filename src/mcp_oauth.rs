@@ -1,0 +1,662 @@
+//! Meter authorization server for SSMCP publishers and MCP clients.
+use crate::{App, Result, auth, manage::escape, portal, private_file};
+use axum::{
+    Form, Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use data_encoding::BASE64URL_NOPAD;
+use reqwest::Url;
+use ring::{digest, hmac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const FLOW_COOKIE: &str = "__Host-meter-mcp-flow";
+const MAX_PENDING: usize = 4096;
+const MAX_REFRESH: usize = 16_384;
+const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const ACCESS: Duration = Duration::from_secs(3600);
+const REFRESH: u64 = 30 * 86400;
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Scope {
+    Mcp,
+    Publish,
+}
+
+impl Scope {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mcp => "mcp",
+            Self::Publish => "publish",
+        }
+    }
+
+    fn for_resource(origin: &str, resource: &str) -> Option<Self> {
+        let path = resource.strip_prefix(origin)?;
+        if path.len() > 480 || path.ends_with('/') || !path.starts_with('/') {
+            return None;
+        }
+        let valid_segment = |segment: &str| {
+            !matches!(segment, "" | "." | "..")
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._~-".contains(&b))
+        };
+        if !path[1..].split('/').all(valid_segment) {
+            return None;
+        }
+        if path == "/mcp" || path.starts_with("/mcp/") {
+            return Some(Self::Mcp);
+        }
+        path.strip_prefix("/tunnel/")
+            .filter(|name| !name.contains('/') && name.len() <= 64)
+            .map(|_| Self::Publish)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Client {
+    client_name: String,
+    redirect_uris: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Registration {
+    client_name: Option<String>,
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Authorize {
+    client_id: String,
+    redirect_uri: String,
+    response_type: String,
+    state: String,
+    code_challenge: String,
+    code_challenge_method: String,
+    resource: Option<String>,
+    scope: Option<String>,
+}
+
+struct Pending {
+    client: Client,
+    request: Authorize,
+    scope: Scope,
+    resource: String,
+    expires: u64,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Grant {
+    subject: String,
+    client: String,
+    scope: Scope,
+    resource: String,
+    expires: u64,
+}
+
+struct Code {
+    grant: Grant,
+    redirect_uri: String,
+    challenge: String,
+    expires: u64,
+}
+
+#[derive(Deserialize)]
+struct Exchange {
+    grant_type: String,
+    client_id: String,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+    resource: Option<String>,
+}
+
+pub(super) struct Flow {
+    pending: Mutex<BTreeMap<String, Pending>>,
+    codes: Mutex<BTreeMap<String, Code>>,
+    refresh: Mutex<BTreeMap<String, Grant>>,
+    root: PathBuf,
+}
+
+fn nonce() -> Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(|_| "OAuth randomness unavailable")?;
+    Ok(BASE64URL_NOPAD.encode(&bytes))
+}
+
+fn hash(value: &str) -> String {
+    BASE64URL_NOPAD.encode(digest::digest(&digest::SHA256, value.as_bytes()).as_ref())
+}
+
+fn failure(code: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error":code}))).into_response()
+}
+
+fn matches_secret(left: &str, right: &str) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"meter PKCE verification");
+    hmac::verify(
+        &key,
+        left.as_bytes(),
+        hmac::sign(&key, right.as_bytes()).as_ref(),
+    )
+    .is_ok()
+}
+
+fn bounded(value: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&value.len()) && !value.chars().any(char::is_control)
+}
+
+fn verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+}
+
+fn redirect(value: &str) -> bool {
+    bounded(value, 1, 512)
+        && Url::parse(value).is_ok_and(|url| {
+            let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            (url.scheme() == "https"
+                || (url.scheme() == "http" && loopback && url.port().is_some()))
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url.query().is_none()
+        })
+}
+
+fn query_redirect(uri: &str, fields: &[(&str, &str)]) -> Option<String> {
+    let mut url = Url::parse(uri).ok()?;
+    url.query_pairs_mut().extend_pairs(fields.iter().copied());
+    Some(url.into())
+}
+
+fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
+    headers.get(header::ORIGIN).is_none() || app.check_origin(headers)
+}
+
+impl Flow {
+    pub(super) fn open(directory: &File) -> Result<Self> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+        let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let refresh: BTreeMap<String, Grant> = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(root.join("oauth-refresh.json"))
+        {
+            Ok(file) => {
+                private_file(&file)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_BYTES {
+                    return Err("OAuth state exceeds its size limit".into());
+                }
+                serde_json::from_slice(&bytes)?
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Self {
+            pending: Mutex::default(),
+            codes: Mutex::default(),
+            refresh: Mutex::new(refresh),
+            root,
+        })
+    }
+
+    pub(super) fn pending_browser(&self, headers: &HeaderMap) -> bool {
+        portal::cookie(headers, FLOW_COOKIE).is_some_and(|cookie| {
+            self.pending.lock().is_ok_and(|flows| {
+                flows
+                    .get(cookie)
+                    .is_some_and(|flow| flow.expires > crate::commerce::now())
+            })
+        })
+    }
+
+    fn rotate(
+        &self,
+        old: Option<&str>,
+        client: &str,
+        resource: Option<&str>,
+        initial: Option<Grant>,
+    ) -> Result<Option<(String, Grant)>> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let now = crate::commerce::now();
+        let mut current = self
+            .refresh
+            .lock()
+            .map_err(|_| "OAuth state is unavailable")?;
+        let mut next = current.clone();
+        next.retain(|_, grant| grant.expires > now);
+        let grant = if let Some(old) = old {
+            let Some(grant) = next.remove(&hash(old)) else {
+                return Ok(None);
+            };
+            if grant.client != client || resource.is_some_and(|uri| uri != grant.resource) {
+                return Ok(None);
+            }
+            grant
+        } else {
+            let mut grant = initial.ok_or("OAuth grant is missing")?;
+            grant.expires = now + REFRESH;
+            grant
+        };
+        if next.len() >= MAX_REFRESH {
+            return Err("OAuth refresh state is full".into());
+        }
+        let token = nonce()?;
+        next.insert(hash(&token), grant.clone());
+        let data = serde_json::to_vec(&next)?;
+        if data.len() as u64 > MAX_BYTES {
+            return Err("OAuth state exceeds its size limit".into());
+        }
+        let stage = self.root.join(format!(".oauth-{}.tmp", nonce()?));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&stage)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            fs::rename(&stage, self.root.join("oauth-refresh.json"))?;
+            // Keep memory in step with the visible state even if the directory sync fails.
+            *current = next;
+            File::open(&self.root)?.sync_all()
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(stage);
+            return Err(error.into());
+        }
+        Ok(Some((token, grant)))
+    }
+}
+
+fn client(app: &App, id: &str) -> Option<Client> {
+    let ("mcp-client1", data) = app.sessions.verify_bounded(id, 4096)? else {
+        return None;
+    };
+    let bytes = BASE64URL_NOPAD.decode(data.as_bytes()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn registration(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(input): Json<Registration>,
+) -> Response {
+    if !origin_allowed(&app, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let client_name = input.client_name.unwrap_or_else(|| "MCP client".into());
+    if !bounded(&client_name, 1, 100)
+        || !(1..=3).contains(&input.redirect_uris.len())
+        || !input.redirect_uris.iter().all(|uri| redirect(uri))
+        || input
+            .token_endpoint_auth_method
+            .as_deref()
+            .is_some_and(|method| method != "none")
+    {
+        return failure("invalid_client_metadata");
+    }
+    let record = Client {
+        client_name,
+        redirect_uris: input.redirect_uris,
+    };
+    let id = serde_json::to_vec(&record).ok().and_then(|bytes| {
+        app.sessions
+            .sign(
+                "mcp-client1",
+                &BASE64URL_NOPAD.encode(&bytes),
+                Duration::from_secs(365 * 86400),
+            )
+            .ok()
+    });
+    match id {
+        Some(id) => (
+            StatusCode::CREATED,
+            Json(json!({"client_id":id,"client_name":record.client_name,
+            "redirect_uris":record.redirect_uris,"token_endpoint_auth_method":"none",
+            "grant_types":["authorization_code","refresh_token"],"response_types":["code"]})),
+        )
+            .into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
+    let Some(request) = uri
+        .query()
+        .filter(|query| query.len() <= 8192)
+        .and_then(|query| serde_urlencoded::from_str::<Authorize>(query).ok())
+    else {
+        return failure("invalid_request");
+    };
+    let Some(client) = client(&app, &request.client_id)
+        .filter(|client| client.redirect_uris.contains(&request.redirect_uri))
+    else {
+        return failure("invalid_client");
+    };
+    let resource = request
+        .resource
+        .clone()
+        .unwrap_or_else(|| format!("{}/mcp", app.settings.public_url));
+    let Some(scope) = Scope::for_resource(&app.settings.public_url, &resource) else {
+        return failure("invalid_target");
+    };
+    if request.response_type != "code"
+        || request.code_challenge_method != "S256"
+        || request.code_challenge.len() != 43
+        || BASE64URL_NOPAD
+            .decode(request.code_challenge.as_bytes())
+            .is_err()
+        || !bounded(&request.state, 1, 512)
+        || request
+            .scope
+            .as_deref()
+            .is_some_and(|value| value != scope.name())
+    {
+        return failure("invalid_request");
+    }
+    let (Ok(key), Ok(mut pending)) = (nonce(), app.protocol.pending.lock()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let now = crate::commerce::now();
+    pending.retain(|_, flow| flow.expires > now);
+    if pending.len() >= MAX_PENDING {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    pending.insert(
+        key.clone(),
+        Pending {
+            client,
+            request,
+            scope,
+            resource,
+            expires: now + 600,
+        },
+    );
+    let dest = if app.subject(&headers).is_some() {
+        "/oauth/consent"
+    } else {
+        crate::oauth::LOGIN_PATH
+    };
+    let mut response = Redirect::to(dest).into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, flow_cookie(&key, 600));
+    response
+}
+
+fn flow_cookie(value: &str, lifetime: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "{FLOW_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={lifetime}"
+    ))
+    .expect("OAuth cookie contains only URL-safe data")
+}
+
+async fn consent(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if app.subject(&headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(key) = portal::cookie(&headers, FLOW_COOKIE) else {
+        return failure("invalid_request");
+    };
+    let Ok(pending) = app.protocol.pending.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Some(flow) = pending
+        .get(key)
+        .filter(|flow| flow.expires > crate::commerce::now())
+    else {
+        return failure("invalid_request");
+    };
+    let Ok(callback) = Url::parse(&flow.request.redirect_uri) else {
+        return failure("invalid_request");
+    };
+    let Ok(policy) = HeaderValue::from_str(&format!(
+        "default-src 'none'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'",
+        callback.origin().ascii_serialization()
+    )) else {
+        return failure("invalid_request");
+    };
+    let mut response = crate::page(&format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p><form method=post action=/oauth/consent><input type=hidden name=flow value=\"{}\"><button>授权</button></form>",
+        escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
+    response
+        .headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, policy);
+    response
+}
+
+#[derive(Deserialize)]
+struct Approval {
+    flow: String,
+}
+
+async fn approve(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(input): Form<Approval>,
+) -> Response {
+    let Some(subject) = app.subject(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !app.check_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(key) = portal::cookie(&headers, FLOW_COOKIE) else {
+        return failure("invalid_request");
+    };
+    if key != input.flow {
+        return failure("invalid_request");
+    }
+    let Ok(mut pending) = app.protocol.pending.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let now = crate::commerce::now();
+    let Some(flow) = pending.remove(key).filter(|flow| flow.expires > now) else {
+        return failure("invalid_request");
+    };
+    if flow.scope == Scope::Publish
+        && !app.directory.lock().is_ok_and(|directory| {
+            directory.matches_name(
+                subject,
+                &flow.resource[app.settings.public_url.len() + "/tunnel/".len()..],
+            )
+        })
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (Ok(code), Ok(mut codes)) = (nonce(), app.protocol.codes.lock()) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    codes.retain(|_, code| code.expires > now);
+    if codes.len() >= MAX_PENDING {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let Some(location) = query_redirect(
+        &flow.request.redirect_uri,
+        &[("code", &code), ("state", &flow.request.state)],
+    ) else {
+        return failure("invalid_request");
+    };
+    codes.insert(
+        hash(&code),
+        Code {
+            grant: Grant {
+                subject: subject.into(),
+                client: hash(&flow.request.client_id),
+                scope: flow.scope,
+                resource: flow.resource,
+                expires: 0,
+            },
+            redirect_uri: flow.request.redirect_uri,
+            challenge: flow.request.code_challenge,
+            expires: now + 60,
+        },
+    );
+    let mut response = Redirect::to(&location).into_response();
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, flow_cookie("", 0));
+    response
+}
+
+async fn exchange(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(input): Form<Exchange>,
+) -> Response {
+    if !origin_allowed(&app, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if client(&app, &input.client_id).is_none() {
+        return failure("invalid_client");
+    }
+    let client_id = hash(&input.client_id);
+    let initial = match input.grant_type.as_str() {
+        "authorization_code" => {
+            let (Some(code), Some(check), Some(uri)) = (
+                input.code.as_deref(),
+                input.code_verifier.as_deref(),
+                input.redirect_uri.as_deref(),
+            ) else {
+                return failure("invalid_grant");
+            };
+            let Ok(mut codes) = app.protocol.codes.lock() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let key = hash(code);
+            if !verifier(check)
+                || codes.get(&key).is_none_or(|code| {
+                    code.expires <= crate::commerce::now()
+                        || code.grant.client != client_id
+                        || code.redirect_uri != uri
+                        || input
+                            .resource
+                            .as_ref()
+                            .is_some_and(|resource| resource != &code.grant.resource)
+                        || !matches_secret(&hash(check), &code.challenge)
+                        || !app.allowed(&code.grant.subject)
+                })
+            {
+                return failure("invalid_grant");
+            }
+            codes.remove(&key).map(|code| code.grant)
+        }
+        "refresh_token" if input.refresh_token.is_some() => None,
+        "refresh_token" => return failure("invalid_grant"),
+        _ => return failure("unsupported_grant_type"),
+    };
+    let old = (input.grant_type == "refresh_token")
+        .then_some(input.refresh_token)
+        .flatten();
+    let (refresh, grant) = match app.protocol.rotate(
+        old.as_deref(),
+        &client_id,
+        input.resource.as_deref(),
+        initial,
+    ) {
+        Ok(Some(result)) => result,
+        Ok(None) => return failure("invalid_grant"),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if !app.allowed(&grant.subject) {
+        return failure("invalid_grant");
+    }
+    let value = format!(
+        "{}~{}~{}",
+        grant.subject,
+        grant.scope.name(),
+        hash(&grant.resource)
+    );
+    match app.receiver.sign("gh-oauth1", &value, ACCESS) {
+        Ok(token) => Json(
+            json!({"access_token":token,"token_type":"Bearer","expires_in":ACCESS.as_secs(),
+            "refresh_token":refresh,"scope":grant.scope.name()}),
+        )
+        .into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn metadata(State(app): State<Arc<App>>) -> Json<Value> {
+    let url = &app.settings.public_url;
+    Json(
+        json!({"issuer":url,"authorization_endpoint":format!("{url}/oauth/authorize"),
+        "token_endpoint":format!("{url}/oauth/token"),"registration_endpoint":format!("{url}/oauth/register"),
+        "token_endpoint_auth_methods_supported":["none"],"response_types_supported":["code"],
+        "grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],
+        "scopes_supported":["mcp","publish"]}),
+    )
+}
+
+async fn resource(State(app): State<Arc<App>>, Path(path): Path<String>) -> Response {
+    let resource = format!("{}/{}", app.settings.public_url, path);
+    let Some(scope) = Scope::for_resource(&app.settings.public_url, &resource) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(
+        json!({"resource":resource,"authorization_servers":[app.settings.public_url],
+        "scopes_supported":[scope.name()],"bearer_methods_supported":["header"]}),
+    )
+    .into_response()
+}
+
+pub(super) fn meter_subject<'a>(
+    credentials: &auth::Credentials,
+    headers: &'a HeaderMap,
+) -> Option<&'a str> {
+    if let Some(auth::Account::Github(name)) = credentials.bearer(headers) {
+        return name.strip_prefix("github-");
+    }
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
+    if values.next().is_some() || !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    let ("gh-oauth1", value) = credentials.verify(token)? else {
+        return None;
+    };
+    let (subject, _) = value.split_once('~')?;
+    Some(subject)
+}
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route("/.well-known/oauth-authorization-server", get(metadata))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(|state| resource(state, Path("mcp".into()))),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/{*path}",
+            get(resource),
+        )
+        .route("/oauth/register", post(registration))
+        .route("/oauth/authorize", get(authorization))
+        .route("/oauth/consent", get(consent).post(approve))
+        .route("/oauth/token", post(exchange))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+}

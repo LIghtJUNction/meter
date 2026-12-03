@@ -3,6 +3,7 @@ mod auth;
 mod commerce;
 mod http_client;
 mod manage;
+mod mcp_oauth;
 mod oauth;
 mod portal;
 mod traffic;
@@ -89,6 +90,7 @@ struct Config {
 struct App {
     settings: Config,
     github: oauth::Github,
+    protocol: mcp_oauth::Flow,
     sessions: Credentials,
     receiver: Credentials,
     meter_key: ring::hmac::Key,
@@ -184,6 +186,7 @@ impl App {
 
         let directory = accounts::Directory::open(&state_dir, settings.existing_ledger)?;
         let github = oauth::Github::new(settings.oauth.clone())?;
+        let protocol = mcp_oauth::Flow::open(&state_dir)?;
         let sessions = Credentials::load(&settings.session_key_env)?;
         let receiver = Credentials::load(&settings.receiver_key_env)?;
         let key = token(&settings.metering_key_env)?;
@@ -197,6 +200,7 @@ impl App {
         Ok(Self {
             settings,
             github,
+            protocol,
             sessions,
             receiver,
             meter_key: usage_key,
@@ -357,7 +361,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         .remaining_bytes
         .map_or_else(|| "Unlimited".to_owned(), |n| n.to_string());
     let mut html = format!(
-        "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a>{admin}</p>{announcement}{welcome}<form method=post action=/account/token><button>Get MCP token</button></form><form method=post action=/account/logout><button>Sign out</button></form><h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
+        "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a>{admin}</p>{announcement}{welcome}<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p><details><summary>旧版客户端</summary><form method=post action=/account/token><button>签发兼容令牌</button></form></details><form method=post action=/account/logout><button>Sign out</button></form><h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
     );
     if let Some(billing) = &app.commerce {
         let can_purchase = app.can_purchase_traffic(subject);
@@ -408,7 +412,16 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 }
 
 async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Response {
-    app.github.route(&app.sessions, req).await
+    let resume =
+        req.uri().path() == oauth::CALLBACK_PATH && app.protocol.pending_browser(req.headers());
+    let mut response = app.github.route(&app.sessions, req).await;
+    if resume && response.status() == StatusCode::SEE_OTHER {
+        response.headers_mut().insert(
+            header::LOCATION,
+            axum::http::HeaderValue::from_static("/oauth/consent"),
+        );
+    }
+    response
 }
 
 async fn issue(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -636,10 +649,9 @@ async fn reserve(
     if !app.verify_meter(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(auth::Account::Github(account)) = app.receiver.bearer(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Some(subject) = account.strip_prefix("github-").filter(|s| app.allowed(s)) else {
+    let Some(subject) =
+        mcp_oauth::meter_subject(&app.receiver, &headers).filter(|s| app.allowed(s))
+    else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if let Some(username) = &usage.username {
@@ -689,8 +701,10 @@ async fn reserve(
 }
 
 async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
+    let consent_form =
+        req.method() == axum::http::Method::GET && req.uri().path() == "/oauth/consent";
     let policy = match req.uri().path() {
-        oauth::LOGIN_PATH | oauth::CALLBACK_PATH => "no-referrer",
+        path if path.starts_with("/oauth/") && !consent_form => "no-referrer",
         _ => "same-origin",
     };
     let mut response = next.run(req).await;
@@ -699,12 +713,13 @@ async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        axum::http::HeaderValue::from_static(
-            "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-        ),
-    );
+    headers
+        .entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert_with(|| {
+            axum::http::HeaderValue::from_static(
+                "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            )
+        });
     headers.insert(
         header::REFERRER_POLICY,
         axum::http::HeaderValue::from_static(policy),
@@ -720,6 +735,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/account/token", post(issue))
         .route("/account/logout", post(logout))
         .merge(manage::routes())
+        .merge(mcp_oauth::routes())
         .route(oauth::LOGIN_PATH, get(oauth))
         .route(oauth::CALLBACK_PATH, get(oauth))
         .route(

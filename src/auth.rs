@@ -44,7 +44,15 @@ impl Credentials {
     }
 
     pub(super) fn verify<'a>(&self, token: &'a str) -> Option<(&'a str, &'a str)> {
-        if token.len() > 256 {
+        self.verify_bounded(token, 256)
+    }
+
+    pub(super) fn verify_bounded<'a>(
+        &self,
+        token: &'a str,
+        limit: usize,
+    ) -> Option<(&'a str, &'a str)> {
+        if token.len() > limit {
             return None;
         }
         let (payload, signature) = token.rsplit_once('.')?;
