@@ -99,8 +99,14 @@ struct Pending {
     scope: Scope,
     resource: String,
     browser_origin: String,
-    verified_handle: Option<(String, Option<i64>)>,
+    verified_handle: Option<VerifiedAccount>,
     expires: u64,
+}
+
+struct VerifiedAccount {
+    subject: String,
+    handle: String,
+    lmm_user: Option<i64>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -395,7 +401,12 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     let Some(scope) = Scope::for_resource(&app.settings.public_url, &resource) else {
         return failure("invalid_target");
     };
-    if prefix == "/ssmcp/oauth" && scope != Scope::Publish {
+    if prefix == "/ssmcp/oauth"
+        && scope != Scope::Publish
+        && !app
+            .publisher_frontend(&headers)
+            .is_some_and(|frontend| frontend.hosts_mcp(app.as_ref()))
+    {
         return failure("invalid_target");
     }
     if request.response_type != "code"
@@ -519,7 +530,7 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         if flow
             .verified_handle
             .as_ref()
-            .map(|(owner, _)| owner.as_str())
+            .map(|identity| identity.subject.as_str())
             != Some(subject)
             && !directory.matches_name(subject, name)
         {
@@ -612,19 +623,19 @@ async fn approve(
         && flow
             .verified_handle
             .as_ref()
-            .map(|(owner, _)| owner.as_str())
+            .map(|identity| identity.subject.as_str())
             != Some(subject)
     {
         return failure("invalid_request");
     }
-    if flow.scope == Scope::Publish {
-        let name = &flow.resource[app.settings.public_url.len() + "/tunnel/".len()..];
+    if flow.scope == Scope::Publish || flow.verified_handle.is_some() {
         let Ok(mut directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let registration = if let Some((_, user)) = flow.verified_handle {
-            directory.set_verified_handle(subject, name, user)
+        let registration = if let Some(identity) = flow.verified_handle {
+            directory.set_verified_handle(subject, &identity.handle, identity.lmm_user)
         } else {
+            let name = &flow.resource[app.settings.public_url.len() + "/tunnel/".len()..];
             directory.register_connection(subject, name)
         };
         if let Err(problem) = registration {
@@ -811,7 +822,12 @@ async fn publisher_metadata(State(app): State<Arc<App>>, headers: HeaderMap) -> 
     let Some(frontend) = app.publisher_frontend(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    authorization_metadata(&frontend.origin, "/ssmcp", "/ssmcp/oauth", &["publish"]).into_response()
+    let scopes: &[&str] = if frontend.hosts_mcp(&app) {
+        &["publish", "mcp"]
+    } else {
+        &["publish"]
+    };
+    authorization_metadata(&frontend.origin, "/ssmcp", "/ssmcp/oauth", scopes).into_response()
 }
 
 async fn resource(
@@ -824,7 +840,7 @@ async fn resource(
         return StatusCode::NOT_FOUND.into_response();
     };
     let issuer = if let Some(frontend) = app.publisher_frontend(&headers) {
-        if scope != Scope::Publish {
+        if scope != Scope::Publish && !frontend.hosts_mcp(app.as_ref()) {
             return StatusCode::NOT_FOUND.into_response();
         }
         format!("{}/ssmcp", frontend.origin)
@@ -961,20 +977,24 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         }) else {
             return failure("invalid_request");
         };
-        let requested = current.resource.rsplit('/').next().expect("publish name");
         let handle = identity
             .handle
             .as_deref()
             .and_then(|handle| crate::username::normalize(handle).ok());
-        if !handle
-            .as_deref()
-            .is_some_and(|handle| handle.eq_ignore_ascii_case(requested))
-        {
-            let error = if handle.is_some() {
-                "account_handle_mismatch"
-            } else {
-                "account_handle_required"
-            };
+        let handle_error = match (&handle, current.scope) {
+            (None, _) => Some("account_handle_required"),
+            (Some(handle), Scope::Publish)
+                if !current
+                    .resource
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|requested| handle.eq_ignore_ascii_case(requested)) =>
+            {
+                Some("account_handle_mismatch")
+            }
+            _ => None,
+        };
+        if let Some(error) = handle_error {
             return match query_redirect(
                 &current.request.redirect_uri,
                 &[("error", error), ("state", &current.request.state)],
@@ -996,7 +1016,13 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         } else {
             None
         };
-        current.verified_handle = Some((identity.subject.clone(), user));
+        if let Some(handle) = handle {
+            current.verified_handle = Some(VerifiedAccount {
+                subject: identity.subject.clone(),
+                handle,
+                lmm_user: user,
+            });
+        }
     }
     let Ok(session) = app
         .sessions

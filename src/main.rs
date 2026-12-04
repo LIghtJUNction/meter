@@ -110,6 +110,12 @@ struct PublisherFrontend {
     identity: oidc::Provider,
 }
 
+impl PublisherFrontend {
+    fn hosts_mcp(&self, app: &App) -> bool {
+        self.identity.profile_handles() && self.origin == app.settings.public_url
+    }
+}
+
 struct App {
     settings: Config,
     github: oauth::Github,
