@@ -490,15 +490,26 @@ async fn approve(
     let Some(flow) = pending.remove(key).filter(|flow| flow.expires > now) else {
         return failure("invalid_request");
     };
-    if flow.scope == Scope::Publish
-        && !app.directory.lock().is_ok_and(|directory| {
-            directory.matches_name(
-                subject,
-                &flow.resource[app.settings.public_url.len() + "/tunnel/".len()..],
-            )
-        })
-    {
-        return StatusCode::FORBIDDEN.into_response();
+    if flow.scope == Scope::Publish {
+        let name = &flow.resource[app.settings.public_url.len() + "/tunnel/".len()..];
+        let Ok(mut directory) = app.directory.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if let Err(problem) = directory.register_connection(subject, name) {
+            let error = match problem {
+                crate::Problem::NameTaken => "connection_name_taken",
+                crate::Problem::Invalid => "invalid_connection_name",
+                crate::Problem::Limit => "connection_name_limit",
+                _ => "server_error",
+            };
+            return match query_redirect(
+                &flow.request.redirect_uri,
+                &[("error", error), ("state", &flow.request.state)],
+            ) {
+                Some(location) => Redirect::to(&location).into_response(),
+                None => failure(error),
+            };
+        }
     }
     let (Ok(code), Ok(mut codes)) = (nonce(), app.protocol.codes.lock()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();

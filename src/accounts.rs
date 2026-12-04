@@ -169,6 +169,45 @@ impl Directory {
         self.save(next)
     }
 
+    pub(super) fn register_connection(
+        &mut self,
+        subject: &str,
+        name: &str,
+    ) -> std::result::Result<(), Problem> {
+        if !self.allowed(subject) {
+            return Err(Problem::Invalid);
+        }
+        if self.matches_name(subject, name) {
+            return Ok(());
+        }
+        let name = username::normalize(name).map_err(|_| Problem::Invalid)?;
+        if self.name_taken(subject, &name) {
+            return Err(Problem::NameTaken);
+        }
+        let mut account = self.account(subject);
+        if account.handle.is_none() {
+            account.handle = Some(name);
+        } else if account.aliases.len() >= MAX_ALIASES {
+            return Err(Problem::Limit);
+        } else {
+            account.aliases.insert(name);
+        }
+        let mut next = self.db.clone();
+        next.accounts.insert(subject.to_owned(), account);
+        self.save(next).map_err(|_| Problem::Storage)
+    }
+
+    fn name_taken(&self, subject: &str, name: &str) -> bool {
+        self.db.accounts.iter().any(|(owner, other)| {
+            owner != subject
+                && other
+                    .handle
+                    .iter()
+                    .chain(other.aliases.iter())
+                    .any(|alias| alias.eq_ignore_ascii_case(name))
+        })
+    }
+
     pub(super) fn rename(
         &mut self,
         subject: &str,
@@ -180,14 +219,7 @@ impl Directory {
         if account.handle.as_deref() == Some(name.as_str()) {
             return Ok(());
         }
-        if self.db.accounts.iter().any(|(owner, other)| {
-            owner != subject
-                && other
-                    .handle
-                    .iter()
-                    .chain(other.aliases.iter())
-                    .any(|alias| alias.eq_ignore_ascii_case(&name))
-        }) {
+        if self.name_taken(subject, &name) {
             return Err(Problem::NameTaken);
         }
         if account.handle.is_some() {
