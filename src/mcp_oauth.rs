@@ -638,7 +638,7 @@ async fn exchange(
 async fn metadata(State(app): State<Arc<App>>) -> Json<Value> {
     let url = &app.settings.public_url;
     Json(
-        json!({"issuer":url,"authorization_endpoint":format!("{url}/oauth/authorize"),
+        json!({"issuer":format!("{url}{}", app.settings.oauth_issuer_path),"authorization_endpoint":format!("{url}/oauth/authorize"),
         "token_endpoint":format!("{url}/oauth/token"),"registration_endpoint":format!("{url}/oauth/register"),
         "token_endpoint_auth_methods_supported":["none"],"response_types_supported":["code"],
         "grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],
@@ -652,7 +652,7 @@ async fn resource(State(app): State<Arc<App>>, Path(path): Path<String>) -> Resp
         return StatusCode::NOT_FOUND.into_response();
     };
     Json(
-        json!({"resource":resource,"authorization_servers":[app.settings.public_url],
+        json!({"resource":resource,"authorization_servers":[format!("{}{}", app.settings.public_url, app.settings.oauth_issuer_path)],
         "scopes_supported":[scope.name()],"bearer_methods_supported":["header"]}),
     )
     .into_response()
@@ -674,9 +674,12 @@ pub(super) fn meter_subject<'a>(
     Some(subject)
 }
 
-pub(super) fn routes() -> Router<Arc<App>> {
+pub(super) fn routes(issuer_path: &str) -> Router<Arc<App>> {
     Router::new()
-        .route("/.well-known/oauth-authorization-server", get(metadata))
+        .route(
+            &format!("/.well-known/oauth-authorization-server{issuer_path}"),
+            get(metadata),
+        )
         .route(
             "/.well-known/oauth-protected-resource",
             get(|state| resource(state, Path("mcp".into()))),

@@ -10,6 +10,9 @@ unlimited_github_ids = []
 admin_github_ids = []
 banned_github_ids = []
 
+# Set to "/ssmcp" when the same host runs a separate root issuer.
+# oauth_issuer_path = "/ssmcp"
+
 [oauth.github]
 client_id = "YOUR_GITHUB_CLIENT_ID"
 client_secret_env = "METER_GITHUB_SECRET"

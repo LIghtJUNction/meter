@@ -89,6 +89,8 @@ struct Config {
     unlimited_github_ids: BTreeSet<u64>,
     oauth: oauth::OAuthConfig,
     #[serde(default)]
+    oauth_issuer_path: String,
+    #[serde(default)]
     commerce: CommerceConfig,
     lmm_wallet: Option<core_wallet::Config>,
 }
@@ -149,6 +151,18 @@ impl App {
         let url = commerce::https_origin(&settings.public_url)?;
         if settings.public_url != url.origin().ascii_serialization() {
             return Err("public_url must be an HTTPS origin without a trailing slash".into());
+        }
+        let issuer_path = settings.oauth_issuer_path.as_str();
+        if !issuer_path.is_empty()
+            && (issuer_path.len() > 128
+                || !issuer_path.strip_prefix('/').is_some_and(|path| {
+                    !path.is_empty()
+                        && path
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                }))
+        {
+            return Err("oauth_issuer_path must be one literal path segment".into());
         }
         if !settings.state_dir.is_absolute()
             || settings
@@ -807,7 +821,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/account/traffic", get(account))
         .route("/account/logout", post(logout))
         .merge(manage::routes())
-        .merge(mcp_oauth::routes())
+        .merge(mcp_oauth::routes(&app.settings.oauth_issuer_path))
         .merge(mounts::routes())
         .route(app.github.login_path(), get(oauth))
         .route(app.github.callback_path(), get(oauth))
