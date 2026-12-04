@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::get,
 };
@@ -13,15 +13,7 @@ use axum::{
 use crate::{App, manage};
 
 pub(super) fn routes() -> Router<Arc<App>> {
-    Router::new().route("/", get(index)).route(
-        "/home.css",
-        get(|| async {
-            (
-                [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                include_str!("home.css"),
-            )
-        }),
-    )
+    Router::new().route("/", get(index))
 }
 
 async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -36,16 +28,10 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     } else {
         r#"<a href="/oauth/github">登录</a>"#
     };
-    (
-        [(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'",
-        )],
-        Html(format!(
-            include_str!("home.html"),
-            account_link = account_link,
-            announcement = announcement,
-        )),
-    )
-        .into_response()
+    Html(format!(
+        include_str!("home.html"),
+        account_link = account_link,
+        announcement = announcement,
+    ))
+    .into_response()
 }

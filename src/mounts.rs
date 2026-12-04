@@ -6,7 +6,7 @@ use axum::{
     Router,
     extract::{RawQuery, State},
     http::{HeaderMap, StatusCode, header},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::get,
 };
 use reqwest::RequestBuilder;
@@ -374,7 +374,7 @@ fn render(
         "/",
         |(parent, _)| if parent.is_empty() { "/" } else { parent },
     );
-    let mut html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>挂载资源 · Meter</title><link rel="stylesheet" href="/account/mounts.css"></head><body><main><a class="account-link" href="/account">← 账户</a><h1>挂载资源</h1><section class="browser" aria-label="挂载目录"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
+    let mut html = r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
     if path == "/" {
         html.push_str(r#"<span aria-current="page">根目录</span>"#);
     } else {
@@ -481,14 +481,10 @@ fn render(
     if !message.is_empty() {
         let _ = write!(html, r#"<p class="status">{message}</p>"#);
     }
-    html.push_str("</section></main></body></html>");
+    html.push_str("</div>");
     (
         status,
-        [(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'",
-        )],
-        Html(html),
+        crate::site::document("挂载资源", crate::site::Layout::Mounts, &html),
     )
         .into_response()
 }

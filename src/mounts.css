@@ -1,43 +1,5 @@
-:root {
-    color-scheme: light dark;
-    font: 15px/1.55 system-ui, sans-serif;
-    --page: #faf9f6;
-    --ink: #25241f;
-    --muted: #69665e;
-    --line: #dedbd2;
-    --hover: #f1efe9;
-    --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
-}
-
-@media (prefers-color-scheme: dark) {
-    :root {
-        --page: #191917;
-        --ink: #e9e7e1;
-        --muted: #aba79c;
-        --line: #3d3b35;
-        --hover: #22221e;
-    }
-}
-
-body { margin: 0; background: var(--page); color: var(--ink); }
-main {
-    max-width: 68rem;
-    margin: 0 auto;
-    padding: clamp(2rem, 7vw, 6rem) clamp(1.35rem, 6vw, 4.5rem) 5rem;
-}
-h1 {
-    margin: .95rem 0 clamp(2rem, 5vw, 3.5rem);
-    font-size: clamp(2rem, 5vw, 2.85rem);
-    font-weight: 650;
-    line-height: 1.18;
-    letter-spacing: -.035em;
-}
-a { color: inherit; text-decoration-color: var(--muted); text-underline-offset: .25em; }
-a:hover { text-decoration-color: currentColor; color: var(--ink); }
-a:focus-visible { outline: 1px solid var(--ink); outline-offset: 4px; }
-.account-link { color: var(--muted); text-decoration: none; font-size: .86rem; }
-.account-link:hover { text-decoration: underline; }
-
+.mounts main { max-width: 62rem; }
+.mounts h1 { margin-bottom: clamp(1.6rem, 4vw, 3rem); }
 .toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -48,13 +10,13 @@ a:focus-visible { outline: 1px solid var(--ink); outline-offset: 4px; }
     border-bottom: 1px solid var(--line);
     font-size: .85rem;
 }
-nav {
+.toolbar nav {
     flex: 1 1 11rem;
     overflow-wrap: anywhere;
     font-family: var(--mono);
     color: var(--muted);
 }
-nav [aria-current] { color: var(--ink); }
+.toolbar nav [aria-current] { color: var(--ink); }
 .actions { display: flex; gap: 1.35rem; color: var(--muted); }
 .actions a { text-decoration: none; }
 .actions a:hover { text-decoration: underline; }

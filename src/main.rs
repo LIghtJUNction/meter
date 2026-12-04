@@ -9,6 +9,7 @@ mod mcp_oauth;
 mod mounts;
 mod oauth;
 mod portal;
+mod site;
 mod traffic;
 mod user_policy;
 mod username;
@@ -35,7 +36,7 @@ use axum::{
     extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use commerce::{
@@ -43,6 +44,7 @@ use commerce::{
     store::{Order, OrderState, Settlement},
 };
 use serde::Deserialize;
+use site::page;
 use traffic::TrafficLedger;
 use user_policy::{MonthlyTrafficAllowances, TrafficBudget, TrafficFrame};
 
@@ -332,12 +334,6 @@ impl App {
     }
 }
 
-fn page(body: &str) -> Html<String> {
-    Html(format!(
-        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>Meter</title><main>{body}</main>"
-    ))
-}
-
 async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let announcement = {
         let Ok(directory) = app.directory.lock() else {
@@ -346,9 +342,13 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         manage::message("服务器公告", directory.announcement())
     };
     let Some(subject) = app.subject(&headers) else {
-        return page(&format!(
-            "<h1>Meter</h1>{announcement}<p><a href=/oauth/github>Sign in with GitHub</a></p>"
-        ))
+        return page(
+            "账户",
+            &format!(
+                r#"<h1>账户</h1><p class="intro">登录后查看挂载资源、连接名和流量用量。</p>
+<p><a class="button" href="/oauth/github">用 GitHub 登录</a></p>{announcement}"#
+            ),
+        )
         .into_response();
     };
     let lookup = {
@@ -367,16 +367,21 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let account_name = manage::escape(&account.name());
     let welcome = manage::message("个人欢迎词", &account.announcement);
     let admin = if app.is_admin(subject) {
-        r#" · <a href="/account/admin">用户管理</a>"#
+        r#"<a href="/account/admin">用户管理</a>"#
     } else {
         ""
     };
     let mut html = format!(
-        "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a> · <a href=/account/mounts>挂载资源</a>{admin}</p>{announcement}{welcome}<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p><details><summary>旧版客户端</summary><form method=post action=/account/token><button>签发兼容令牌</button></form></details><form method=post action=/account/logout><button>Sign out</button></form>"
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a>{admin}</nav>
+<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p>
+{announcement}{welcome}"#
     );
+    const ACCOUNT_FOOTER: &str = r#"<footer class="account-footer"><details><summary>旧版客户端</summary><form method="post" action="/account/token"><button>签发兼容令牌</button></form></details>
+<form method="post" action="/account/logout"><button>退出登录</button></form></footer>"#;
     if app.lmm_wallet.is_some() {
-        html.push_str("<h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p>");
-        return page(&html).into_response();
+        html.push_str("<section><h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p></section>");
+        html.push_str(ACCOUNT_FOOTER);
+        return page("账户", &html).into_response();
     }
     let Ok((period, end)) = app.period() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -391,11 +396,11 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     };
     let remaining = quota
         .remaining_bytes
-        .map_or_else(|| "Unlimited".to_owned(), |n| n.to_string());
+        .map_or_else(|| "不限".to_owned(), |n| format!("剩余 {n} 字节"));
     use std::fmt::Write as _;
     let _ = write!(
         html,
-        "<h2>Traffic</h2><p>{period}: {remaining} bytes remaining</p>"
+        "<section><h2>流量用量</h2><p><code>{period}</code> · {remaining}</p></section>"
     );
     if let Some(billing) = &app.commerce {
         let can_purchase = app.can_purchase_traffic(subject);
@@ -429,20 +434,23 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             );
             let currency = &billing.config.currency;
             let expiry = commerce::expiry_label(end, offset).unwrap_or_else(|_| period.clone());
-            html.push_str(&format!("<h2>Buy traffic</h2><p>{price} {currency} before tax per GB. Expires {expiry}.</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>I accept the month-end expiry.</label><button>Create order</button></form>"));
+            html.push_str(&format!("<h2>购买流量</h2><p>每 GB {price} {currency}（税前），到期时间 {expiry}。</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>我确认流量在本月末到期。</label><button>创建订单</button></form>"));
         }
-        html.push_str("<h2>Orders</h2><ul>");
+        html.push_str("<h2>订单记录</h2><ul>");
         for order in orders {
             use std::fmt::Write;
             let _ = write!(
                 html,
-                "<li><a href=/account/traffic/orders/{}>{}</a> · {:?}</li>",
-                order.id, order.period, order.state
+                "<li><a href=/account/traffic/orders/{}>{}</a> · {}</li>",
+                order.id,
+                order.period,
+                order_state(order.state)
             );
         }
         html.push_str("</ul>");
     }
-    page(&html).into_response()
+    html.push_str(ACCOUNT_FOOTER);
+    page("账户", &html).into_response()
 }
 
 async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Response {
@@ -472,7 +480,7 @@ async fn issue(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let name = manage::escape(&directory.account(subject).name());
-    page(&format!("<h1>MCP 令牌</h1><p>连接用户名：<code>{name}</code>。令牌 30 天内有效。</p><textarea readonly rows=4 cols=60>{token}</textarea><p><a href=/account>返回账号</a></p>")).into_response()
+    page("MCP 令牌", &format!("<h1>MCP 令牌</h1><p>连接用户名：<code>{name}</code>。令牌 30 天内有效。</p><textarea readonly rows=4 cols=60>{token}</textarea><p><a href=/account>返回账号</a></p>")).into_response()
 }
 
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -571,7 +579,7 @@ async fn order_action(
 
 fn checkout_link(url: &str, detail: &str) -> Response {
     let url = manage::escape(url);
-    page(&format!(
+    page("付款", &format!(
         r#"<h1>付款</h1><p><a href="{url}" rel="noreferrer">前往 Waffo 收银台</a></p><p><a href="{detail}">返回订单</a></p>"#
     )).into_response()
 }
@@ -585,19 +593,33 @@ fn order_failure(error: Error, detail: &str) -> Response {
         Error::Conflict => "订单状态已变化，请返回订单页查看。",
         _ => "暂时无法打开收银台，订单仍可在订单页查看。",
     };
-    let mut reply = page(&format!(
-        r#"<h1>订单暂未完成</h1><p>{message}</p><p><a href="{detail}">返回订单</a></p>"#
-    ))
+    let mut reply = page(
+        "订单暂未完成",
+        &format!(r#"<h1>订单暂未完成</h1><p>{message}</p><p><a href="{detail}">返回订单</a></p>"#),
+    )
     .into_response();
     *reply.status_mut() = failure(error).status();
     reply
 }
 
+fn order_state(state: OrderState) -> &'static str {
+    match state {
+        OrderState::Reserved => "待付款",
+        OrderState::Paid => "已付款",
+        OrderState::Granted => "已到账",
+        OrderState::PaidExpired => "已付款，流量已过期",
+        OrderState::Cancelled => "已取消",
+    }
+}
+
 fn order_page(order: &Order, detail: &str) -> Response {
     let base = commerce::amount(order.base_minor, order.currency_decimals);
     let mut html = format!(
-        "<h1>订单</h1><p>{} GB，{} {}（税前），{:?}</p>",
-        order.quantity_gb, base, order.currency, order.state
+        "<h1>订单</h1><p>{} GB，{} {}（税前），{}</p>",
+        order.quantity_gb,
+        base,
+        order.currency,
+        order_state(order.state)
     );
     if order.state == OrderState::Reserved {
         let now = commerce::now();
@@ -618,7 +640,7 @@ fn order_page(order: &Order, detail: &str) -> Response {
         }
     }
     html.push_str(r#"<p><a href="/account/traffic">返回流量与订单</a></p>"#);
-    page(&html).into_response()
+    page("订单", &html).into_response()
 }
 
 async fn order(
@@ -757,7 +779,7 @@ async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
         .entry(header::CONTENT_SECURITY_POLICY)
         .or_insert_with(|| {
             axum::http::HeaderValue::from_static(
-                "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+                "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             )
         });
     headers.insert(
@@ -770,6 +792,7 @@ async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
 fn router(app: Arc<App>) -> Router {
     Router::new()
         .merge(home::routes())
+        .route("/site.css", get(site::stylesheet))
         .route("/account", get(account))
         .route("/account/traffic", get(account))
         .route("/account/token", post(issue))

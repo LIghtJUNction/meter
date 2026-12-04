@@ -448,12 +448,12 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return failure("invalid_request");
     };
     let Ok(policy) = HeaderValue::from_str(&format!(
-        "default-src 'none'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'self'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'",
         callback.origin().ascii_serialization()
     )) else {
         return failure("invalid_request");
     };
-    let mut response = crate::page(&format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p><form method=post action=/oauth/consent><input type=hidden name=flow value=\"{}\"><button>授权</button></form>",
+    let mut response = crate::page("授权连接", &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p><form method=post action=/oauth/consent><input type=hidden name=flow value=\"{}\"><button>授权</button></form>",
         escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
     response
         .headers_mut()

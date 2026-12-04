@@ -104,9 +104,9 @@ utc_offset_minutes = {offset}
                 assert request("GET", "/healthz")[0] == 200
 
                 _, _, admin_page = request("GET", "/account/traffic", 123)
-                assert "Unlimited" in admin_page and "Create order" in admin_page
-                assert "Create order" not in request("GET", "/account/traffic", 456)[2]
-                assert "Create order" in request("GET", "/account/traffic", 789)[2]
+                assert "不限" in admin_page and "创建订单" in admin_page
+                assert "创建订单" not in request("GET", "/account/traffic", 456)[2]
+                assert "创建订单" in request("GET", "/account/traffic", 789)[2]
 
                 order = {
                     "nonce": re.search(r"name=nonce value=([0-9a-f]+)", admin_page)[1],
@@ -120,14 +120,14 @@ utc_offset_minutes = {offset}
                 status, headers, _ = request("POST", path, 123, order)
                 assert status == 303
                 detail = headers["Location"]
-                assert "Reserved" in request("GET", detail, 123)[2]
+                assert "待付款" in request("GET", detail, 123)[2]
                 assert request("GET", detail, 456)[0] == 404
                 assert request("POST", path, 123, order)[1]["Location"] == detail
                 duplicate = dict(order, nonce="9" * 32, quantity=2)
                 status, headers, _ = request("POST", path, 123, duplicate)
                 assert status == 303 and headers["Location"] == detail
                 _, _, pending = request("GET", "/account/traffic", 123)
-                assert detail in pending and "Create order" not in pending
+                assert detail in pending and "创建订单" not in pending
                 ledger = json.loads((root / "state/commerce/orders.json").read_text())
                 assert len(ledger["orders"]) == 1
                 assert next(iter(ledger["orders"].values()))["subject"] == "123"

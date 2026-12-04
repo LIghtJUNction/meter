@@ -51,7 +51,11 @@ fn denied(status: StatusCode) -> Response {
     } else {
         "该操作需要相应的账号权限。"
     };
-    (status, page(&format!("<h1>无法访问</h1><p>{message}</p>"))).into_response()
+    (
+        status,
+        page("无法访问", &format!("<h1>无法访问</h1><p>{message}</p>")),
+    )
+        .into_response()
 }
 
 fn edit_permission(app: &App, headers: &HeaderMap, admin: bool) -> Result<String, StatusCode> {
@@ -72,9 +76,10 @@ fn result(result: Result<(), Problem>, location: &str) -> Response {
     };
     (
         status,
-        page(&format!(
-            "<h1>未保存</h1><p>{text}</p><p><a href={location}>返回</a></p>"
-        )),
+        page(
+            "未保存",
+            &format!("<h1>未保存</h1><p>{text}</p><p><a href={location}>返回</a></p>"),
+        ),
     )
         .into_response()
 }
@@ -105,7 +110,7 @@ async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let account = directory.account(subject);
     let name = escape(&account.name());
     let welcome = escape(&account.announcement);
-    page(&format!(r#"<p><a href="/account">账号</a></p><h1>个人设置</h1>
+    page("个人设置", &format!(r#"<h1>个人设置</h1>
         <h2>用户名</h2><p>当前连接名 <code>{name}</code>。初次设置后每个自然月可改一次，旧名仍归当前账号。</p>
         <form method="post" action="/account/settings/name"><label>新用户名 <input name="name" minlength="3" maxlength="32" required></label><button>保存用户名</button></form>
         <h2>个人欢迎词</h2><p>仅在自己的账号页显示。</p>
@@ -180,9 +185,9 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     };
     let announcement = escape(directory.announcement());
     let mut html = format!(
-        r#"<p><a href="/account">账号</a></p><h1>用户管理</h1>
+        r#"<h1>用户管理</h1>
         <h2>服务器公告</h2><form method="post" action="/account/admin/announcement"><label>公告<br><textarea name="text" rows="5" cols="45" maxlength="2048">{announcement}</textarea></label><br><button>发布公告</button></form>
-        <h2>账号</h2><table><thead><tr><th>用户名</th><th>GitHub ID</th><th>状态</th><th>本月剩余额度</th><th>操作</th></tr></thead><tbody>"#
+        <h2>账号</h2><div class="table-scroll"><table><thead><tr><th>用户名</th><th>GitHub ID</th><th>状态</th><th>本月剩余额度</th><th>操作</th></tr></thead><tbody>"#
     );
     for (id, account) in directory.accounts() {
         let Ok(quota) = traffic.snapshot(
@@ -231,8 +236,8 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         }
         html.push_str("</td></tr>");
     }
-    html.push_str("</tbody></table>");
-    page(&html).into_response()
+    html.push_str("</tbody></table></div>");
+    page("用户管理", &html).into_response()
 }
 
 async fn announcement(
