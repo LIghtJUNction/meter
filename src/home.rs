@@ -24,9 +24,9 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         manage::message("服务器公告", directory.announcement())
     };
     let account_link = if app.subject(&headers).is_some() {
-        r#"<a href="/account">账户</a>"#
+        r#"<a href="/account">账户</a>"#.to_owned()
     } else {
-        r#"<a href="/oauth/github">登录</a>"#
+        format!(r#"<a href="{}">登录</a>"#, app.github.login_path())
     };
     Html(format!(
         include_str!("home.html"),

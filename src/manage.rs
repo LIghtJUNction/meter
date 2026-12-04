@@ -45,11 +45,14 @@ pub(super) fn message(title: &str, text: &str) -> String {
     format!("<section><h2>{title}</h2><p>{text}</p></section>")
 }
 
-fn denied(status: StatusCode) -> Response {
+fn denied(app: &App, status: StatusCode) -> Response {
     let message = if status == StatusCode::UNAUTHORIZED {
-        r#"请先<a href="/oauth/github">用 GitHub 登录</a>。"#
+        format!(
+            r#"请先<a href="{}">用 GitHub 登录</a>。"#,
+            app.github.login_path()
+        )
     } else {
-        "该操作需要相应的账号权限。"
+        "该操作需要相应的账号权限。".to_owned()
     };
     (
         status,
@@ -102,7 +105,7 @@ async fn mutate(
 
 async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Some(subject) = app.subject(&headers) else {
-        return denied(StatusCode::UNAUTHORIZED);
+        return denied(&app, StatusCode::UNAUTHORIZED);
     };
     let Ok(directory) = app.directory.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -136,7 +139,7 @@ async fn rename(
 ) -> Response {
     let subject = match edit_permission(&app, &headers, false) {
         Ok(subject) => subject,
-        Err(status) => return denied(status),
+        Err(status) => return denied(&app, status),
     };
     let Ok((period, _)) = commerce::month(commerce::now(), 0) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -158,7 +161,7 @@ async fn welcome(
 ) -> Response {
     let subject = match edit_permission(&app, &headers, false) {
         Ok(subject) => subject,
-        Err(status) => return denied(status),
+        Err(status) => return denied(&app, status),
     };
     let owner = subject.clone();
     result(
@@ -169,10 +172,10 @@ async fn welcome(
 
 async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Some(subject) = app.subject(&headers) else {
-        return denied(StatusCode::UNAUTHORIZED);
+        return denied(&app, StatusCode::UNAUTHORIZED);
     };
     if !app.is_admin(subject) {
-        return denied(StatusCode::FORBIDDEN);
+        return denied(&app, StatusCode::FORBIDDEN);
     }
     let Ok(directory) = app.directory.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -247,7 +250,7 @@ async fn announcement(
 ) -> Response {
     let subject = match edit_permission(&app, &headers, true) {
         Ok(subject) => subject,
-        Err(status) => return denied(status),
+        Err(status) => return denied(&app, status),
     };
     result(
         mutate(app, subject, move |db| db.server_notice(&form.text)).await,
@@ -269,10 +272,10 @@ async fn ban(
 ) -> Response {
     let subject = match edit_permission(&app, &headers, true) {
         Ok(subject) => subject,
-        Err(status) => return denied(status),
+        Err(status) => return denied(&app, status),
     };
     if app.is_admin(&target) || !matches!(form.banned.as_str(), "yes" | "no") {
-        return denied(StatusCode::FORBIDDEN);
+        return denied(&app, StatusCode::FORBIDDEN);
     }
     result(
         mutate(app, subject, move |db| {
@@ -296,7 +299,7 @@ async fn quota(
     Form(form): Form<QuotaForm>,
 ) -> Response {
     if let Err(status) = edit_permission(&app, &headers, true) {
-        return denied(status);
+        return denied(&app, status);
     }
     let adjustment = tokio::task::spawn_blocking(move || {
         let directory = app.directory.lock().map_err(|_| Problem::Storage)?;

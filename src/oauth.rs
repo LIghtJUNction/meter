@@ -22,8 +22,32 @@ use tokio::time::timeout;
 use super::{IO_TIMEOUT, auth::Credentials, portal};
 use crate::Result;
 
-pub(super) const LOGIN_PATH: &str = "/oauth/github";
-pub(super) const CALLBACK_PATH: &str = "/oauth/callback/github";
+const DEFAULT_LOGIN_PATH: &str = "/oauth/github";
+const STATE_PREFIX: &str = "meter-";
+
+fn default_login_path() -> String {
+    DEFAULT_LOGIN_PATH.into()
+}
+
+fn github_oauth_path(path: &str) -> bool {
+    let Some(tail) = ["/oauth/", "/ssmcp/oauth/", "/api/oauth/"]
+        .into_iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    path.len() <= 255
+        && !matches!(
+            path,
+            "/oauth/authorize" | "/oauth/consent" | "/oauth/register" | "/oauth/token"
+        )
+        && tail.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+}
 
 const AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
@@ -44,6 +68,8 @@ struct GithubConfig {
     client_id: String,
     client_secret_env: String,
     redirect_uri: String,
+    #[serde(default = "default_login_path")]
+    login_path: String,
     #[serde(default)]
     allowed_user_ids: Option<BTreeSet<u64>>,
 }
@@ -54,6 +80,8 @@ pub(super) struct Github {
     client_secret: String,
     redirect_uri: String,
     authority: String,
+    login_path: String,
+    callback_path: String,
     allowed_user_ids: Option<BTreeSet<u64>>,
 }
 
@@ -74,7 +102,7 @@ struct GithubUser {
 }
 
 impl Github {
-    pub(super) fn new(config: OAuthConfig) -> Result<Self> {
+    pub(super) fn new(config: OAuthConfig, public_origin: &str) -> Result<Self> {
         let config = config.github;
         let redirect_uri = config.redirect_uri;
         let uri: Uri = redirect_uri.parse()?;
@@ -82,15 +110,19 @@ impl Github {
             .authority()
             .filter(|authority| !authority.as_str().contains('@'))
             .ok_or("GitHub OAuth redirect_uri needs a hostname")?;
+        let callback_path = uri.path().to_owned();
         if uri.scheme_str() != Some("https")
-            || uri.path() != CALLBACK_PATH
             || uri.query().is_some()
             || redirect_uri.contains('#')
+            || redirect_uri != format!("{public_origin}{callback_path}")
+            || !github_oauth_path(&callback_path)
         {
-            return Err(format!(
-                "GitHub OAuth redirect_uri must be an HTTPS URL ending in {CALLBACK_PATH}"
-            )
-            .into());
+            return Err(
+                "GitHub OAuth redirect_uri must be a literal OAuth path on public_url".into(),
+            );
+        }
+        if !github_oauth_path(&config.login_path) || config.login_path == callback_path {
+            return Err("GitHub OAuth login_path must be a distinct literal OAuth path".into());
         }
         if config.client_id.is_empty()
             || config.client_id.len() > 256
@@ -124,8 +156,18 @@ impl Github {
             client_secret,
             redirect_uri,
             authority: authority.to_string(),
+            login_path: config.login_path,
+            callback_path,
             allowed_user_ids: config.allowed_user_ids,
         })
+    }
+
+    pub(super) fn login_path(&self) -> &str {
+        &self.login_path
+    }
+
+    pub(super) fn callback_path(&self) -> &str {
+        &self.callback_path
     }
 
     pub(super) async fn route(&self, credentials: &Credentials, request: Request) -> Response {
@@ -142,7 +184,7 @@ impl Github {
             return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")]).into_response();
         }
 
-        if request.uri().path() == LOGIN_PATH {
+        if request.uri().path() == self.login_path() {
             return self.start(credentials).unwrap_or_else(|_| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -152,6 +194,9 @@ impl Github {
             });
         }
 
+        if request.uri().path() != self.callback_path() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         self.finish(
             credentials,
             callback(credentials, &request),
@@ -204,7 +249,8 @@ impl Github {
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| "cannot generate OAuth state")?;
-        let state = BASE64URL_NOPAD.encode(&random[..32]);
+        // Dispatch only. GitHub callbacks still require the exact signed cookie and PKCE.
+        let state = format!("{STATE_PREFIX}{}", BASE64URL_NOPAD.encode(&random[..32]));
         let verifier = BASE64URL_NOPAD.encode(&random[32..]);
         let challenge = BASE64URL_NOPAD.encode(digest(&SHA256, verifier.as_bytes()).as_ref());
         let query = encode(&[
@@ -319,6 +365,32 @@ mod tests {
     use std::{collections::BTreeMap, convert::Infallible};
     use tokio::net::TcpListener;
 
+    #[test]
+    fn configurable_github_routes_are_literal_and_do_not_overlap_mcp_oauth() {
+        for path in [
+            "/oauth/github",
+            "/oauth/callback/github",
+            "/ssmcp/oauth/github",
+        ] {
+            assert!(github_oauth_path(path), "{path}");
+        }
+        for path in [
+            "/healthz",
+            "/account/settings",
+            "/oauth/authorize",
+            "/oauth/token",
+            "/oauth/github?next=foo",
+            "/oauth/github#fragment",
+            "/oauth/{provider}",
+            "/oauth/a/../b",
+            "/oauth/%2e%2e/github",
+            "/oauth/github/",
+            "/oauth//github",
+        ] {
+            assert!(!github_oauth_path(path), "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn oauth_callback_checks_state_and_uses_verified_github_identity() {
         let credentials = Credentials::new(b"test-server-key");
@@ -331,8 +403,10 @@ mod tests {
             client: Client::builder(TokioExecutor::new()).build(connector),
             client_id: "test-client-id".into(),
             client_secret: "test-client-secret".into(),
-            redirect_uri: "https://relay.example/oauth/callback/github".into(),
+            redirect_uri: "https://relay.example/oauth/github".into(),
             authority: "relay.example".into(),
+            login_path: "/ssmcp/oauth/github".into(),
+            callback_path: "/oauth/github".into(),
             allowed_user_ids: Some(BTreeSet::from([123])),
         };
 
@@ -341,16 +415,22 @@ mod tests {
         let query: BTreeMap<String, String> =
             serde_urlencoded::from_str(location.split_once('?').unwrap().1).unwrap();
         assert_eq!(query["code_challenge_method"], "S256");
+        assert_eq!(query["redirect_uri"], github.redirect_uri);
+        let state = query["state"].strip_prefix(STATE_PREFIX).unwrap();
+        assert_eq!(BASE64URL_NOPAD.decode(state.as_bytes()).unwrap().len(), 32);
         assert!(!location.contains("test-client-secret"));
         let cookie = start.headers()[header::SET_COOKIE].to_str().unwrap();
         assert!(cookie.contains("Secure; HttpOnly; SameSite=Lax"));
         let cookie = cookie.split(';').next().unwrap();
 
         let authorization = |state: &str, cookie: &str| {
-            let request = Request::get(format!("{CALLBACK_PATH}?state={state}&code=github-code"))
-                .header(header::COOKIE, cookie)
-                .body(Body::empty())
-                .unwrap();
+            let request = Request::get(format!(
+                "{}?state={state}&code=github-code",
+                github.callback_path()
+            ))
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap();
             callback(&credentials, &request)
         };
         let dummy = ["http://127.0.0.1:1"; 2];
@@ -393,7 +473,7 @@ mod tests {
                                     assert_eq!(form["code"], "github-code");
                                     assert_eq!(
                                         form["redirect_uri"],
-                                        "https://relay.example/oauth/callback/github"
+                                        "https://relay.example/oauth/github"
                                     );
                                     assert_eq!(
                                         BASE64URL_NOPAD.encode(

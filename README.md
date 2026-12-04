@@ -16,6 +16,20 @@ Sign in with GitHub and open **挂载资源** at `/account/mounts`. The page ope
 
 Set `[meter].public_url` on the receiving daemon to match Meter’s `public_url`. On the device publishing local services, run `ssmcp login <alias-or-user@host>`. A remote MCP client discovers OAuth when it connects to `/mcp` or a specific mount. Both flows use the same GitHub account and issue separate credentials for their requested endpoints. Keep the Meter state directory writable so it can persist rotating refresh grants.
 
+### Share an existing GitHub callback
+
+Set `oauth.github.redirect_uri` to the HTTPS callback registered in GitHub on the configured `public_url`. Meter mounts the callback at the path in that URL. The sign-in path defaults to `/oauth/github`. Set `oauth.github.login_path` to a distinct path when the callback already uses that address.
+
+```toml
+[oauth.github]
+client_id = "YOUR_GITHUB_CLIENT_ID"
+client_secret_env = "METER_GITHUB_SECRET"
+redirect_uri = "https://api.example.com/oauth/github"
+login_path = "/ssmcp/oauth/github"
+```
+
+Forward the configured login and callback paths to Meter. If the primary application shares the exact callback, route that path to Meter when the OAuth `state` matches `^meter-[A-Za-z0-9_-]{43}$`. Forward other states to the primary application. Keep the original query, public Host and flow cookies on both routes. This prefix selects the upstream only. Meter validates the signed flow cookie, exact state and PKCE before exchanging a code.
+
 ## Account administration
 
 Users can set a connection name and a private welcome message at `/account/settings`. Meter preserves migrated names, previous aliases, and monthly rename history in the account directory. The receiver accepts the new name with the same account token. Accounting uses the durable GitHub ID.

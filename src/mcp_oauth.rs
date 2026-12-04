@@ -412,7 +412,7 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     let dest = if app.subject(&headers).is_some() {
         "/oauth/consent"
     } else {
-        crate::oauth::LOGIN_PATH
+        app.github.login_path()
     };
     let mut response = Redirect::to(dest).into_response();
     response

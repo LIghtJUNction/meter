@@ -187,7 +187,7 @@ async fn browse(
     RawQuery(raw): RawQuery,
 ) -> Response {
     let Some(subject) = app.subject(&headers) else {
-        return Redirect::to("/oauth/github").into_response();
+        return Redirect::to(app.github.login_path()).into_response();
     };
     let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();

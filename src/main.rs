@@ -193,7 +193,7 @@ impl App {
         }
 
         let directory = accounts::Directory::open(&state_dir, settings.existing_ledger)?;
-        let github = oauth::Github::new(settings.oauth.clone())?;
+        let github = oauth::Github::new(settings.oauth.clone(), &settings.public_url)?;
         let protocol = mcp_oauth::Flow::open(&state_dir)?;
         let sessions = Credentials::load(&settings.session_key_env)?;
         let receiver = Credentials::load(&settings.receiver_key_env)?;
@@ -346,7 +346,8 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             "账户",
             &format!(
                 r#"<h1>账户</h1><p class="intro">登录后查看挂载资源、连接名和流量用量。</p>
-<p><a class="button" href="/oauth/github">用 GitHub 登录</a></p>{announcement}"#
+<p><a class="button" href="{}">用 GitHub 登录</a></p>{announcement}"#,
+                app.github.login_path()
             ),
         )
         .into_response();
@@ -454,8 +455,8 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 }
 
 async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Response {
-    let resume =
-        req.uri().path() == oauth::CALLBACK_PATH && app.protocol.pending_browser(req.headers());
+    let resume = req.uri().path() == app.github.callback_path()
+        && app.protocol.pending_browser(req.headers());
     let mut response = app.github.route(&app.sessions, req).await;
     if resume && response.status() == StatusCode::SEE_OTHER {
         response.headers_mut().insert(
@@ -808,8 +809,8 @@ fn router(app: Arc<App>) -> Router {
         .merge(manage::routes())
         .merge(mcp_oauth::routes())
         .merge(mounts::routes())
-        .route(oauth::LOGIN_PATH, get(oauth))
-        .route(oauth::CALLBACK_PATH, get(oauth))
+        .route(app.github.login_path(), get(oauth))
+        .route(app.github.callback_path(), get(oauth))
         .route(
             "/account/traffic/orders",
             get(|| async { Redirect::to("/account/traffic") }).post(purchase),
