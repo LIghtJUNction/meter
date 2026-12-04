@@ -1,0 +1,98 @@
+:root {
+    color-scheme: light dark;
+    --page: #faf9f6;
+    --ink: #25241f;
+    --text: #4e4b43;
+    --muted: #6b685e;
+    --line: #dedbd2;
+    --code: #f0eee8;
+    --mono: ui-monospace, "SFMono-Regular", Consolas, monospace;
+    --serif: "Noto Serif CJK SC", "Songti SC", "STSong", SimSun, ui-serif, Georgia, serif;
+    --gutter: clamp(1.4rem, 5vw, 3.5rem);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --page: #191917;
+        --ink: #e9e7e1;
+        --text: #d0cdc3;
+        --muted: #aba79c;
+        --line: #3d3b35;
+        --code: #23231f;
+    }
+}
+
+body { margin: 0; color: var(--ink); background: var(--page); font: 1rem/1.8 system-ui, sans-serif; }
+a { color: inherit; text-decoration-color: var(--muted); text-underline-offset: .24em; }
+a:hover { text-decoration-color: currentColor; }
+a:focus-visible { outline: 1px solid var(--ink); outline-offset: 5px; }
+
+.masthead {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: .35rem 1.25rem;
+    max-width: 62rem;
+    margin: 0 auto;
+    padding: clamp(1.75rem, 5vw, 3.5rem) var(--gutter) 0;
+}
+.wordmark {
+    font: 650 1.12rem var(--mono);
+    letter-spacing: .025em;
+    text-decoration: none;
+}
+.masthead nav { display: flex; flex-wrap: wrap; gap: 0 clamp(.95rem, 3vw, 1.7rem); }
+.masthead nav a {
+    padding-block: .35rem;
+    color: var(--muted);
+    font-size: .84rem;
+    text-decoration: none;
+    white-space: nowrap;
+}
+.masthead nav a:hover, .masthead nav a:focus-visible { color: var(--ink); text-decoration: underline; }
+
+main {
+    max-width: 40rem;
+    margin: 0 auto;
+    padding: clamp(3.5rem, 11vw, 9rem) var(--gutter) clamp(5rem, 13vw, 10rem);
+}
+h1, h2 { font-family: var(--serif); line-height: 1.24; }
+h1 {
+    margin: 0;
+    font-size: clamp(2.2rem, 5vw, 3.8rem);
+    font-weight: 650;
+    letter-spacing: -.045em;
+    text-wrap: balance;
+}
+p { color: var(--text); margin: .8rem 0 0; overflow-wrap: anywhere; }
+.intro {
+    max-width: 34rem;
+    margin-top: 1.65rem;
+    font-size: clamp(1rem, 2vw, 1.12rem);
+    line-height: 1.9;
+}
+main section {
+    margin-top: clamp(2.5rem, 7vw, 4.5rem);
+    padding-top: clamp(1.35rem, 3vw, 2rem);
+    border-top: 1px solid var(--line);
+}
+h2 { margin: 0; font-size: 1.45rem; font-weight: 650; }
+h3 {
+    color: var(--muted);
+    margin: 1.7rem 0 .5rem;
+    font: 500 .8rem/1.5 var(--mono);
+}
+code { font: .9em var(--mono); }
+.intro code { color: var(--ink); }
+pre {
+    margin: 0;
+    padding: .85rem 1rem;
+    border-inline-start: 2px solid var(--line);
+    background: var(--code);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: .9rem/1.65 var(--mono);
+}
+pre code { font: inherit; }
+section[aria-labelledby="install-title"] > p { margin-top: 1.35rem; font-size: .85rem; }

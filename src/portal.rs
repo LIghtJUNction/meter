@@ -17,8 +17,8 @@ pub(crate) fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> 
     matches.next().is_none().then_some(value)
 }
 
-pub(crate) fn session(token: &str, lifetime: &str) -> Response {
-    let mut response = Redirect::to("/").into_response();
+pub(crate) fn session(destination: &str, token: &str, lifetime: &str) -> Response {
+    let mut response = Redirect::to(destination).into_response();
     let cookie = format!("{COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax{lifetime}");
     response.headers_mut().insert(
         header::SET_COOKIE,

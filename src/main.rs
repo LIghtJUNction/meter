@@ -2,6 +2,7 @@ mod accounts;
 mod auth;
 mod commerce;
 mod core_wallet;
+mod home;
 mod http_client;
 mod manage;
 mod mcp_oauth;
@@ -478,7 +479,7 @@ async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if !app.check_origin(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    portal::session("", "; Max-Age=0")
+    portal::session("/", "", "; Max-Age=0")
 }
 
 fn failure(error: Error) -> Response {
@@ -768,7 +769,7 @@ async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
 
 fn router(app: Arc<App>) -> Router {
     Router::new()
-        .route("/", get(account))
+        .merge(home::routes())
         .route("/account", get(account))
         .route("/account/traffic", get(account))
         .route("/account/token", post(issue))

@@ -188,7 +188,7 @@ impl Github {
             }
             Ok(Ok(user)) => credentials
                 .issue_github_session(user.id)
-                .map(|token| portal::session(&token, ""))
+                .map(|token| portal::session("/account", &token, ""))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
             _ => (
                 StatusCode::BAD_GATEWAY,
@@ -431,7 +431,7 @@ mod tests {
             .finish(&credentials, code(), [&token_url, &user_url])
             .await;
         assert_eq!(reply.status(), StatusCode::SEE_OTHER);
-        assert_eq!(reply.headers()[header::LOCATION], "/");
+        assert_eq!(reply.headers()[header::LOCATION], "/account");
         let session = reply.headers()[header::SET_COOKIE].to_str().unwrap();
         let session = session
             .split(';')
