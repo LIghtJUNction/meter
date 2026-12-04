@@ -1,0 +1,622 @@
+//! The signed-in, read-only view of the account's SSMCP mount tree.
+
+use std::{fmt::Write as _, sync::Arc, time::Duration};
+
+use axum::{
+    Router,
+    extract::{RawQuery, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+    routing::get,
+};
+use reqwest::RequestBuilder;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    App, Result,
+    manage::escape,
+    mcp_oauth::{Scope, issue_access},
+};
+
+const PAGE: &str = "/account/mounts";
+const PROTOCOL: &str = "2025-11-25";
+const SESSION: &str = "mcp-session-id";
+const MAX_REPLY: usize = 8 * 1024 * 1024;
+
+pub(super) fn client() -> Result<reqwest::Client> {
+    Ok(crate::http_client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(10))
+        .build()?)
+}
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new().route(PAGE, get(browse)).route(
+        "/account/mounts.css",
+        get(|| async {
+            (
+                [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                include_str!("mounts.css"),
+            )
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Query {
+    path: Option<String>,
+    preview: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Listing {
+    path: String,
+    entries: Vec<Entry>,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    name: String,
+    kind: Kind,
+    #[serde(rename = "resourceType")]
+    resource_type: Option<ResourceType>,
+    #[serde(rename = "modifiedAt")]
+    modified_at: Option<i64>,
+    permissions: Option<String>,
+    size: Option<u64>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Directory,
+    Mcp,
+    File,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ResourceType {
+    Meta,
+    Skills,
+    Skill,
+    Cli2mcp,
+    Mcp,
+    File,
+    Directory,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Entry {
+    fn label(&self) -> &'static str {
+        match self.resource_type {
+            Some(ResourceType::Meta) => "Meta MCP",
+            Some(ResourceType::Skills) => "Skills",
+            Some(ResourceType::Skill) => "Skill",
+            Some(ResourceType::Cli2mcp) => "CLI2MCP",
+            Some(ResourceType::Mcp) => "MCP",
+            Some(ResourceType::File) => "文件",
+            Some(ResourceType::Directory) => "文件夹",
+            _ if self.kind == Kind::File => "文件",
+            _ if self.kind == Kind::Directory => "目录",
+            _ => "MCP",
+        }
+    }
+}
+
+enum Contents {
+    Listing(Listing),
+    Text(String),
+}
+
+#[derive(Clone, Copy)]
+enum View {
+    Directory,
+    File,
+}
+
+enum BrowseError {
+    Unavailable,
+    Quota,
+    DirectoryMissing,
+    TextUnavailable,
+    InvalidReply,
+}
+
+impl From<reqwest::Error> for BrowseError {
+    fn from(_: reqwest::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+fn valid_segment(value: &str) -> bool {
+    !matches!(value, "" | "." | "..")
+        && !value
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+}
+
+fn valid_path(path: &str) -> bool {
+    path.len() <= 4096
+        && (path == "/"
+            || path
+                .strip_prefix('/')
+                .is_some_and(|tail| tail.split('/').all(valid_segment)))
+}
+
+fn child(parent: &str, name: &str) -> String {
+    format!("{}/{name}", parent.trim_end_matches('/'))
+}
+
+fn link(path: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("path", path)
+        .finish();
+    format!("{PAGE}?{query}")
+}
+
+async fn browse(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let Some(subject) = app.subject(&headers) else {
+        return Redirect::to("/oauth/github").into_response();
+    };
+    let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let path = query.path.as_deref().unwrap_or("/");
+    if !valid_path(path) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let origin = &app.settings.public_url;
+    let endpoint = format!("{origin}/mcp");
+    let Ok(token) = issue_access(
+        &app,
+        subject,
+        Scope::Mcp,
+        &endpoint,
+        Duration::from_secs(60),
+    ) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let view = if query.preview == Some(true) {
+        View::File
+    } else {
+        View::Directory
+    };
+    let contents = load(&app.mounts_client, &endpoint, &token, path, view).await;
+    render(origin, path, view, contents)
+}
+
+async fn load(
+    client: &reqwest::Client,
+    endpoint: &str,
+    token: &str,
+    path: &str,
+    view: View,
+) -> std::result::Result<Contents, BrowseError> {
+    let post = |body: Value| {
+        client
+            .post(endpoint)
+            .bearer_auth(token)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .body(body.to_string())
+    };
+    let initialized = post(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {
+            "protocolVersion": PROTOCOL, "capabilities": {},
+            "clientInfo": {"name": "meter", "version": env!("CARGO_PKG_VERSION")}
+        }
+    }))
+    .send()
+    .await?;
+    check_status(&initialized)?;
+    let session = initialized
+        .headers()
+        .get(SESSION)
+        .filter(|value| value.len() == 32 && value.as_bytes().iter().all(u8::is_ascii_hexdigit))
+        .cloned()
+        .ok_or(BrowseError::InvalidReply)?;
+
+    let listing = async {
+        let info = rpc_result(initialized, 1).await?;
+        if info["serverInfo"]["name"] != "ssmcp-meta" {
+            return Err(BrowseError::InvalidReply);
+        }
+        let version = info["protocolVersion"]
+            .as_str()
+            .filter(|v| matches!(*v, PROTOCOL | "2025-06-18" | "2025-03-26"))
+            .ok_or(BrowseError::InvalidReply)?;
+        let session_post = |body| -> RequestBuilder {
+            post(body)
+                .header(SESSION, &session)
+                .header("mcp-protocol-version", version)
+        };
+        let ready = session_post(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .send()
+            .await?;
+        check_status(&ready)?;
+        let arguments = json!({"path": path});
+        let command = match view {
+            // Older publishers accept this form for their ASCII-only mount namespace.
+            View::Directory
+                if path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._~-!$".contains(&b)) =>
+            {
+                format!("ls {path}")
+            }
+            View::Directory => format!("ls {arguments}"),
+            View::File => format!("read {arguments}"),
+        };
+        let response = session_post(json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "shell", "arguments": {"command": command}}
+        }))
+        .send()
+        .await?;
+        let mut value = rpc_result(response, 2).await?;
+        if value["isError"] == true {
+            return Err(match view {
+                View::File => BrowseError::TextUnavailable,
+                View::Directory if value["content"][0]["text"] == "directory not found" => {
+                    BrowseError::DirectoryMissing
+                }
+                View::Directory => BrowseError::InvalidReply,
+            });
+        }
+        let mut structured = value["structuredContent"].take();
+        if let View::File = view {
+            if structured["path"] != path {
+                return Err(BrowseError::InvalidReply);
+            }
+            return structured["text"]
+                .take()
+                .as_str()
+                .map(|text| Contents::Text(text.to_owned()))
+                .ok_or(BrowseError::InvalidReply);
+        }
+        let mut listing: Listing =
+            serde_json::from_value(structured).map_err(|_| BrowseError::InvalidReply)?;
+        if listing.path != path
+            || !listing
+                .entries
+                .iter()
+                .all(|entry| valid_segment(&entry.name))
+        {
+            return Err(BrowseError::InvalidReply);
+        }
+        listing.entries.sort_by(|a, b| {
+            (a.kind != Kind::Directory, &a.name).cmp(&(b.kind != Kind::Directory, &b.name))
+        });
+        Ok(Contents::Listing(listing))
+    }
+    .await;
+
+    let _ = client
+        .delete(endpoint)
+        .bearer_auth(token)
+        .header(SESSION, session)
+        .header("mcp-protocol-version", PROTOCOL)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await;
+    listing
+}
+
+fn check_status(response: &reqwest::Response) -> std::result::Result<(), BrowseError> {
+    match response.status() {
+        status if status.is_success() => Ok(()),
+        StatusCode::PAYMENT_REQUIRED => Err(BrowseError::Quota),
+        StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE => Err(BrowseError::Unavailable),
+        _ => Err(BrowseError::InvalidReply),
+    }
+}
+
+async fn rpc_result(
+    mut response: reqwest::Response,
+    id: u64,
+) -> std::result::Result<Value, BrowseError> {
+    check_status(&response)?;
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if data.len() + chunk.len() > MAX_REPLY {
+            return Err(BrowseError::InvalidReply);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    let mut message: Value =
+        serde_json::from_slice(&data).map_err(|_| BrowseError::InvalidReply)?;
+    if message["jsonrpc"] != "2.0" || message["id"] != id || !message["result"].is_object() {
+        return Err(BrowseError::InvalidReply);
+    }
+    Ok(message["result"].take())
+}
+
+fn preview_link(path: &str) -> String {
+    format!("{}&amp;preview=true", link(path))
+}
+
+fn modified_time(seconds: Option<i64>) -> String {
+    let Some(stamp) =
+        seconds.and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
+    else {
+        return "—".to_owned();
+    };
+    format!(
+        "{} {:02}:{:02} UTC",
+        stamp.date(),
+        stamp.hour(),
+        stamp.minute()
+    )
+}
+
+fn render(
+    origin: &str,
+    path: &str,
+    view: View,
+    contents: std::result::Result<Contents, BrowseError>,
+) -> Response {
+    let current = match view {
+        View::Directory => link(path),
+        View::File => preview_link(path),
+    };
+    let parent = path.rsplit_once('/').map_or(
+        "/",
+        |(parent, _)| if parent.is_empty() { "/" } else { parent },
+    );
+    let mut html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>挂载资源 · Meter</title><link rel="stylesheet" href="/account/mounts.css"></head><body><main><a href="/account">← 账户</a><h1>挂载资源</h1><section class="browser" aria-label="挂载目录"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
+    if path == "/" {
+        html.push_str(r#"<span aria-current="page">根目录</span>"#);
+    } else {
+        html.push_str(r#"<a href="/account/mounts">根目录</a>"#);
+        let mut prefix = String::new();
+        for part in path[1..].split('/') {
+            prefix = child(&prefix, part);
+            if prefix == path {
+                let _ = write!(
+                    html,
+                    r#" <span aria-hidden="true">/</span> <span aria-current="page">{}</span>"#,
+                    escape(part)
+                );
+            } else {
+                let _ = write!(
+                    html,
+                    r#" <span aria-hidden="true">/</span> <a href="{}">{}</a>"#,
+                    link(&prefix),
+                    escape(part)
+                );
+            }
+        }
+    }
+    html.push_str("</nav>");
+    if path != "/" {
+        let _ = write!(html, r#"<a href="{}">上一级</a>"#, link(parent));
+    }
+    let _ = write!(html, r#"<a href="{current}">刷新</a></div>"#);
+
+    let (status, message) = match contents {
+        Ok(Contents::Text(text)) => {
+            let _ = write!(
+                html,
+                "<pre class=preview><code>{}</code></pre>",
+                escape(&text)
+            );
+            (StatusCode::OK, "")
+        }
+        Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == "/" => (
+            StatusCode::OK,
+            "当前没有可浏览的挂载。发布端可能离线，也可能尚未挂载资源。",
+        ),
+        Ok(Contents::Listing(listing)) if listing.entries.is_empty() => {
+            (StatusCode::OK, "此目录为空。")
+        }
+        Ok(Contents::Listing(listing)) => {
+            html.push_str(r#"<div class="table-scroll"><table><thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">修改时间</th><th scope="col">权限</th><th scope="col">大小 / MCP 地址</th></tr></thead><tbody>"#);
+            for entry in listing.entries {
+                let target = child(path, &entry.name);
+                let name = escape(&entry.name);
+                let label = entry.label();
+                let modified = modified_time(entry.modified_at);
+                let permissions = escape(entry.permissions.as_deref().unwrap_or("—"));
+                let native = matches!(
+                    entry.resource_type,
+                    Some(ResourceType::Directory | ResourceType::File)
+                ) || entry.kind == Kind::File;
+                let detail = if native {
+                    entry
+                        .size
+                        .map_or_else(|| "—".to_owned(), |size| format!("{size} B"))
+                } else {
+                    escape(&format!("{origin}/mcp{target}"))
+                };
+                let mark = if entry.kind == Kind::Directory {
+                    "mark folder"
+                } else {
+                    "mark"
+                };
+                let name = match entry.kind {
+                    Kind::Directory if valid_path(&target) => {
+                        format!(r#"<a href="{}">{name}</a>"#, link(&target))
+                    }
+                    Kind::File if valid_path(&target) => {
+                        format!(r#"<a href="{}">{name}</a>"#, preview_link(&target))
+                    }
+                    _ => name,
+                };
+                let _ = write!(
+                    html,
+                    r#"<tr><td><span class="{mark}" aria-hidden="true"></span>{name}</td><td>{label}</td><td>{modified}</td><td>{permissions}</td><td><code>{detail}</code></td></tr>"#
+                );
+            }
+            html.push_str("</tbody></table></div>");
+            (StatusCode::OK, "")
+        }
+        Err(BrowseError::TextUnavailable) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "无法预览此文件。仅支持不超过 256 KiB 的 UTF-8 文本。",
+        ),
+        Err(BrowseError::Quota) => (StatusCode::PAYMENT_REQUIRED, "流量额度不足。"),
+        Err(BrowseError::DirectoryMissing) => (StatusCode::NOT_FOUND, "目录已移除或发布端离线。"),
+        Err(BrowseError::Unavailable) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "暂时无法读取挂载目录。请稍后刷新。",
+        ),
+        Err(BrowseError::InvalidReply) => {
+            (StatusCode::BAD_GATEWAY, "接收端未返回可识别的挂载目录。")
+        }
+    };
+    if !message.is_empty() {
+        let _ = write!(html, r#"<p class="status">{message}</p>"#);
+    }
+    html.push_str("</section></main></body></html>");
+    (
+        status,
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'self'; base-uri 'none'; frame-ancestors 'none'",
+        )],
+        Html(html),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BrowseError, Contents, PROTOCOL, SESSION, View, client, load, render};
+    use axum::{
+        Json, Router,
+        body::to_bytes,
+        http::{HeaderMap, StatusCode, header},
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    use serde_json::{Value, json};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::net::TcpListener;
+
+    const ID: &str = "aabbccdd00112233aabbccdd00112233";
+    const FILE: &str = "/文档/<draft>.txt";
+
+    async fn receiver(headers: HeaderMap, Json(message): Json<Value>) -> Response {
+        assert_eq!(headers[header::AUTHORIZATION], "Bearer browser-account");
+        let result = match message["method"].as_str() {
+            Some("initialize") => {
+                assert!(!headers.contains_key(SESSION));
+                return (
+                    [(SESSION, ID)],
+                    Json(json!({"jsonrpc":"2.0","id":1,"result":{
+                        "protocolVersion": PROTOCOL, "serverInfo": {"name": "ssmcp-meta"}
+                    }})),
+                )
+                    .into_response();
+            }
+            Some(method) => {
+                assert_eq!(headers[SESSION], ID);
+                assert_eq!(headers["mcp-protocol-version"], PROTOCOL);
+                if method == "notifications/initialized" {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                assert_eq!(method, "tools/call");
+                assert_eq!(message["params"]["name"], "shell");
+                if message["params"]["arguments"]["command"]
+                    == format!("ls {}", json!({"path":"/文档"}))
+                {
+                    json!({"path":"/文档","entries":[
+                        {"name":"<draft>.txt","kind":"file","resourceType":"file","permissions":"0600","modifiedAt":1700000000,"size":14},
+                        {"name":"sub","kind":"directory","resourceType":"directory"}
+                    ]})
+                } else {
+                    assert_eq!(
+                        message["params"]["arguments"]["command"],
+                        format!("read {}", json!({"path":FILE}))
+                    );
+                    json!({"path":FILE,"text":"<script>escaped</script>"})
+                }
+            }
+            None => panic!("missing RPC method"),
+        };
+        Json(json!({"jsonrpc":"2.0","id":2,"result":{"structuredContent":result}})).into_response()
+    }
+
+    async fn html(response: Response) -> String {
+        assert_eq!(response.status(), StatusCode::OK);
+        let data = to_bytes(response.into_body(), 65536)
+            .await
+            .expect("HTML body");
+        String::from_utf8(data.to_vec()).expect("UTF-8 HTML")
+    }
+
+    #[tokio::test]
+    async fn browses_and_previews_native_mounts_with_a_closed_rpc_session() {
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let observed = deletes.clone();
+        let router = Router::new().route(
+            "/mcp",
+            post(receiver).delete(move |headers: HeaderMap| {
+                let observed = observed.clone();
+                async move {
+                    assert_eq!(headers[SESSION], ID);
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock receiver");
+        let endpoint = format!("http://{}/mcp", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async { axum::serve(listener, router).await });
+        let client = client().expect("HTTP client");
+        let list = load(
+            &client,
+            &endpoint,
+            "browser-account",
+            "/文档",
+            View::Directory,
+        )
+        .await;
+        let directory = html(render(
+            "https://test.example",
+            "/文档",
+            View::Directory,
+            list,
+        ))
+        .await;
+        assert!(directory.find(">sub</a>") < directory.find("&lt;draft&gt;.txt</a>"));
+        assert!(directory.contains("&amp;preview=true"));
+        assert!(directory.contains("0600"));
+        assert!(directory.contains("2023-11-14"));
+        assert!(!directory.contains("<draft>"));
+
+        let preview = load(&client, &endpoint, "browser-account", FILE, View::File).await;
+        assert!(matches!(preview, Ok(Contents::Text(_))));
+        let file = html(render("https://test.example", FILE, View::File, preview)).await;
+        assert!(file.contains("&lt;script&gt;escaped&lt;/script&gt;"));
+        assert!(!file.contains("<script>"));
+        assert_eq!(deletes.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            render(
+                "https://test.example",
+                "/",
+                View::Directory,
+                Err(BrowseError::Quota)
+            )
+            .status(),
+            StatusCode::PAYMENT_REQUIRED
+        );
+        server.abort();
+    }
+}

@@ -8,6 +8,10 @@ Build with `cargo build --locked`. Copy `meter.example.toml`, configure the HTTP
 
 Run `target/debug/meter /path/to/meter.toml`. The reverse proxy should forward the public Host and route `/account`, `/account/*`, `/oauth/*`, and `/.well-known/*` to Meter. Send the configured Waffo webhook URL to `/payments/waffo/webhook`. Keep `/internal/reserve` accessible only from the receiver.
 
+## Browse mounted resources
+
+Sign in with GitHub and open **挂载资源** at `/account/mounts`. The page opens the current account's SSMCP root and lists one level at a time. With a publisher that supports native file mounts, the browser shows modification time and permissions and previews UTF-8 text. Meter uses its configured HTTPS origin to reach `/mcp`, which must be accessible from the Meter host.
+
 ## OAuth connections
 
 Set `[meter].public_url` on the receiving daemon to match Meter’s `public_url`. On the device publishing local services, run `ssmcp login <alias-or-user@host>`. A remote MCP client discovers OAuth when it connects to `/mcp` or a specific mount. Both flows use the same GitHub account and issue separate credentials for their requested endpoints. Keep the Meter state directory writable so it can persist rotating refresh grants.

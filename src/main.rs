@@ -5,6 +5,7 @@ mod core_wallet;
 mod http_client;
 mod manage;
 mod mcp_oauth;
+mod mounts;
 mod oauth;
 mod portal;
 mod traffic;
@@ -93,6 +94,7 @@ struct App {
     settings: Config,
     github: oauth::Github,
     protocol: mcp_oauth::Flow,
+    mounts_client: reqwest::Client,
     sessions: Credentials,
     receiver: Credentials,
     meter_key: ring::hmac::Key,
@@ -221,6 +223,7 @@ impl App {
             settings,
             github,
             protocol,
+            mounts_client: mounts::client()?,
             sessions,
             receiver,
             meter_key: usage_key,
@@ -368,7 +371,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         ""
     };
     let mut html = format!(
-        "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a>{admin}</p>{announcement}{welcome}<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p><details><summary>旧版客户端</summary><form method=post action=/account/token><button>签发兼容令牌</button></form></details><form method=post action=/account/logout><button>Sign out</button></form>"
+        "<h1>{account_name}</h1><p><a href=/account/settings>个人设置</a> · <a href=/account/mounts>挂载资源</a>{admin}</p>{announcement}{welcome}<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p><details><summary>旧版客户端</summary><form method=post action=/account/token><button>签发兼容令牌</button></form></details><form method=post action=/account/logout><button>Sign out</button></form>"
     );
     if app.lmm_wallet.is_some() {
         html.push_str("<h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p>");
@@ -772,6 +775,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/account/logout", post(logout))
         .merge(manage::routes())
         .merge(mcp_oauth::routes())
+        .merge(mounts::routes())
         .route(oauth::LOGIN_PATH, get(oauth))
         .route(oauth::CALLBACK_PATH, get(oauth))
         .route(

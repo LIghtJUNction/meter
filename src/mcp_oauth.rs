@@ -144,6 +144,17 @@ fn hash(value: &str) -> String {
     BASE64URL_NOPAD.encode(digest::digest(&digest::SHA256, value.as_bytes()).as_ref())
 }
 
+pub(super) fn issue_access(
+    app: &App,
+    subject: &str,
+    scope: Scope,
+    resource: &str,
+    lifetime: Duration,
+) -> Result<String> {
+    let value = format!("{subject}~{}~{}", scope.name(), hash(resource));
+    app.receiver.sign("gh-oauth1", &value, lifetime)
+}
+
 fn failure(code: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({"error":code}))).into_response()
 }
@@ -597,19 +608,13 @@ async fn exchange(
     if !app.allowed(&grant.subject) {
         return failure("invalid_grant");
     }
-    let value = format!(
-        "{}~{}~{}",
-        grant.subject,
-        grant.scope.name(),
-        hash(&grant.resource)
-    );
     let lifetime = ACCESS.min(Duration::from_secs(
         grant.expires.saturating_sub(crate::commerce::now()),
     ));
     if lifetime.is_zero() {
         return failure("invalid_grant");
     }
-    match app.receiver.sign("gh-oauth1", &value, lifetime) {
+    match issue_access(&app, &grant.subject, grant.scope, &grant.resource, lifetime) {
         Ok(token) => Json(
             json!({"access_token":token,"token_type":"Bearer","expires_in":lifetime.as_secs(),
             "refresh_token":refresh,"scope":grant.scope.name()}),
