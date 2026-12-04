@@ -160,6 +160,27 @@ fn link(path: &str) -> String {
     format!("{PAGE}?{query}")
 }
 
+fn publisher_target(path: &str) -> Option<(&str, &str)> {
+    if path == "/_hosts" {
+        return Some((path, "/"));
+    }
+    let tail = path.strip_prefix("/_hosts/")?;
+    let (name, _) = tail.split_once('/').unwrap_or((tail, ""));
+    if name.len() > 64
+        || !name
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return None;
+    }
+    let (mount, relative) = path.split_at("/_hosts/".len() + name.len());
+    Some((mount, if relative.is_empty() { "/" } else { relative }))
+}
+
 async fn browse(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -176,7 +197,8 @@ async fn browse(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let origin = &app.settings.public_url;
-    let endpoint = format!("{origin}/mcp");
+    let (publisher, relative) = publisher_target(path).unwrap_or(("", path));
+    let endpoint = format!("{origin}/mcp{publisher}");
     let Ok(token) = issue_access(
         &app,
         subject,
@@ -191,7 +213,7 @@ async fn browse(
     } else {
         View::Directory
     };
-    let contents = load(&app.mounts_client, &endpoint, &token, path, view).await;
+    let contents = load(&app.mounts_client, &endpoint, &token, relative, view).await;
     render(origin, path, view, contents)
 }
 

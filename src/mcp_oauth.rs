@@ -651,9 +651,6 @@ pub(super) fn meter_subject<'a>(
     credentials: &auth::Credentials,
     headers: &'a HeaderMap,
 ) -> Option<&'a str> {
-    if let Some(auth::Account::Github(name)) = credentials.bearer(headers) {
-        return name.strip_prefix("github-");
-    }
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
     if values.next().is_some() || !scheme.eq_ignore_ascii_case("Bearer") {

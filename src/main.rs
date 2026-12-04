@@ -376,7 +376,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 <p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p>
 {announcement}{welcome}"#
     );
-    const ACCOUNT_FOOTER: &str = r#"<footer class="account-footer"><details><summary>旧版客户端</summary><form method="post" action="/account/token"><button>签发兼容令牌</button></form></details>
+    const ACCOUNT_FOOTER: &str = r#"<footer class="account-footer">
 <form method="post" action="/account/logout"><button>退出登录</button></form></footer>"#;
     if app.lmm_wallet.is_some() {
         html.push_str("<section><h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p></section>");
@@ -464,23 +464,6 @@ async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Resp
         );
     }
     response
-}
-
-async fn issue(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let Some(subject) = app.subject(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    if !app.check_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Ok(token) = app.receiver.issue_github_token(subject) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let Ok(directory) = app.directory.lock() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let name = manage::escape(&directory.account(subject).name());
-    page("MCP 令牌", &format!("<h1>MCP 令牌</h1><p>连接用户名：<code>{name}</code>。令牌 30 天内有效。</p><textarea readonly rows=4 cols=60>{token}</textarea><p><a href=/account>返回账号</a></p>")).into_response()
 }
 
 async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -714,14 +697,40 @@ async fn reserve(
         if usage.bytes != 0 {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let Ok(directory) = app.directory.lock() else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        let matches = {
+            let Ok(directory) = app.directory.lock() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            directory.matches_name(subject, username)
         };
-        return if directory.matches_name(subject, username) {
-            StatusCode::NO_CONTENT.into_response()
-        } else {
-            StatusCode::FORBIDDEN.into_response()
-        };
+        if !matches {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let multiple = app.is_admin(subject)
+            || app.period().ok().is_some_and(|(period, _)| {
+                app.traffic
+                    .lock()
+                    .ok()
+                    .and_then(|traffic| {
+                        traffic
+                            .snapshot(
+                                subject,
+                                &period,
+                                app.settings.commerce.utc_offset_minutes,
+                                app.budget(subject),
+                            )
+                            .ok()
+                    })
+                    .is_some_and(|quota| quota.paid_bytes > 0)
+            });
+        return (
+            StatusCode::NO_CONTENT,
+            [(
+                "x-ssmcp-publisher-policy",
+                if multiple { "multiple" } else { "single" },
+            )],
+        )
+            .into_response();
     }
     if usage.bytes == 0 {
         return StatusCode::NO_CONTENT.into_response();
@@ -795,7 +804,6 @@ fn router(app: Arc<App>) -> Router {
         .route("/site.css", get(site::stylesheet))
         .route("/account", get(account))
         .route("/account/traffic", get(account))
-        .route("/account/token", post(issue))
         .route("/account/logout", post(logout))
         .merge(manage::routes())
         .merge(mcp_oauth::routes())

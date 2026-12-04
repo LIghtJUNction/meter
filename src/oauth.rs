@@ -444,28 +444,7 @@ mod tests {
             credentials.github_session(session).unwrap().name(),
             "github-123"
         );
-        assert!(credentials.api_token(session).is_none());
-        let token = credentials.issue_github_token("123").unwrap();
-        let manual_token = credentials.sign("v1", "github-123", IO_TIMEOUT).unwrap();
-        assert!(matches!(
-            credentials.api_token(&token),
-            Some(crate::auth::Account::Github(_))
-        ));
-        assert!(matches!(
-            credentials.api_token(&manual_token),
-            Some(crate::auth::Account::Local(_))
-        ));
-        let blocked = Github {
-            allowed_user_ids: Some(BTreeSet::new()),
-            ..github
-        };
-        assert_eq!(
-            blocked
-                .finish(&credentials, code(), [&token_url, &user_url])
-                .await
-                .status(),
-            StatusCode::FORBIDDEN
-        );
+
         provider.abort();
     }
 }

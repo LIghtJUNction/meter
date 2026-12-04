@@ -1,24 +1,17 @@
-use axum::http::{HeaderMap, header};
 use data_encoding::BASE64URL_NOPAD;
 use ring::hmac;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::Result;
 
-const TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const WEB_SESSION_LIFETIME: Duration = Duration::from_secs(8 * 60 * 60);
 
 #[derive(Clone, Copy)]
-pub(super) enum Account<'a> {
-    Local(&'a str),
-    Github(&'a str),
-}
+pub(super) struct Account<'a>(&'a str);
 
 impl<'a> Account<'a> {
     pub(super) fn name(self) -> &'a str {
-        match self {
-            Self::Local(name) | Self::Github(name) => name,
-        }
+        self.0
     }
 }
 
@@ -75,30 +68,6 @@ impl Credentials {
         let ("gh-web1", name) = self.verify(token)? else {
             return None;
         };
-        Some(Account::Github(name))
-    }
-
-    pub(super) fn issue_github_token(&self, subject: &str) -> Result<String> {
-        if !crate::commerce::valid_subject(subject) {
-            return Err("invalid GitHub subject".into());
-        }
-        self.sign("gh1", &format!("github-{subject}"), TOKEN_LIFETIME)
-    }
-
-    pub(super) fn api_token<'a>(&self, token: &'a str) -> Option<Account<'a>> {
-        match self.verify(token)? {
-            ("v1", name) => Some(Account::Local(name)),
-            ("gh1", name) => Some(Account::Github(name)),
-            _ => None,
-        }
-    }
-
-    pub(super) fn bearer<'a>(&self, headers: &'a HeaderMap) -> Option<Account<'a>> {
-        let mut values = headers.get_all(header::AUTHORIZATION).iter();
-        let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
-        if values.next().is_some() || !scheme.eq_ignore_ascii_case("Bearer") {
-            return None;
-        }
-        self.api_token(token)
+        Some(Account(name))
     }
 }
