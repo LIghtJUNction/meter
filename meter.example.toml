@@ -46,3 +46,5 @@ environment = "test"
 # For providers that require RFC 8707 resource indicators:
 # resource = "https://accounts.example.com/api/oauth2"
 # require_issuer = true
+# Use the authorized provider's preferred_username as the publisher handle.
+# profile_handles = true

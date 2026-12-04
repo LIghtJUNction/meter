@@ -99,6 +99,7 @@ struct Pending {
     scope: Scope,
     resource: String,
     browser_origin: String,
+    verified_handle: Option<(String, Option<i64>)>,
     expires: u64,
 }
 
@@ -449,10 +450,14 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
             scope,
             resource,
             browser_origin: browser_origin.to_owned(),
+            verified_handle: None,
             expires: now + 600,
         },
     );
-    let dest = if app.subject(&headers).is_some() {
+    let verify_handle = app
+        .publisher_frontend(&headers)
+        .is_some_and(|frontend| frontend.identity.profile_handles());
+    let dest = if !verify_handle && app.subject(&headers).is_some() {
         format!("{prefix}/consent")
     } else if prefix == "/ssmcp/oauth" {
         format!("{prefix}/identity")
@@ -511,7 +516,13 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         let Ok(directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        if !directory.matches_name(subject, name) {
+        if flow
+            .verified_handle
+            .as_ref()
+            .map(|(owner, _)| owner.as_str())
+            != Some(subject)
+            && !directory.matches_name(subject, name)
+        {
             match directory.connection_name_status(name) {
                 ("available", _) => {
                     detail = format!(
@@ -595,12 +606,28 @@ async fn approve(
     else {
         return failure("invalid_request");
     };
+    if app
+        .publisher_frontend(&headers)
+        .is_some_and(|frontend| frontend.identity.profile_handles())
+        && flow
+            .verified_handle
+            .as_ref()
+            .map(|(owner, _)| owner.as_str())
+            != Some(subject)
+    {
+        return failure("invalid_request");
+    }
     if flow.scope == Scope::Publish {
         let name = &flow.resource[app.settings.public_url.len() + "/tunnel/".len()..];
         let Ok(mut directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        if let Err(problem) = directory.register_connection(subject, name) {
+        let registration = if let Some((_, user)) = flow.verified_handle {
+            directory.set_verified_handle(subject, name, user)
+        } else {
+            directory.register_connection(subject, name)
+        };
+        if let Err(problem) = registration {
             let error = match problem {
                 crate::Problem::NameTaken => "connection_name_taken",
                 crate::Problem::Invalid => "invalid_connection_name",
@@ -724,6 +751,20 @@ async fn exchange(
     if !app.allowed(&grant.subject) {
         return failure("invalid_grant");
     }
+    if grant.scope == Scope::Publish
+        && app
+            .publisher_frontend(&headers)
+            .is_some_and(|frontend| frontend.identity.profile_handles())
+        && !app.directory.lock().is_ok_and(|directory| {
+            grant
+                .resource
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| directory.matches_name(&grant.subject, name))
+        })
+    {
+        return failure("invalid_grant");
+    }
     let lifetime = ACCESS.min(Duration::from_secs(
         grant.expires.saturating_sub(crate::commerce::now()),
     ));
@@ -802,7 +843,14 @@ async fn resource(
         let Ok(directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let (status, reason) = directory.connection_name_status(name);
+        let (mut status, reason) = directory.connection_name_status(name);
+        if status != "invalid"
+            && app
+                .publisher_frontend(&headers)
+                .is_some_and(|frontend| frontend.identity.profile_handles())
+        {
+            status = "verify";
+        }
         document["ssmcp_connection_name"] = json!({"status":status,"reason":reason});
     }
     Json(document).into_response()
@@ -824,12 +872,16 @@ pub(super) fn meter_subject<'a>(
     Some(subject)
 }
 
-pub(super) fn routes(issuer_path: &str) -> Router<Arc<App>> {
-    Router::new()
-        .route(
+pub(super) fn routes(issuer_path: &str, hosted: bool) -> Router<Arc<App>> {
+    let routes = if issuer_path == "/ssmcp" && hosted {
+        Router::new()
+    } else {
+        Router::new().route(
             &format!("/.well-known/oauth-authorization-server{issuer_path}"),
             get(metadata),
         )
+    };
+    routes
         .route(
             "/.well-known/oauth-protected-resource",
             get(|state, headers| resource(state, headers, Path("mcp".into()))),
@@ -886,7 +938,7 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     else {
         return (StatusCode::BAD_REQUEST, "登录未完成。请返回终端重新连接。").into_response();
     };
-    let Ok(subject) = frontend
+    let Ok(identity) = frontend
         .identity
         .finish(&app.sessions, &headers, flow, callback)
         .await
@@ -897,12 +949,58 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         )
             .into_response();
     };
-    if !app.allowed(&subject) {
+    if !app.allowed(&identity.subject) {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if frontend.identity.profile_handles() {
+        let Ok(mut pending) = app.protocol.pending.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Some(current) = pending.get_mut(flow).filter(|current| {
+            current.expires > crate::commerce::now() && current.browser_origin == frontend.origin
+        }) else {
+            return failure("invalid_request");
+        };
+        let requested = current.resource.rsplit('/').next().expect("publish name");
+        let handle = identity
+            .handle
+            .as_deref()
+            .and_then(|handle| crate::username::normalize(handle).ok());
+        if !handle
+            .as_deref()
+            .is_some_and(|handle| handle.eq_ignore_ascii_case(requested))
+        {
+            let error = if handle.is_some() {
+                "account_handle_mismatch"
+            } else {
+                "account_handle_required"
+            };
+            return match query_redirect(
+                &current.request.redirect_uri,
+                &[("error", error), ("state", &current.request.state)],
+            ) {
+                Some(location) => Redirect::to(&location).into_response(),
+                None => failure(error),
+            };
+        }
+        let user = if app.lmm_wallet.is_some() {
+            let Some(user) = identity
+                .provider_subject
+                .parse::<i64>()
+                .ok()
+                .filter(|user| *user > 0 && user.to_string() == identity.provider_subject)
+            else {
+                return failure("invalid_request");
+            };
+            Some(user)
+        } else {
+            None
+        };
+        current.verified_handle = Some((identity.subject.clone(), user));
     }
     let Ok(session) = app
         .sessions
-        .issue_oidc_session(frontend.identity.issuer(), &subject)
+        .issue_oidc_session(frontend.identity.issuer(), &identity.subject)
     else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };

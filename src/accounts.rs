@@ -29,6 +29,8 @@ pub(super) struct Account {
     subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lmm_user: Option<i64>,
     #[serde(
         default,
         skip_serializing_if = "BTreeSet::is_empty",
@@ -218,6 +220,34 @@ impl Directory {
         } else {
             account.aliases.insert(name);
         }
+        let mut next = self.db.clone();
+        next.accounts.insert(subject.to_owned(), account);
+        self.save(next).map_err(|_| Problem::Storage)
+    }
+
+    pub(super) fn set_verified_handle(
+        &mut self,
+        subject: &str,
+        handle: &str,
+        lmm_user: Option<i64>,
+    ) -> std::result::Result<(), Problem> {
+        if !self.allowed(subject) {
+            return Err(Problem::Invalid);
+        }
+        let handle = username::normalize(handle).map_err(|_| Problem::Invalid)?;
+        if self.name_taken(subject, &handle) {
+            return Err(Problem::NameTaken);
+        }
+        let mut account = self.account(subject);
+        if account.handle.as_deref() == Some(handle.as_str())
+            && account.aliases.is_empty()
+            && account.lmm_user == lmm_user
+        {
+            return Ok(());
+        }
+        account.handle = Some(handle);
+        account.aliases.clear();
+        account.lmm_user = lmm_user;
         let mut next = self.db.clone();
         next.accounts.insert(subject.to_owned(), account);
         self.save(next).map_err(|_| Problem::Storage)

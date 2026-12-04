@@ -30,6 +30,8 @@ pub(super) struct Config {
     ca_file: Option<PathBuf>,
     #[serde(default)]
     require_issuer: bool,
+    #[serde(default)]
+    profile_handles: bool,
 }
 
 pub(super) struct Provider {
@@ -100,6 +102,13 @@ struct Claims {
 #[derive(Deserialize)]
 struct UserInfo {
     sub: String,
+    preferred_username: Option<String>,
+}
+
+pub(super) struct Identity {
+    pub subject: String,
+    pub provider_subject: String,
+    pub handle: Option<String>,
 }
 
 fn bounded(value: &str, limit: usize) -> bool {
@@ -161,6 +170,10 @@ impl Provider {
         })
     }
 
+    pub(super) fn profile_handles(&self) -> bool {
+        self.config.profile_handles
+    }
+
     pub(super) fn issuer(&self) -> &str {
         &self.config.issuer
     }
@@ -179,7 +192,14 @@ impl Provider {
         url.query_pairs_mut().extend_pairs([
             ("client_id", self.config.client_id.as_str()),
             ("response_type", "code"),
-            ("scope", "openid"),
+            (
+                "scope",
+                if self.profile_handles() {
+                    "openid profile"
+                } else {
+                    "openid"
+                },
+            ),
             ("redirect_uri", self.callback.as_str()),
             ("state", &state),
             ("nonce", &nonce),
@@ -198,7 +218,7 @@ impl Provider {
         headers: &HeaderMap,
         flow: &str,
         callback: Callback,
-    ) -> Result<String> {
+    ) -> Result<Identity> {
         let cookie = portal::cookie(headers, COOKIE).ok_or("missing OIDC browser state")?;
         let (KIND, binding) = credentials
             .verify_bounded(cookie, 512)
@@ -257,7 +277,11 @@ impl Provider {
         if user.sub != claims.sub {
             return Err("OIDC userinfo subject does not match the ID token".into());
         }
-        account_key(self.issuer(), &claims.sub)
+        Ok(Identity {
+            subject: account_key(self.issuer(), &claims.sub)?,
+            provider_subject: claims.sub,
+            handle: user.preferred_username,
+        })
     }
 
     async fn verify_id_token(&self, token: &str, nonce: &str) -> Result<Claims> {

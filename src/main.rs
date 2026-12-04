@@ -225,24 +225,32 @@ impl App {
         let directory = accounts::Directory::open(&state_dir, settings.existing_ledger)?;
         let github = oauth::Github::new(settings.oauth.clone(), &settings.public_url)?;
         let mut settings = settings;
-        let publisher_frontend = settings.publisher_frontend.take().map(|config| {
-            let url = commerce::https_origin(&config.origin)?;
-            if url.origin().ascii_serialization() != config.origin
-                || config.origin == settings.public_url
-                || settings.oauth_issuer_path == "/ssmcp"
-            {
-                return Err("publisher frontend needs a distinct HTTPS origin and issuer".into());
-            }
-            if settings.lmm_wallet.is_some() {
-                return Err("external publisher identities require a configured billing namespace before using the LMM wallet".into());
-            }
-            let identity = oidc::Provider::open(config.oidc, &config.origin)?;
-            Ok::<_, Box<dyn StdError + Send + Sync>>(PublisherFrontend {
-                authority: config.origin.trim_start_matches("https://").to_owned(),
-                origin: config.origin,
-                identity,
+        let publisher_frontend = settings
+            .publisher_frontend
+            .take()
+            .map(|config| {
+                let url = commerce::https_origin(&config.origin)?;
+                if url.origin().ascii_serialization() != config.origin
+                    || (config.origin != settings.public_url
+                        && settings.oauth_issuer_path == "/ssmcp")
+                {
+                    return Err(
+                        "publisher frontend configuration conflicts with the relay issuer".into(),
+                    );
+                }
+                let identity = oidc::Provider::open(config.oidc, &config.origin)?;
+                if settings.lmm_wallet.is_some()
+                    && (!identity.profile_handles() || identity.issuer() != settings.public_url)
+                {
+                    return Err("LMM wallet requires handles from the relay's own issuer".into());
+                }
+                Ok::<_, Box<dyn StdError + Send + Sync>>(PublisherFrontend {
+                    authority: config.origin.trim_start_matches("https://").to_owned(),
+                    origin: config.origin,
+                    identity,
+                })
             })
-        }).transpose()?;
+            .transpose()?;
         let protocol = mcp_oauth::Flow::open(&state_dir)?;
         let sessions = Credentials::load(&settings.session_key_env)?;
         let receiver = Credentials::load(&settings.receiver_key_env)?;
@@ -804,8 +812,19 @@ async fn reserve(
         return StatusCode::BAD_REQUEST.into_response();
     }
     if let Some(wallet) = &app.lmm_wallet {
+        let wallet_subject = if subject.starts_with("oidc-") {
+            let Ok(directory) = app.directory.lock() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let Some(user) = directory.account(subject).lmm_user else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            format!("lmm-{user}")
+        } else {
+            subject.to_owned()
+        };
         return wallet
-            .reserve(subject, usage.uploaded, usage.bytes)
+            .reserve(&wallet_subject, usage.uploaded, usage.bytes)
             .await
             .into_response();
     }
@@ -876,7 +895,10 @@ fn router(app: Arc<App>) -> Router {
         .route("/account/traffic", get(account))
         .route("/account/logout", post(logout))
         .merge(manage::routes())
-        .merge(mcp_oauth::routes(&app.settings.oauth_issuer_path))
+        .merge(mcp_oauth::routes(
+            &app.settings.oauth_issuer_path,
+            app.publisher_frontend.is_some(),
+        ))
         .merge(mounts::routes())
         .route(app.github.login_path(), get(oauth))
         .route(app.github.callback_path(), get(oauth))
