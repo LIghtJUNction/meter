@@ -13,7 +13,6 @@ use crate::{Problem, Result, commerce, private_file, random, username};
 
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ALIASES: usize = 64;
-const MAX_DISPLAY_NAME_CHARS: usize = 80;
 const MAX_NOTICE_CHARS: usize = 2048;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -30,8 +29,6 @@ pub(super) struct Account {
     subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) handle: Option<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub(super) display_name: String,
     #[serde(
         default,
         skip_serializing_if = "BTreeSet::is_empty",
@@ -214,25 +211,6 @@ impl Directory {
             account.aliases.insert(previous);
         }
         account.previous_fields.remove("generated_handle");
-        let mut next = self.db.clone();
-        next.accounts.insert(subject.to_owned(), account);
-        self.save(next).map_err(|_| Problem::Storage)
-    }
-
-    pub(super) fn set_display_name(
-        &mut self,
-        subject: &str,
-        name: &str,
-    ) -> std::result::Result<(), Problem> {
-        if name.chars().count() > MAX_DISPLAY_NAME_CHARS || name.chars().any(char::is_control) {
-            return Err(Problem::Invalid);
-        }
-        let mut account = self.account(subject);
-        let name = name.trim();
-        if account.display_name == name {
-            return Ok(());
-        }
-        account.display_name = name.to_owned();
         let mut next = self.db.clone();
         next.accounts.insert(subject.to_owned(), account);
         self.save(next).map_err(|_| Problem::Storage)

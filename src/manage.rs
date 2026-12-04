@@ -1,9 +1,9 @@
 use std::{fmt::Write, sync::Arc};
 
 use axum::{
-    Form, Json, Router,
+    Form, Router,
     extract::{Path, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -14,8 +14,6 @@ use crate::{App, Problem, accounts::Directory, commerce, page};
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/account/settings", get(profile))
-        .route("/account/identity", get(identity))
-        .route("/account/settings/display-name", post(set_display_name))
         .route("/account/settings/name", post(rename))
         .route("/account/settings/welcome", post(welcome))
         .route("/account/admin", get(admin))
@@ -102,46 +100,6 @@ async fn mutate(
     .map_err(|_| Problem::Storage)?
 }
 
-const LMM_ORIGIN: &str = "https://api.lmm.best";
-
-async fn identity(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    // Credentialed reads are scoped to this service and the first-party LMM console.
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let from_console = match origins.next() {
-        None => false,
-        Some(origin) if origin == LMM_ORIGIN && origins.next().is_none() => true,
-        Some(_) => return StatusCode::FORBIDDEN.into_response(),
-    };
-    let mut response = match app.subject(&headers) {
-        Some(subject) => match app.directory.lock() {
-            Ok(directory) => {
-                let account = directory.account(subject);
-                Json(serde_json::json!({
-                    "subject": subject,
-                    "handle": account.handle,
-                    "display_name": account.display_name,
-                }))
-                .into_response()
-            }
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        },
-        None => StatusCode::UNAUTHORIZED.into_response(),
-    };
-    let response_headers = response.headers_mut();
-    response_headers.append(header::VARY, HeaderValue::from_static("Origin"));
-    if from_console {
-        response_headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static(LMM_ORIGIN),
-        );
-        response_headers.insert(
-            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
-            HeaderValue::from_static("true"),
-        );
-    }
-    response
-}
-
 async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Some(subject) = app.subject(&headers) else {
         return denied(StatusCode::UNAUTHORIZED);
@@ -150,17 +108,11 @@ async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let account = directory.account(subject);
-    let display_name = escape(&account.display_name);
-    let handle = account.handle.as_deref().map_or_else(
-        || "尚未设置".into(),
-        |handle| format!("<code>{}</code>", escape(handle)),
-    );
+    let name = escape(&account.name());
     let welcome = escape(&account.announcement);
     page("个人设置", &format!(r#"<h1>个人设置</h1>
-        <h2>显示名称</h2><p>支持中文等文字，用于在账号页显示。</p>
-        <form method="post" action="/account/settings/display-name"><label>显示名称 <input name="name" value="{display_name}" maxlength="80"></label><button>保存名称</button></form>
-        <h2>Handle</h2><p>当前 Handle {handle}，用于 ssmcp 连接命令。3–32 个英文字母、数字、下划线或短横线，首位为字母，末位为字母或数字。</p><p>初次设置后每个自然月可改一次，旧 Handle 仍归当前账号。</p>
-        <form method="post" action="/account/settings/name"><label>新 Handle <input name="name" minlength="3" maxlength="32" pattern="[A-Za-z][A-Za-z0-9_\-]{{1,30}}[A-Za-z0-9]" required></label><button>保存 Handle</button></form>
+        <h2>用户名</h2><p>当前连接名 <code>{name}</code>。初次设置后每个自然月可改一次，旧名仍归当前账号。</p>
+        <form method="post" action="/account/settings/name"><label>新用户名 <input name="name" minlength="3" maxlength="32" required></label><button>保存用户名</button></form>
         <h2>个人欢迎词</h2><p>仅在自己的账号页显示。</p>
         <form method="post" action="/account/settings/welcome"><label>欢迎词<br><textarea name="text" rows="5" cols="45" maxlength="2048">{welcome}</textarea></label><br><button>保存欢迎词</button></form>"#)).into_response()
 }
@@ -175,25 +127,6 @@ struct NameForm {
 #[serde(deny_unknown_fields)]
 struct TextForm {
     text: String,
-}
-
-async fn set_display_name(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Form(form): Form<NameForm>,
-) -> Response {
-    let subject = match edit_permission(&app, &headers, false) {
-        Ok(subject) => subject,
-        Err(status) => return denied(status),
-    };
-    let owner = subject.clone();
-    result(
-        mutate(app, subject, move |db| {
-            db.set_display_name(&owner, &form.name)
-        })
-        .await,
-        "/account/settings",
-    )
 }
 
 async fn rename(

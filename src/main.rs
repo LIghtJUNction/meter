@@ -364,11 +364,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Ok(Ok(account)) = lookup else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let account_name = manage::escape(&if account.display_name.is_empty() {
-        account.name()
-    } else {
-        account.display_name.clone()
-    });
+    let account_name = manage::escape(&account.name());
     let welcome = manage::message("个人欢迎词", &account.announcement);
     let admin = if app.is_admin(subject) {
         r#"<a href="/account/admin">用户管理</a>"#
