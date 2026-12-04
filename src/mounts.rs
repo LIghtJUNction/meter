@@ -374,7 +374,7 @@ fn render(
         "/",
         |(parent, _)| if parent.is_empty() { "/" } else { parent },
     );
-    let mut html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>挂载资源 · Meter</title><link rel="stylesheet" href="/account/mounts.css"></head><body><main><a href="/account">← 账户</a><h1>挂载资源</h1><section class="browser" aria-label="挂载目录"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
+    let mut html = r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>挂载资源 · Meter</title><link rel="stylesheet" href="/account/mounts.css"></head><body><main><a class="account-link" href="/account">← 账户</a><h1>挂载资源</h1><section class="browser" aria-label="挂载目录"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
     if path == "/" {
         html.push_str(r#"<span aria-current="page">根目录</span>"#);
     } else {
@@ -398,11 +398,11 @@ fn render(
             }
         }
     }
-    html.push_str("</nav>");
+    html.push_str(r#"</nav><div class="actions">"#);
     if path != "/" {
         let _ = write!(html, r#"<a href="{}">上一级</a>"#, link(parent));
     }
-    let _ = write!(html, r#"<a href="{current}">刷新</a></div>"#);
+    let _ = write!(html, r#"<a href="{current}">刷新</a></div></div>"#);
 
     let (status, message) = match contents {
         Ok(Contents::Text(text)) => {
@@ -421,7 +421,7 @@ fn render(
             (StatusCode::OK, "此目录为空。")
         }
         Ok(Contents::Listing(listing)) => {
-            html.push_str(r#"<div class="table-scroll"><table><thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">修改时间</th><th scope="col">权限</th><th scope="col">大小 / MCP 地址</th></tr></thead><tbody>"#);
+            html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小 / MCP 地址</th></tr></thead><tbody role="rowgroup">"#);
             for entry in listing.entries {
                 let target = child(path, &entry.name);
                 let name = escape(&entry.name);
@@ -439,6 +439,9 @@ fn render(
                 } else {
                     escape(&format!("{origin}/mcp{target}"))
                 };
+                let empty_modified = modified == "—";
+                let empty_permissions = permissions == "—";
+                let empty_detail = native && entry.size.is_none();
                 let mark = if entry.kind == Kind::Directory {
                     "mark folder"
                 } else {
@@ -455,10 +458,10 @@ fn render(
                 };
                 let _ = write!(
                     html,
-                    r#"<tr><td><span class="{mark}" aria-hidden="true"></span>{name}</td><td>{label}</td><td>{modified}</td><td>{permissions}</td><td><code>{detail}</code></td></tr>"#
+                    r#"<tr role="row"><td role="cell"><span class="{mark}" aria-hidden="true"></span>{name}</td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="{empty_permissions}"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
                 );
             }
-            html.push_str("</tbody></table></div>");
+            html.push_str("</tbody></table>");
             (StatusCode::OK, "")
         }
         Err(BrowseError::TextUnavailable) => (
