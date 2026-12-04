@@ -29,3 +29,20 @@ environment = "test"
 # [lmm_wallet]
 # socket = "/run/lmm/private.sock"
 # token_env = "METER_LMM_RELAY_TOKEN"
+
+# Optional publisher sign-in through an existing OpenID Connect account system.
+# Forward scoped publisher discovery and /ssmcp/oauth/ with the frontend Host.
+# [publisher_frontend]
+# origin = "https://portal.example.com"
+#
+# [publisher_frontend.oidc]
+# issuer = "https://accounts.example.com"
+# authorization_endpoint = "https://accounts.example.com/authorize"
+# token_endpoint = "https://accounts.example.com/token"
+# userinfo_endpoint = "https://accounts.example.com/userinfo"
+# jwks_uri = "https://accounts.example.com/jwks"
+# client_id = "YOUR_REGISTERED_WEB_CLIENT_ID"
+# Register the callback https://portal.example.com/ssmcp/oauth/identity/callback.
+# For providers that require RFC 8707 resource indicators:
+# resource = "https://accounts.example.com/api/oauth2"
+# require_issuer = true

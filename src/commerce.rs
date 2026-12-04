@@ -330,6 +330,12 @@ pub(crate) fn valid_subject(subject: &str) -> bool {
     subject
         .parse::<u64>()
         .is_ok_and(|n| n > 0 && n.to_string() == subject)
+        || subject.strip_prefix("oidc-").is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
 }
 pub(crate) fn amount(minor: u64, decimals: u8) -> String {
     if decimals == 0 {

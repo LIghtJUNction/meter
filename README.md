@@ -47,3 +47,23 @@ A receiver can reserve traffic through `POST /internal/reserve`. Send its GitHub
 The legacy traffic journal and Waffo order ledger retain their formats and file locks. Do not run the old portal and Meter as concurrent writers. Exercise the account and order migration on sanitized inputs, reconcile the existing paid and granted orders, and verify the Waffo sandbox flow and receiver metering before enabling production checkout.
 
 Use an SSMCP receiver built with Meter support for quotas and Meter-managed publisher names. SSMCP v0.12.1 can still publish from client devices over the existing transport protocol.
+
+### Reuse an existing account system for publishers
+
+Set `publisher_frontend.origin` to the public host entered by the publisher.
+Configure its OpenID Connect provider under `publisher_frontend.oidc` and
+register `<frontend origin>/ssmcp/oauth/identity/callback` as a Web callback in
+that provider. Meter uses authorization code with PKCE, validates RS256 ID
+tokens, and checks that UserInfo belongs to the same authenticated subject.
+For example, LMM uses its registered Web client with `scope=openid` and its
+OAuth resource URL as the `resource` value in the provider configuration.
+
+Forward publisher resource discovery, `/.well-known/oauth-authorization-server/ssmcp`,
+and `/ssmcp/oauth/` from the frontend to Meter with the configured frontend
+`Host` intact. OAuth endpoints and browser callbacks use the frontend origin.
+The advertised resource still identifies the receiving relay. Reserve separate
+routes for any OAuth issuer that the frontend already operates at its root.
+
+External identities are keyed by issuer and subject. A verified user can
+register an available SSMCP connection name or choose another name. Existing
+GitHub accounts keep their existing names, credentials, and traffic records.

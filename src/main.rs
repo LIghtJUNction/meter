@@ -8,6 +8,7 @@ mod manage;
 mod mcp_oauth;
 mod mounts;
 mod oauth;
+mod oidc;
 mod portal;
 mod site;
 mod traffic;
@@ -88,6 +89,7 @@ struct Config {
     #[serde(default)]
     unlimited_github_ids: BTreeSet<u64>,
     oauth: oauth::OAuthConfig,
+    publisher_frontend: Option<PublisherFrontendConfig>,
     #[serde(default)]
     oauth_issuer_path: String,
     #[serde(default)]
@@ -95,9 +97,23 @@ struct Config {
     lmm_wallet: Option<core_wallet::Config>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublisherFrontendConfig {
+    origin: String,
+    oidc: oidc::Config,
+}
+
+struct PublisherFrontend {
+    origin: String,
+    authority: String,
+    identity: oidc::Provider,
+}
+
 struct App {
     settings: Config,
     github: oauth::Github,
+    publisher_frontend: Option<PublisherFrontend>,
     protocol: mcp_oauth::Flow,
     mounts_client: reqwest::Client,
     sessions: Credentials,
@@ -208,6 +224,25 @@ impl App {
 
         let directory = accounts::Directory::open(&state_dir, settings.existing_ledger)?;
         let github = oauth::Github::new(settings.oauth.clone(), &settings.public_url)?;
+        let mut settings = settings;
+        let publisher_frontend = settings.publisher_frontend.take().map(|config| {
+            let url = commerce::https_origin(&config.origin)?;
+            if url.origin().ascii_serialization() != config.origin
+                || config.origin == settings.public_url
+                || settings.oauth_issuer_path == "/ssmcp"
+            {
+                return Err("publisher frontend needs a distinct HTTPS origin and issuer".into());
+            }
+            if settings.lmm_wallet.is_some() {
+                return Err("external publisher identities require a configured billing namespace before using the LMM wallet".into());
+            }
+            let identity = oidc::Provider::open(config.oidc, &config.origin)?;
+            Ok::<_, Box<dyn StdError + Send + Sync>>(PublisherFrontend {
+                authority: config.origin.trim_start_matches("https://").to_owned(),
+                origin: config.origin,
+                identity,
+            })
+        }).transpose()?;
         let protocol = mcp_oauth::Flow::open(&state_dir)?;
         let sessions = Credentials::load(&settings.session_key_env)?;
         let receiver = Credentials::load(&settings.receiver_key_env)?;
@@ -239,6 +274,7 @@ impl App {
         Ok(Self {
             settings,
             github,
+            publisher_frontend,
             protocol,
             mounts_client: mounts::client()?,
             sessions,
@@ -256,18 +292,24 @@ impl App {
 
     fn subject<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
         let session = portal::cookie(headers, portal::COOKIE)?;
-        self.sessions
-            .github_session(session)?
-            .name()
-            .strip_prefix("github-")
-            .filter(|s| self.allowed(s))
+        let subject = if let Some(frontend) = self.publisher_frontend(headers) {
+            self.sessions
+                .oidc_session(session, frontend.identity.issuer())?
+        } else {
+            self.sessions
+                .github_session(session)?
+                .name()
+                .strip_prefix("github-")?
+        };
+        self.allowed(subject).then_some(subject)
     }
 
     fn allowed(&self, subject: &str) -> bool {
         commerce::valid_subject(subject)
             && subject
                 .parse()
-                .is_ok_and(|id| !self.settings.banned_github_ids.contains(&id))
+                .ok()
+                .is_none_or(|id| !self.settings.banned_github_ids.contains(&id))
             && self
                 .directory
                 .lock()
@@ -287,6 +329,14 @@ impl App {
                 && ring::hmac::verify(&self.meter_key, value.as_bytes(), self.meter_proof.as_ref())
                     .is_ok()
         })
+    }
+
+    fn publisher_frontend(&self, headers: &HeaderMap) -> Option<&PublisherFrontend> {
+        let frontend = self.publisher_frontend.as_ref()?;
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let host = hosts.next()?.to_str().ok()?;
+        (hosts.next().is_none() && host.eq_ignore_ascii_case(&frontend.authority))
+            .then_some(frontend)
     }
 
     fn check_origin(&self, headers: &HeaderMap) -> bool {
@@ -787,9 +837,10 @@ async fn reserve(
 }
 
 async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
-    let consent_form =
-        req.method() == axum::http::Method::GET && req.uri().path() == "/oauth/consent";
-    let policy = match req.uri().path() {
+    let path = req.uri().path();
+    let path = path.strip_prefix("/ssmcp").unwrap_or(path);
+    let consent_form = req.method() == axum::http::Method::GET && path == "/oauth/consent";
+    let policy = match path {
         path if path.starts_with("/oauth/") && !consent_form => "no-referrer",
         _ => "same-origin",
     };
@@ -814,7 +865,11 @@ async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
 }
 
 fn router(app: Arc<App>) -> Router {
-    Router::new()
+    let frontend = app
+        .publisher_frontend
+        .as_ref()
+        .map(|_| mcp_oauth::publisher_routes(app.clone()));
+    let router = Router::new()
         .merge(home::routes())
         .route("/site.css", get(site::stylesheet))
         .route("/account", get(account))
@@ -835,7 +890,13 @@ fn router(app: Arc<App>) -> Router {
         .route("/payments/waffo/webhook", post(webhook))
         .route("/internal/reserve", post(reserve))
         .route("/healthz", get(|| async { "ok\n" }))
-        .layer(DefaultBodyLimit::max(commerce::pancake::MAX_WEBHOOK))
+        .layer(DefaultBodyLimit::max(commerce::pancake::MAX_WEBHOOK));
+    let router = if let Some(frontend) = frontend {
+        router.merge(frontend)
+    } else {
+        router
+    };
+    router
         .layer(middleware::from_fn(response_headers))
         .with_state(app)
 }

@@ -59,9 +59,13 @@ pub(super) struct Directory {
 
 impl Account {
     pub(super) fn name(&self) -> String {
-        self.handle
-            .clone()
-            .unwrap_or_else(|| format!("github-{}", self.subject))
+        self.handle.clone().unwrap_or_else(|| {
+            if self.subject.starts_with("oidc-") {
+                "未设置连接名".into()
+            } else {
+                format!("github-{}", self.subject)
+            }
+        })
     }
 }
 
@@ -122,8 +126,9 @@ impl Directory {
         if !self.allowed(subject) {
             return false;
         }
-        name.eq_ignore_ascii_case(&format!("github-{subject}"))
-            || name.eq_ignore_ascii_case(&format!("gh-{subject}"))
+        (subject.parse::<u64>().is_ok()
+            && (name.eq_ignore_ascii_case(&format!("github-{subject}"))
+                || name.eq_ignore_ascii_case(&format!("gh-{subject}"))))
             || self.db.accounts.get(subject).is_some_and(|a| {
                 a.handle
                     .iter()
@@ -139,14 +144,18 @@ impl Directory {
             .cloned()
             .unwrap_or_else(|| Account {
                 subject: subject.to_owned(),
-                previous_fields: BTreeMap::from([
-                    ("username".into(), Value::String(format!("gh-{subject}"))),
-                    (
-                        "github_login".into(),
-                        Value::String(format!("github-{subject}")),
-                    ),
-                    ("keys".into(), Value::Array(Vec::new())),
-                ]),
+                previous_fields: if subject.starts_with("oidc-") {
+                    BTreeMap::new()
+                } else {
+                    BTreeMap::from([
+                        ("username".into(), Value::String(format!("gh-{subject}"))),
+                        (
+                            "github_login".into(),
+                            Value::String(format!("github-{subject}")),
+                        ),
+                        ("keys".into(), Value::Array(Vec::new())),
+                    ])
+                },
                 ..Account::default()
             })
     }
@@ -167,6 +176,23 @@ impl Directory {
         next.accounts
             .insert(subject.to_owned(), self.account(subject));
         self.save(next)
+    }
+
+    pub(super) fn connection_name_status(&self, name: &str) -> (&'static str, Option<String>) {
+        if self.name_taken("", name) {
+            return ("registered", None);
+        }
+        if let Some(id) = name
+            .strip_prefix("github-")
+            .or_else(|| name.strip_prefix("gh-"))
+            && id.parse::<u64>().is_ok_and(|id| id > 0)
+        {
+            return ("verify", None);
+        }
+        match username::normalize(name) {
+            Ok(_) => ("available", None),
+            Err(reason) => ("invalid", Some(reason)),
+        }
     }
 
     pub(super) fn register_connection(

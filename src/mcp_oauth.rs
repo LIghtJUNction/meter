@@ -4,6 +4,7 @@ use axum::{
     Form, Json, Router,
     extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -97,6 +98,7 @@ struct Pending {
     request: Authorize,
     scope: Scope,
     resource: String,
+    browser_origin: String,
     expires: u64,
 }
 
@@ -134,7 +136,7 @@ pub(super) struct Flow {
     root: PathBuf,
 }
 
-fn nonce() -> Result<String> {
+pub(super) fn nonce() -> Result<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| "OAuth randomness unavailable")?;
     Ok(BASE64URL_NOPAD.encode(&bytes))
@@ -356,7 +358,23 @@ async fn registration(
     }
 }
 
+fn browser_definition<'a>(
+    app: &'a App,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Option<(&'a str, &'static str)> {
+    if uri.path().starts_with("/ssmcp/") {
+        let frontend = app.publisher_frontend(headers)?;
+        Some((&frontend.origin, "/ssmcp/oauth"))
+    } else {
+        Some((&app.settings.public_url, "/oauth"))
+    }
+}
+
 async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
+    let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let Some(request) = uri
         .query()
         .filter(|query| query.len() <= 8192)
@@ -376,6 +394,9 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     let Some(scope) = Scope::for_resource(&app.settings.public_url, &resource) else {
         return failure("invalid_target");
     };
+    if prefix == "/ssmcp/oauth" && scope != Scope::Publish {
+        return failure("invalid_target");
+    }
     if request.response_type != "code"
         || request.code_challenge_method != "S256"
         || request.code_challenge.len() != 43
@@ -390,6 +411,27 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
         })
     {
         return failure("invalid_request");
+    }
+    if scope == Scope::Publish {
+        let name = resource
+            .rsplit('/')
+            .next()
+            .expect("publish resource has a name");
+        let Ok(directory) = app.directory.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if directory.connection_name_status(name).0 == "invalid" {
+            return match query_redirect(
+                &request.redirect_uri,
+                &[
+                    ("error", "invalid_connection_name"),
+                    ("state", &request.state),
+                ],
+            ) {
+                Some(location) => Redirect::to(&location).into_response(),
+                None => failure("invalid_connection_name"),
+            };
+        }
     }
     let (Ok(key), Ok(mut pending)) = (nonce(), app.protocol.pending.lock()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -406,15 +448,18 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
             request,
             scope,
             resource,
+            browser_origin: browser_origin.to_owned(),
             expires: now + 600,
         },
     );
     let dest = if app.subject(&headers).is_some() {
-        "/oauth/consent"
+        format!("{prefix}/consent")
+    } else if prefix == "/ssmcp/oauth" {
+        format!("{prefix}/identity")
     } else {
-        app.github.login_path()
+        app.github.login_path().to_owned()
     };
-    let mut response = Redirect::to(dest).into_response();
+    let mut response = Redirect::to(&dest).into_response();
     response
         .headers_mut()
         .insert(header::SET_COOKIE, flow_cookie(&key, 600));
@@ -428,20 +473,22 @@ fn flow_cookie(value: &str, lifetime: u64) -> HeaderValue {
     .expect("OAuth cookie contains only URL-safe data")
 }
 
-async fn consent(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    if app.subject(&headers).is_none() {
+async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
+    let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(subject) = app.subject(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let Some(key) = portal::cookie(&headers, FLOW_COOKIE) else {
         return failure("invalid_request");
     };
     let Ok(pending) = app.protocol.pending.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Some(flow) = pending
-        .get(key)
-        .filter(|flow| flow.expires > crate::commerce::now())
-    else {
+    let Some(flow) = pending.get(key).filter(|flow| {
+        flow.expires > crate::commerce::now() && flow.browser_origin == browser_origin
+    }) else {
         return failure("invalid_request");
     };
     let Ok(callback) = Url::parse(&flow.request.redirect_uri) else {
@@ -453,7 +500,41 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     )) else {
         return failure("invalid_request");
     };
-    let mut response = crate::page("授权连接", &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p><form method=post action=/oauth/consent><input type=hidden name=flow value=\"{}\"><button>授权</button></form>",
+    let mut detail = String::new();
+    let mut button = "授权";
+    if flow.scope == Scope::Publish {
+        let name = flow
+            .resource
+            .rsplit('/')
+            .next()
+            .expect("publish resource has a name");
+        let Ok(directory) = app.directory.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if !directory.matches_name(subject, name) {
+            match directory.connection_name_status(name) {
+                ("available", _) => {
+                    detail = format!(
+                        "<p>连接名 <code>{}</code> 尚未注册。可以注册到当前账号，或关闭此页后换一个名字重新连接。</p>",
+                        escape(name)
+                    );
+                    button = "注册并授权";
+                }
+                ("registered" | "verify", _) => {
+                    detail = "<p>此连接名不属于当前账号，请关闭此页并换一个名字。</p>".into();
+                    button = "返回 SSMCP";
+                }
+                (_, reason) => {
+                    detail = format!(
+                        "<p>连接名无效。{}</p>",
+                        escape(reason.as_deref().unwrap_or_default())
+                    );
+                    button = "返回 SSMCP";
+                }
+            }
+        }
+    }
+    let mut response = crate::page("授权连接", &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\"><button>{button}</button></form>",
         escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
     response
         .headers_mut()
@@ -469,13 +550,34 @@ struct Approval {
 async fn approve(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    uri: Uri,
     Form(input): Form<Approval>,
 ) -> Response {
+    let Some((browser_origin, _)) = browser_definition(&app, &headers, &uri) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     let Some(subject) = app.subject(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !app.check_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
+    // Some browser POSTs omit Origin or report null. Fetch Metadata still
+    // identifies a same-origin form submission, and the form nonce must match
+    // the host-only OAuth flow cookie before any name is registered.
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next();
+    let mut fetch_site = headers.get_all("sec-fetch-site").iter();
+    let fetch_site_origin = fetch_site
+        .next()
+        .is_some_and(|value| value == "same-origin")
+        && fetch_site.next().is_none();
+    let allowed_origin = origins.next().is_none()
+        && (origin.is_some_and(|value| value.as_bytes() == browser_origin.as_bytes())
+            || (origin.is_none_or(|value| value == "null") && fetch_site_origin));
+    if !allowed_origin {
+        return (
+            StatusCode::FORBIDDEN,
+            "请从 SSMCP 授权页面提交，或返回终端重新发起连接。",
+        )
+            .into_response();
     }
     let Some(key) = portal::cookie(&headers, FLOW_COOKIE) else {
         return failure("invalid_request");
@@ -487,7 +589,10 @@ async fn approve(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let now = crate::commerce::now();
-    let Some(flow) = pending.remove(key).filter(|flow| flow.expires > now) else {
+    let Some(flow) = pending
+        .remove(key)
+        .filter(|flow| flow.expires > now && flow.browser_origin == browser_origin)
+    else {
         return failure("invalid_request");
     };
     if flow.scope == Scope::Publish {
@@ -635,27 +740,72 @@ async fn exchange(
     }
 }
 
-async fn metadata(State(app): State<Arc<App>>) -> Json<Value> {
-    let url = &app.settings.public_url;
-    Json(
-        json!({"issuer":format!("{url}{}", app.settings.oauth_issuer_path),"authorization_endpoint":format!("{url}/oauth/authorize"),
-        "token_endpoint":format!("{url}/oauth/token"),"registration_endpoint":format!("{url}/oauth/register"),
+fn authorization_metadata(
+    origin: &str,
+    issuer_path: &str,
+    prefix: &str,
+    scopes: &[&str],
+) -> Json<Value> {
+    Json(json!({
+        "issuer":format!("{origin}{issuer_path}"),
+        "authorization_endpoint":format!("{origin}{prefix}/authorize"),
+        "token_endpoint":format!("{origin}{prefix}/token"),
+        "registration_endpoint":format!("{origin}{prefix}/register"),
         "token_endpoint_auth_methods_supported":["none"],"response_types_supported":["code"],
         "grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],
-        "scopes_supported":["mcp","publish"]}),
+        "scopes_supported":scopes
+    }))
+}
+
+async fn metadata(State(app): State<Arc<App>>) -> Json<Value> {
+    authorization_metadata(
+        &app.settings.public_url,
+        &app.settings.oauth_issuer_path,
+        "/oauth",
+        &["mcp", "publish"],
     )
 }
 
-async fn resource(State(app): State<Arc<App>>, Path(path): Path<String>) -> Response {
+async fn publisher_metadata(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(frontend) = app.publisher_frontend(&headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    authorization_metadata(&frontend.origin, "/ssmcp", "/ssmcp/oauth", &["publish"]).into_response()
+}
+
+async fn resource(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Path(path): Path<String>,
+) -> Response {
     let resource = format!("{}/{}", app.settings.public_url, path);
     let Some(scope) = Scope::for_resource(&app.settings.public_url, &resource) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    Json(
-        json!({"resource":resource,"authorization_servers":[format!("{}{}", app.settings.public_url, app.settings.oauth_issuer_path)],
-        "scopes_supported":[scope.name()],"bearer_methods_supported":["header"]}),
-    )
-    .into_response()
+    let issuer = if let Some(frontend) = app.publisher_frontend(&headers) {
+        if scope != Scope::Publish {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        format!("{}/ssmcp", frontend.origin)
+    } else {
+        format!(
+            "{}{}",
+            app.settings.public_url, app.settings.oauth_issuer_path
+        )
+    };
+    let mut document = json!({"resource":resource,"authorization_servers":[issuer],
+        "scopes_supported":[scope.name()],"bearer_methods_supported":["header"]});
+    if scope == Scope::Publish {
+        let name = path
+            .strip_prefix("tunnel/")
+            .expect("publish resource has a name");
+        let Ok(directory) = app.directory.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let (status, reason) = directory.connection_name_status(name);
+        document["ssmcp_connection_name"] = json!({"status":status,"reason":reason});
+    }
+    Json(document).into_response()
 }
 
 pub(super) fn meter_subject<'a>(
@@ -682,7 +832,7 @@ pub(super) fn routes(issuer_path: &str) -> Router<Arc<App>> {
         )
         .route(
             "/.well-known/oauth-protected-resource",
-            get(|state| resource(state, Path("mcp".into()))),
+            get(|state, headers| resource(state, headers, Path("mcp".into()))),
         )
         .route(
             "/.well-known/oauth-protected-resource/{*path}",
@@ -693,4 +843,100 @@ pub(super) fn routes(issuer_path: &str) -> Router<Arc<App>> {
         .route("/oauth/consent", get(consent).post(approve))
         .route("/oauth/token", post(exchange))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+}
+
+fn browser_flow<'a>(app: &App, headers: &'a HeaderMap, origin: &str) -> Option<&'a str> {
+    let key = portal::cookie(headers, FLOW_COOKIE)?;
+    let flows = app.protocol.pending.lock().ok()?;
+    flows
+        .get(key)
+        .filter(|flow| flow.expires > crate::commerce::now() && flow.browser_origin == origin)
+        .map(|_| key)
+}
+
+async fn identity_start(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(frontend) = app.publisher_frontend(&headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(flow) = browser_flow(&app, &headers, &frontend.origin) else {
+        return failure("invalid_request");
+    };
+    let Ok((url, cookie)) = frontend.identity.start(&app.sessions, flow) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(cookie) = HeaderValue::from_str(&crate::oidc::cookie(&cookie)) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut response = Redirect::to(url.as_str()).into_response();
+    response.headers_mut().append(header::SET_COOKIE, cookie);
+    response
+}
+
+async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
+    let Some(frontend) = app.publisher_frontend(&headers) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(flow) = browser_flow(&app, &headers, &frontend.origin) else {
+        return failure("invalid_request");
+    };
+    let Some(callback) = uri
+        .query()
+        .filter(|query| query.len() <= 4096)
+        .and_then(|query| serde_urlencoded::from_str::<crate::oidc::Callback>(query).ok())
+    else {
+        return (StatusCode::BAD_REQUEST, "登录未完成。请返回终端重新连接。").into_response();
+    };
+    let Ok(subject) = frontend
+        .identity
+        .finish(&app.sessions, &headers, flow, callback)
+        .await
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "无法验证现有账号。请返回终端重新连接。",
+        )
+            .into_response();
+    };
+    if !app.allowed(&subject) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(session) = app
+        .sessions
+        .issue_oidc_session(frontend.identity.issuer(), &subject)
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut response = portal::session("/ssmcp/oauth/consent", &session, "");
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_str(&crate::oidc::cookie("")).expect("fixed cookie"),
+    );
+    response
+}
+
+async fn frontend_host(
+    State(app): State<Arc<App>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if app.publisher_frontend(request.headers()).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    next.run(request).await
+}
+
+pub(super) fn publisher_routes(app: Arc<App>) -> Router<Arc<App>> {
+    Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server/ssmcp",
+            get(publisher_metadata),
+        )
+        .route("/ssmcp/oauth/identity", get(identity_start))
+        .route("/ssmcp/oauth/identity/callback", get(identity_callback))
+        .route("/ssmcp/oauth/register", post(registration))
+        .route("/ssmcp/oauth/authorize", get(authorization))
+        .route("/ssmcp/oauth/consent", get(consent).post(approve))
+        .route("/ssmcp/oauth/token", post(exchange))
+        .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
+        .route_layer(middleware::from_fn_with_state(app, frontend_host))
 }

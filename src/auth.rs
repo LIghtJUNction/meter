@@ -64,6 +64,23 @@ impl Credentials {
         self.sign("gh-web1", &format!("github-{id}"), WEB_SESSION_LIFETIME)
     }
 
+    pub(super) fn issue_oidc_session(&self, issuer: &str, subject: &str) -> Result<String> {
+        let namespace = crate::oidc::account_key(issuer, "session")?;
+        self.sign(
+            "oidc-web1",
+            &format!("{namespace}~{subject}"),
+            WEB_SESSION_LIFETIME,
+        )
+    }
+
+    pub(super) fn oidc_session<'a>(&self, token: &'a str, issuer: &str) -> Option<&'a str> {
+        let ("oidc-web1", value) = self.verify(token)? else {
+            return None;
+        };
+        let (namespace, subject) = value.split_once('~')?;
+        (namespace == crate::oidc::account_key(issuer, "session").ok()?).then_some(subject)
+    }
+
     pub(super) fn github_session<'a>(&self, token: &'a str) -> Option<Account<'a>> {
         let ("gh-web1", name) = self.verify(token)? else {
             return None;

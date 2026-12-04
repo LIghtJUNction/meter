@@ -4,8 +4,11 @@
 //! the config before passing it to reqwest; later TLS builder options do not
 //! modify a preconfigured backend. An explicit pin config may replace it.
 
-use rustls::{ClientConfig, RootCertStore};
-use std::sync::Arc;
+use rustls::{
+    ClientConfig, RootCertStore,
+    pki_types::{CertificateDer, pem::PemObject},
+};
+use std::{path::Path, sync::Arc};
 
 pub(crate) fn builder() -> reqwest::ClientBuilder {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -23,4 +26,15 @@ fn tls_config(roots: RootCertStore) -> ClientConfig {
     // backends do not receive reqwest's automatic HTTP/1.1 ALPN configuration.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     config
+}
+
+pub(crate) fn builder_with_ca(path: Option<&Path>) -> crate::Result<reqwest::ClientBuilder> {
+    let Some(path) = path else {
+        return Ok(builder());
+    };
+    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for certificate in CertificateDer::pem_file_iter(path)? {
+        roots.add(certificate?)?;
+    }
+    Ok(reqwest::Client::builder().tls_backend_preconfigured(tls_config(roots)))
 }
