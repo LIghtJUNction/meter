@@ -245,7 +245,7 @@ async fn load(
     let session = initialized
         .headers()
         .get(SESSION)
-        .filter(|value| value.len() == 32 && value.as_bytes().iter().all(u8::is_ascii_hexdigit))
+        .filter(|value| !value.is_empty() && value.as_bytes().iter().all(u8::is_ascii_graphic))
         .cloned()
         .ok_or(BrowseError::InvalidReply)?;
 
@@ -517,6 +517,7 @@ mod tests {
     use axum::{
         Json, Router,
         body::to_bytes,
+        extract::State,
         http::{HeaderMap, StatusCode, header},
         response::{IntoResponse, Response},
         routing::post,
@@ -531,13 +532,17 @@ mod tests {
     const ID: &str = "aabbccdd00112233aabbccdd00112233";
     const FILE: &str = "/文档/<draft>.txt";
 
-    async fn receiver(headers: HeaderMap, Json(message): Json<Value>) -> Response {
+    async fn receiver(
+        State(session): State<&'static str>,
+        headers: HeaderMap,
+        Json(message): Json<Value>,
+    ) -> Response {
         assert_eq!(headers[header::AUTHORIZATION], "Bearer browser-account");
         let result = match message["method"].as_str() {
             Some("initialize") => {
                 assert!(!headers.contains_key(SESSION));
                 return (
-                    [(SESSION, ID)],
+                    [(SESSION, session)],
                     Json(json!({"jsonrpc":"2.0","id":1,"result":{
                         "protocolVersion": PROTOCOL, "serverInfo": {"name": "ssmcp-meta"}
                     }})),
@@ -545,14 +550,18 @@ mod tests {
                     .into_response();
             }
             Some(method) => {
-                assert_eq!(headers[SESSION], ID);
+                assert_eq!(headers[SESSION], session);
                 assert_eq!(headers["mcp-protocol-version"], PROTOCOL);
                 if method == "notifications/initialized" {
                     return StatusCode::ACCEPTED.into_response();
                 }
                 assert_eq!(method, "tools/call");
                 assert_eq!(message["params"]["name"], "shell");
-                if message["params"]["arguments"]["command"]
+                if message["params"]["arguments"]["command"] == "ls /" {
+                    json!({"path":"/","entries":[
+                        {"name":"codex","kind":"mcp","resourceType":"mcp"}
+                    ]})
+                } else if message["params"]["arguments"]["command"]
                     == format!("ls {}", json!({"path":"/文档"}))
                 {
                     json!({"path":"/文档","entries":[
@@ -582,25 +591,88 @@ mod tests {
 
     #[tokio::test]
     async fn browses_and_previews_native_mounts_with_a_closed_rpc_session() {
+        browse_native_mounts(ID).await;
+    }
+
+    #[tokio::test]
+    async fn browses_with_relay_session_ids() {
+        browse_native_mounts("ssmcp-aabbccdd00112233aabbccdd00112233").await;
+    }
+
+    #[tokio::test]
+    async fn browses_with_opaque_session_ids() {
+        browse_native_mounts("opaque:AZaz09._~-+/=!?").await;
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_session_ids_before_sending_commands() {
+        for session in ["", "embedded space", "embedded\ttab", "non-ascii-\u{80}"] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let observed = calls.clone();
+            let id = axum::http::HeaderValue::from_bytes(session.as_bytes())
+                .expect("representable HTTP header");
+            let router = Router::new().route(
+                "/mcp",
+                post(move |Json(message): Json<Value>| {
+                    let observed = observed.clone();
+                    let id = id.clone();
+                    async move {
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        assert_eq!(message["method"], "initialize");
+                        (
+                            [(SESSION, id)],
+                            Json(json!({"jsonrpc":"2.0","id":1,"result":{
+                                "protocolVersion": PROTOCOL,
+                                "serverInfo": {"name": "ssmcp-meta"}
+                            }})),
+                        )
+                    }
+                }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind mock receiver");
+            let endpoint = format!("http://{}/mcp", listener.local_addr().expect("address"));
+            let server = tokio::spawn(async { axum::serve(listener, router).await });
+            let result = load(
+                &client().expect("HTTP client"),
+                &endpoint,
+                "browser-account",
+                "/",
+                View::Directory,
+            )
+            .await;
+            assert!(matches!(result, Err(BrowseError::InvalidReply)));
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            server.abort();
+        }
+    }
+
+    async fn browse_native_mounts(session: &'static str) {
         let deletes = Arc::new(AtomicUsize::new(0));
         let observed = deletes.clone();
-        let router = Router::new().route(
-            "/mcp",
-            post(receiver).delete(move |headers: HeaderMap| {
-                let observed = observed.clone();
-                async move {
-                    assert_eq!(headers[SESSION], ID);
-                    observed.fetch_add(1, Ordering::Relaxed);
-                    StatusCode::NO_CONTENT
-                }
-            }),
-        );
+        let router = Router::new()
+            .route(
+                "/mcp",
+                post(receiver).delete(move |headers: HeaderMap| {
+                    let observed = observed.clone();
+                    async move {
+                        assert_eq!(headers[SESSION], session);
+                        observed.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            )
+            .with_state(session);
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind mock receiver");
         let endpoint = format!("http://{}/mcp", listener.local_addr().expect("address"));
         let server = tokio::spawn(async { axum::serve(listener, router).await });
         let client = client().expect("HTTP client");
+        let root = load(&client, &endpoint, "browser-account", "/", View::Directory).await;
+        let root = html(render("https://test.example", "/", View::Directory, root)).await;
+        assert!(root.contains("codex"));
         let list = load(
             &client,
             &endpoint,
@@ -627,7 +699,7 @@ mod tests {
         let file = html(render("https://test.example", FILE, View::File, preview)).await;
         assert!(file.contains("&lt;script&gt;escaped&lt;/script&gt;"));
         assert!(!file.contains("<script>"));
-        assert_eq!(deletes.load(Ordering::Relaxed), 2);
+        assert_eq!(deletes.load(Ordering::Relaxed), 3);
         assert_eq!(
             render(
                 "https://test.example",
