@@ -13,6 +13,7 @@ pub(super) async fn stylesheet() -> ([(header::HeaderName, &'static str); 1], &'
 pub(super) enum Layout {
     Account,
     Mounts,
+    HostedOAuth,
 }
 
 pub(super) fn page(title: &str, body: &str) -> Html<String> {
@@ -21,20 +22,26 @@ pub(super) fn page(title: &str, body: &str) -> Html<String> {
 
 pub(super) fn document(title: &str, layout: Layout, body: &str) -> Html<String> {
     let title = crate::manage::escape(title);
-    let (layout, extra_css) = match layout {
-        Layout::Account => ("account", ""),
+    let (layout, css, extra_css) = match layout {
+        Layout::Account => ("account", "/site.css", ""),
         Layout::Mounts => (
             "mounts",
+            "/site.css",
             r#"<link rel="stylesheet" href="/account/mounts.css">"#,
         ),
+        Layout::HostedOAuth => ("account", "/ssmcp/oauth/style.css", ""),
+    };
+    let header = if css == "/ssmcp/oauth/style.css" {
+        r#"<a class="wordmark" href="/ssmcp">SSMCP</a>"#
+    } else {
+        r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="网站导航"><a href="/guide/zh">使用指南</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>"#
     };
     Html(format!(
         r#"<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · SSMCP</title><link rel="stylesheet" href="/site.css">{extra_css}</head>
-<body class="{layout}"><header class="masthead"><a class="wordmark" href="/">SSMCP</a>
-<nav aria-label="网站导航"><a href="/guide/zh">使用指南</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>
+<title>{title} · SSMCP</title><link rel="stylesheet" href="{css}">{extra_css}</head>
+<body class="{layout}"><header class="masthead">{header}
 </header><main>{body}</main></body>
 </html>"#
     ))

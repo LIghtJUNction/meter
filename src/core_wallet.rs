@@ -66,11 +66,15 @@ impl Wallet {
                     StatusCode::NO_CONTENT => StatusCode::NO_CONTENT,
                     StatusCode::PAYMENT_REQUIRED => StatusCode::PAYMENT_REQUIRED,
                     StatusCode::FORBIDDEN => StatusCode::FORBIDDEN,
-                    _ => StatusCode::SERVICE_UNAVAILABLE,
+                    status => {
+                        eprintln!("SSMCP wallet admission returned HTTP {status}");
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
                 };
             }
             // Keep the original event when a transport failure hides Core's decision.
         }
+        eprintln!("SSMCP wallet admission did not receive a response from Core");
         StatusCode::SERVICE_UNAVAILABLE
     }
 }

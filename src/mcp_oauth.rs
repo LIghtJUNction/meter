@@ -681,7 +681,12 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
             }
         }
     }
-    let mut response = crate::page("授权连接", &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\"><button>{button}</button></form>",
+    let layout = if prefix == "/ssmcp/oauth" {
+        crate::site::Layout::HostedOAuth
+    } else {
+        crate::site::Layout::Account
+    };
+    let mut response = crate::site::document("授权连接", layout, &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\"><button>{button}</button></form>",
         escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
     response
         .headers_mut()
@@ -1181,6 +1186,7 @@ pub(super) fn publisher_routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/ssmcp/oauth/authorize", get(authorization))
         .route("/ssmcp/oauth/consent", get(consent).post(approve))
         .route("/ssmcp/oauth/token", post(exchange))
+        .route("/ssmcp/oauth/style.css", get(crate::site::stylesheet))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .route_layer(middleware::from_fn_with_state(app, frontend_host))
 }
