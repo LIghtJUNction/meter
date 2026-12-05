@@ -19,6 +19,10 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .route("/account/admin", get(admin))
         .route("/account/admin/announcement", post(announcement))
         .route("/account/admin/users/{subject}/ban", post(ban))
+        .route(
+            "/account/admin/users/{subject}/delete",
+            post(delete_account),
+        )
         .route("/account/admin/users/{subject}/quota", post(quota))
 }
 
@@ -230,6 +234,10 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
                 html,
                 r#"<form method="post" action="/account/admin/users/{id}/ban"><button name="banned" value="{value}">{label}</button></form>"#
             );
+            let _ = write!(
+                html,
+                r#"<details><summary>删除账号</summary><form method="post" action="/account/admin/users/{id}/delete"><label><input type="checkbox" name="confirm" value="yes" required>确认删除账号资料并撤销访问权限。账单和流量记录将保留。</label><button>永久删除</button></form></details>"#
+            );
         }
         if quota.remaining_bytes.is_some() {
             let _ = write!(
@@ -282,6 +290,31 @@ async fn ban(
             db.ban(&target, form.banned == "yes")
         })
         .await,
+        "/account/admin",
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteForm {
+    confirm: String,
+}
+
+async fn delete_account(
+    State(app): State<Arc<App>>,
+    Path(target): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<DeleteForm>,
+) -> Response {
+    let subject = match edit_permission(&app, &headers, true) {
+        Ok(subject) => subject,
+        Err(status) => return denied(&app, status),
+    };
+    if app.is_admin(&target) || form.confirm != "yes" {
+        return denied(&app, StatusCode::FORBIDDEN);
+    }
+    result(
+        mutate(app, subject, move |db| db.delete(&target)).await,
         "/account/admin",
     )
 }

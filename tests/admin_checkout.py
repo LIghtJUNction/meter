@@ -131,6 +131,20 @@ utc_offset_minutes = {offset}
                 ledger = json.loads((root / "state/commerce/orders.json").read_text())
                 assert len(ledger["orders"]) == 1
                 assert next(iter(ledger["orders"].values()))["subject"] == "123"
+
+                assert request("GET", "/account", 789)[0] == 200
+                delete = "/account/admin/users/789/delete"
+                assert delete in request("GET", "/account/admin", 123)[2]
+                assert request("POST", delete, 456, {"confirm": "yes"})[0] == 403
+                assert request("POST", delete, 123, {"confirm": "no"})[0] == 403
+                assert request("POST", "/account/admin/users/123/delete", 123, {"confirm": "yes"})[0] == 403
+                assert request("POST", delete, 123, {"confirm": "yes"})[0] == 303
+                assert request("POST", delete, 123, {"confirm": "yes"})[0] == 303
+                assert request("GET", "/account/settings", 789)[0] == 401
+                assert delete not in request("GET", "/account/admin", 123)[2]
+                accounts = json.loads((root / "state/accounts.json").read_text())
+                assert "789" in accounts["deleted_subjects"] and "789" not in accounts["accounts"]
+                assert json.loads((root / "state/commerce/orders.json").read_text()) == ledger
             except BaseException:
                 diagnostics.seek(0)
                 print(diagnostics.read().decode(), file=sys.stderr)

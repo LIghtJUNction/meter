@@ -20,6 +20,8 @@ struct Accounts {
     #[serde(default)]
     announcement: String,
     accounts: BTreeMap<String, Account>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    deleted_subjects: BTreeSet<String>,
     #[serde(flatten)]
     previous_fields: BTreeMap<String, Value>,
 }
@@ -94,6 +96,13 @@ impl Directory {
             Err(error) => return Err(error.into()),
         };
         let mut names = BTreeMap::new();
+        if db
+            .deleted_subjects
+            .iter()
+            .any(|id| !commerce::valid_subject(id) || db.accounts.contains_key(id))
+        {
+            return Err("invalid deleted account identity".into());
+        }
         for (id, account) in &db.accounts {
             if id != &account.subject || !commerce::valid_subject(id) {
                 return Err("invalid account identity".into());
@@ -117,6 +126,7 @@ impl Directory {
 
     pub(super) fn allowed(&self, subject: &str) -> bool {
         !self.failed
+            && !self.db.deleted_subjects.contains(subject)
             && !self
                 .db
                 .accounts
@@ -171,6 +181,9 @@ impl Directory {
     }
 
     pub(super) fn register(&mut self, subject: &str) -> Result<()> {
+        if !self.allowed(subject) {
+            return Err("account cannot register".into());
+        }
         if self.db.accounts.contains_key(subject) {
             return Ok(());
         }
@@ -326,6 +339,16 @@ impl Directory {
         let mut next = self.db.clone();
         let account = next.accounts.get_mut(subject).ok_or(Problem::Invalid)?;
         account.banned = banned;
+        self.save(next).map_err(|_| Problem::Storage)
+    }
+
+    pub(super) fn delete(&mut self, subject: &str) -> std::result::Result<(), Problem> {
+        if self.db.deleted_subjects.contains(subject) {
+            return Ok(());
+        }
+        let mut next = self.db.clone();
+        next.accounts.remove(subject).ok_or(Problem::Invalid)?;
+        next.deleted_subjects.insert(subject.to_owned());
         self.save(next).map_err(|_| Problem::Storage)
     }
 

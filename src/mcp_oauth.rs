@@ -203,6 +203,52 @@ fn redirect(value: &str) -> bool {
         })
 }
 
+fn loopback_without_port(uri: &str) -> Option<(&str, &str)> {
+    for host in ["http://127.0.0.1", "http://[::1]", "http://localhost"] {
+        if let Some(tail) = uri
+            .strip_prefix(host)
+            .and_then(|tail| tail.strip_prefix(':'))
+        {
+            let (port, path) = tail.split_at(tail.find('/').unwrap_or(tail.len()));
+            if port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<u16>().is_ok() {
+                return Some((host, path));
+            }
+        }
+    }
+    None
+}
+
+fn redirect_matches(registered: &str, requested: &str) -> bool {
+    registered == requested
+        || (redirect(requested)
+            && loopback_without_port(registered)
+                .is_some_and(|registered| Some(registered) == loopback_without_port(requested)))
+}
+
+#[test]
+fn native_callback_can_change_only_its_port() {
+    assert!(redirect_matches(
+        "http://127.0.0.1:4000/cb",
+        "http://127.0.0.1:5000/cb"
+    ));
+    assert!(redirect_matches(
+        "http://[::1]:4000/cb",
+        "http://[::1]:5000/cb"
+    ));
+    assert!(!redirect_matches(
+        "http://127.0.0.1:4000/cb",
+        "http://127.0.0.1:5000/other"
+    ));
+    assert!(!redirect_matches(
+        "http://127.0.0.1:4000/cb",
+        "http://localhost:5000/cb"
+    ));
+    assert!(!redirect_matches(
+        "https://app.example.com:4000/cb",
+        "https://app.example.com:5000/cb"
+    ));
+}
+
 fn query_redirect(uri: &str, fields: &[(&str, &str)]) -> Option<String> {
     let mut url = Url::parse(uri).ok()?;
     url.query_pairs_mut().extend_pairs(fields.iter().copied());
@@ -389,9 +435,12 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     else {
         return failure("invalid_request");
     };
-    let Some(client) = client(&app, &request.client_id)
-        .filter(|client| client.redirect_uris.contains(&request.redirect_uri))
-    else {
+    let Some(client) = client(&app, &request.client_id).filter(|client| {
+        client
+            .redirect_uris
+            .iter()
+            .any(|uri| redirect_matches(uri, &request.redirect_uri))
+    }) else {
         return failure("invalid_client");
     };
     let resource = request
