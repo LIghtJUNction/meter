@@ -17,7 +17,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path as FilePath, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -71,6 +71,61 @@ impl Scope {
 struct Client {
     client_name: String,
     redirect_uris: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyRegistry {
+    version: u32,
+    issuer: String,
+    clients: BTreeMap<String, LegacyClient>,
+}
+
+#[derive(Deserialize)]
+struct LegacyClient {
+    name: String,
+    redirects: Vec<String>,
+    method: String,
+    expires_unix: u64,
+    secret_hash: Option<Value>,
+}
+
+fn legacy_id(id: &str) -> bool {
+    id.strip_prefix("client_").is_some_and(|suffix| {
+        suffix.len() == 43
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    })
+}
+
+impl LegacyRegistry {
+    fn read(path: &FilePath, issuer: &str) -> Result<BTreeMap<String, LegacyClient>> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        private_file(&file)?;
+        let mut text = String::new();
+        file.take(MAX_BYTES + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_BYTES {
+            return Err("legacy OAuth registry is too large".into());
+        }
+        let mut registry: Self = toml::from_str(&text)?;
+        if registry.version != 1 || registry.issuer != issuer {
+            return Err("legacy OAuth registry does not belong to this issuer".into());
+        }
+        registry.clients.retain(|id, row| {
+            legacy_id(id)
+                && row.method == "none"
+                && row.secret_hash.is_none()
+                && bounded(&row.name, 1, 100)
+                && !row.redirects.is_empty()
+                && row.redirects.iter().all(|uri| redirect(uri))
+        });
+        Ok(registry.clients)
+    }
 }
 
 #[derive(Deserialize)]
@@ -141,6 +196,7 @@ pub(super) struct Flow {
     codes: Mutex<BTreeMap<String, Code>>,
     refresh: Mutex<BTreeMap<String, Grant>>,
     root: PathBuf,
+    legacy_clients: BTreeMap<String, LegacyClient>,
 }
 
 pub(super) fn nonce() -> Result<String> {
@@ -260,7 +316,11 @@ fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
 }
 
 impl Flow {
-    pub(super) fn open(directory: &File) -> Result<Self> {
+    pub(super) fn open(
+        directory: &File,
+        legacy_file: Option<&FilePath>,
+        issuer: &str,
+    ) -> Result<Self> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
 
         let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
@@ -286,6 +346,10 @@ impl Flow {
             codes: Mutex::default(),
             refresh: Mutex::new(refresh),
             root,
+            legacy_clients: legacy_file
+                .map(|path| LegacyRegistry::read(path, issuer))
+                .transpose()?
+                .unwrap_or_default(),
         })
     }
 
@@ -357,6 +421,14 @@ impl Flow {
         }
         Ok(Some((token, grant)))
     }
+}
+
+fn legacy_client(app: &App, id: &str) -> Option<Client> {
+    let row = app.protocol.legacy_clients.get(id)?;
+    (row.expires_unix > crate::commerce::now()).then(|| Client {
+        client_name: row.name.clone(),
+        redirect_uris: row.redirects.clone(),
+    })
 }
 
 fn client(app: &App, id: &str) -> Option<Client> {
@@ -435,7 +507,14 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     else {
         return failure("invalid_request");
     };
-    let Some(client) = client(&app, &request.client_id).filter(|client| {
+    let primary_resource = format!("{}/mcp", app.settings.public_url);
+    let resource = request.resource.as_deref().unwrap_or(&primary_resource);
+    let registration = client(&app, &request.client_id).or_else(|| {
+        (prefix == "/oauth" && resource == primary_resource)
+            .then(|| legacy_client(&app, &request.client_id))
+            .flatten()
+    });
+    let Some(client) = registration.filter(|client| {
         client
             .redirect_uris
             .iter()
@@ -443,10 +522,7 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     }) else {
         return failure("invalid_client");
     };
-    let resource = request
-        .resource
-        .clone()
-        .unwrap_or_else(|| format!("{}/mcp", app.settings.public_url));
+    let resource = resource.to_owned();
     let Some(scope) = Scope::for_resource(&app.settings.public_url, &resource) else {
         return failure("invalid_target");
     };
@@ -741,23 +817,18 @@ async fn approve(
 async fn exchange(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
+    uri: Uri,
     Form(input): Form<Exchange>,
 ) -> Response {
     if !origin_allowed(&app, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let legacy_refresh = input.grant_type == "refresh_token"
-        && input
-            .client_id
-            .strip_prefix("client_")
-            .is_some_and(|suffix| {
-                suffix.len() == 43
-                    && suffix
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-            });
+    let legacy_refresh = input.grant_type == "refresh_token" && legacy_id(&input.client_id);
+    let legacy_exchange = uri.path() == "/oauth/token"
+        && input.grant_type == "authorization_code"
+        && legacy_client(&app, &input.client_id).is_some();
     // Imported refresh grants already bind a verified public client to its token hash.
-    if !legacy_refresh && client(&app, &input.client_id).is_none() {
+    if !legacy_refresh && !legacy_exchange && client(&app, &input.client_id).is_none() {
         return failure("invalid_client");
     }
     let client_id = hash(&input.client_id);

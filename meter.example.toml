@@ -12,6 +12,8 @@ banned_github_ids = []
 
 # Set to "/ssmcp" when the same host runs a separate root issuer.
 # oauth_issuer_path = "/ssmcp"
+# Optional read-only registry from a previous OAuth server for this exact issuer.
+# legacy_mcp_clients_file = "/var/lib/meter/legacy-oauth-clients.toml"
 
 [oauth.github]
 client_id = "YOUR_GITHUB_CLIENT_ID"

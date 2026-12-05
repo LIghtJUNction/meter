@@ -92,6 +92,7 @@ struct Config {
     publisher_frontend: Option<PublisherFrontendConfig>,
     #[serde(default)]
     oauth_issuer_path: String,
+    legacy_mcp_clients_file: Option<PathBuf>,
     #[serde(default)]
     commerce: CommerceConfig,
     lmm_wallet: Option<core_wallet::Config>,
@@ -257,7 +258,11 @@ impl App {
                 })
             })
             .transpose()?;
-        let protocol = mcp_oauth::Flow::open(&state_dir)?;
+        let protocol = mcp_oauth::Flow::open(
+            &state_dir,
+            settings.legacy_mcp_clients_file.as_deref(),
+            &settings.public_url,
+        )?;
         let sessions = Credentials::load(&settings.session_key_env)?;
         let receiver = Credentials::load(&settings.receiver_key_env)?;
         let key = token(&settings.metering_key_env)?;
