@@ -20,6 +20,7 @@ use crate::{
 };
 
 const PAGE: &str = "/account/mounts";
+const DEVICES: &str = "/_hosts";
 const PROTOCOL: &str = "2025-11-25";
 const SESSION: &str = "mcp-session-id";
 const MAX_REPLY: usize = 8 * 1024 * 1024;
@@ -154,6 +155,9 @@ fn child(parent: &str, name: &str) -> String {
 }
 
 fn link(path: &str) -> String {
+    if path == DEVICES {
+        return PAGE.to_owned();
+    }
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("path", path)
         .finish();
@@ -161,8 +165,9 @@ fn link(path: &str) -> String {
 }
 
 fn publisher_target(path: &str) -> Option<(&str, &str)> {
-    if path == "/_hosts" {
-        return Some((path, "/"));
+    // The relay dispatches device catalog commands on the root MCP session.
+    if path == DEVICES {
+        return Some(("", DEVICES));
     }
     let tail = path.strip_prefix("/_hosts/")?;
     let (name, _) = tail.split_once('/').unwrap_or((tail, ""));
@@ -192,7 +197,7 @@ async fn browse(
     let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let path = query.path.as_deref().unwrap_or("/");
+    let path = query.path.as_deref().unwrap_or(DEVICES);
     if !valid_path(path) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -382,6 +387,26 @@ fn modified_time(seconds: Option<i64>) -> String {
     )
 }
 
+fn push_breadcrumbs(html: &mut String, prefix: &mut String, path: &str) {
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        *prefix = child(prefix, part);
+        let label = escape(part);
+        if parts.peek().is_none() {
+            let _ = write!(
+                html,
+                r#" <span aria-hidden="true">/</span> <span aria-current="page">{label}</span>"#
+            );
+        } else {
+            let _ = write!(
+                html,
+                r#" <span aria-hidden="true">/</span> <a href="{}">{label}</a>"#,
+                link(prefix)
+            );
+        }
+    }
+}
+
 fn render(
     origin: &str,
     path: &str,
@@ -397,31 +422,30 @@ fn render(
         |(parent, _)| if parent.is_empty() { "/" } else { parent },
     );
     let mut html = r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
-    if path == "/" {
-        html.push_str(r#"<span aria-current="page">根目录</span>"#);
+    if path == "/" || path == DEVICES {
+        let label = if path == DEVICES {
+            "设备"
+        } else {
+            "默认挂载"
+        };
+        let _ = write!(html, r#"<span aria-current="page">{label}</span>"#);
     } else {
-        html.push_str(r#"<a href="/account/mounts">根目录</a>"#);
         let mut prefix = String::new();
-        for part in path[1..].split('/') {
-            prefix = child(&prefix, part);
-            if prefix == path {
-                let _ = write!(
-                    html,
-                    r#" <span aria-hidden="true">/</span> <span aria-current="page">{}</span>"#,
-                    escape(part)
-                );
-            } else {
-                let _ = write!(
-                    html,
-                    r#" <span aria-hidden="true">/</span> <a href="{}">{}</a>"#,
-                    link(&prefix),
-                    escape(part)
-                );
-            }
+        if let Some(device_path) = path.strip_prefix("/_hosts/") {
+            html.push_str(r#"<a href="/account/mounts">设备</a>"#);
+            prefix.push_str(DEVICES);
+            push_breadcrumbs(&mut html, &mut prefix, device_path);
+        } else {
+            let _ = write!(html, r#"<a href="{}">默认挂载</a>"#, link("/"));
+            push_breadcrumbs(&mut html, &mut prefix, &path[1..]);
         }
     }
     html.push_str(r#"</nav><div class="actions">"#);
-    if path != "/" {
+    if path == DEVICES {
+        let _ = write!(html, r#"<a href="{}">默认挂载</a>"#, link("/"));
+    } else if path == "/" {
+        let _ = write!(html, r#"<a href="{}">设备</a>"#, link(DEVICES));
+    } else {
         let _ = write!(html, r#"<a href="{}">上一级</a>"#, link(parent));
     }
     let _ = write!(html, r#"<a href="{current}">刷新</a></div></div>"#);
@@ -435,6 +459,10 @@ fn render(
             );
             (StatusCode::OK, "")
         }
+        Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == DEVICES => (
+            StatusCode::OK,
+            "这个账号目前没有在线的设备。请确认发布端已连接。",
+        ),
         Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == "/" => (
             StatusCode::OK,
             "当前没有可浏览的挂载。发布端可能离线，也可能尚未挂载资源。",
@@ -446,7 +474,13 @@ fn render(
             html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小 / MCP 地址</th></tr></thead><tbody role="rowgroup">"#);
             for entry in listing.entries {
                 let target = child(path, &entry.name);
-                let name = escape(&entry.name);
+                let name = if entry.name == "$$skills"
+                    && matches!(entry.resource_type, Some(ResourceType::Skills))
+                {
+                    "Skills".to_owned()
+                } else {
+                    escape(&entry.name)
+                };
                 let label = entry.label();
                 let modified = modified_time(entry.modified_at);
                 let permissions = escape(entry.permissions.as_deref().unwrap_or("—"));
@@ -513,7 +547,10 @@ fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::{BrowseError, Contents, PROTOCOL, SESSION, View, client, load, render};
+    use super::{
+        BrowseError, Contents, DEVICES, PROTOCOL, SESSION, View, client, load, publisher_target,
+        render,
+    };
     use axum::{
         Json, Router,
         body::to_bytes,
@@ -557,9 +594,19 @@ mod tests {
                 }
                 assert_eq!(method, "tools/call");
                 assert_eq!(message["params"]["name"], "shell");
-                if message["params"]["arguments"]["command"] == "ls /" {
+                if message["params"]["arguments"]["command"] == "ls /_hosts" {
+                    json!({"path":"/_hosts","entries":[
+                        {"name":"light","kind":"directory","resourceType":"meta"}
+                    ]})
+                } else if message["params"]["arguments"]["command"] == "ls /" {
                     json!({"path":"/","entries":[
-                        {"name":"codex","kind":"mcp","resourceType":"mcp"}
+                        {"name":"codex","kind":"mcp","resourceType":"mcp"},
+                        {"name":"bin","kind":"directory","resourceType":"directory"},
+                        {"name":"$$skills","kind":"directory","resourceType":"skills"}
+                    ]})
+                } else if message["params"]["arguments"]["command"] == "ls /$$skills" {
+                    json!({"path":"/$$skills","entries":[
+                        {"name":"example-skill","kind":"mcp","resourceType":"skill"}
                     ]})
                 } else if message["params"]["arguments"]["command"]
                     == format!("ls {}", json!({"path":"/文档"}))
@@ -587,6 +634,20 @@ mod tests {
             .await
             .expect("HTML body");
         String::from_utf8(data.to_vec()).expect("UTF-8 HTML")
+    }
+
+    #[test]
+    fn device_catalog_uses_the_root_session_and_resources_keep_the_device_prefix() {
+        assert_eq!(publisher_target(DEVICES), Some(("", DEVICES)));
+        assert_eq!(
+            publisher_target("/_hosts/light"),
+            Some(("/_hosts/light", "/"))
+        );
+        assert_eq!(
+            publisher_target("/_hosts/light/$$skills"),
+            Some(("/_hosts/light", "/$$skills"))
+        );
+        assert_eq!(publisher_target("/"), None);
     }
 
     #[tokio::test]
@@ -673,6 +734,35 @@ mod tests {
         let root = load(&client, &endpoint, "browser-account", "/", View::Directory).await;
         let root = html(render("https://test.example", "/", View::Directory, root)).await;
         assert!(root.contains("codex"));
+        assert!(root.contains(">bin</a>"));
+        assert!(root.contains(r#"href="/account/mounts?path=%2F%24%24skills">Skills</a>"#));
+        let devices = load(
+            &client,
+            &endpoint,
+            "browser-account",
+            DEVICES,
+            View::Directory,
+        )
+        .await;
+        let devices = html(render(
+            "https://test.example",
+            DEVICES,
+            View::Directory,
+            devices,
+        ))
+        .await;
+        assert!(devices.contains(r#"href="/account/mounts?path=%2F_hosts%2Flight">light</a>"#));
+        let (device, path) = publisher_target("/_hosts/light/$$skills").expect("device skills");
+        let skills = load(&client, &endpoint, "browser-account", path, View::Directory).await;
+        let skills = html(render(
+            "https://test.example",
+            &format!("{device}{path}"),
+            View::Directory,
+            skills,
+        ))
+        .await;
+        assert!(skills.contains("example-skill"));
+        assert!(skills.contains("https://test.example/mcp/_hosts/light/$$skills/example-skill"));
         let list = load(
             &client,
             &endpoint,
@@ -699,7 +789,7 @@ mod tests {
         let file = html(render("https://test.example", FILE, View::File, preview)).await;
         assert!(file.contains("&lt;script&gt;escaped&lt;/script&gt;"));
         assert!(!file.contains("<script>"));
-        assert_eq!(deletes.load(Ordering::Relaxed), 3);
+        assert_eq!(deletes.load(Ordering::Relaxed), 5);
         assert_eq!(
             render(
                 "https://test.example",
