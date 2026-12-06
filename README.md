@@ -29,6 +29,11 @@ The [Gemini OAuth guide](https://developers.google.com/connected-apps/mcp/oauth)
 lists its six callback families; register the exact application URLs and keep
 PKCE S256 enabled.
 
+Authorization accepts an opaque `state` of up to 4096 bytes and returns it
+unchanged in the callback. This accommodates Gemini's longer account-linking
+state while retaining the 8192-byte authorization-query limit and rejecting
+control characters.
+
 ### Share an existing GitHub callback
 
 Set `oauth.github.redirect_uri` to the HTTPS callback registered in GitHub on the configured `public_url`. Meter mounts the callback at the path in that URL. The sign-in path defaults to `/oauth/github`. Set `oauth.github.login_path` to a distinct path when the callback already uses that address.

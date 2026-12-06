@@ -29,6 +29,7 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const ACCESS: Duration = Duration::from_secs(3600);
 const REFRESH: u64 = 30 * 86400;
 const MAX_CLIENT_ID: usize = 4096;
+const MAX_OAUTH_STATE: usize = 4096;
 const MAX_REDIRECTS: usize = 8;
 const CLIENT_LIFETIME: Duration = Duration::from_secs(365 * 86400);
 
@@ -746,7 +747,7 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
         || BASE64URL_NOPAD
             .decode(request.code_challenge.as_bytes())
             .is_err()
-        || !bounded(&request.state, 1, 512)
+        || !bounded(&request.state, 1, MAX_OAUTH_STATE)
         || request.scope.as_deref().is_some_and(|value| {
             !value
                 .split_ascii_whitespace()
