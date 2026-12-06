@@ -16,6 +16,19 @@ Sign in with GitHub and open **挂载资源** at `/account/mounts`. The page ope
 
 Set `[meter].public_url` on the receiving daemon to match Meter’s `public_url`. On the device publishing local services, run `ssmcp login <alias-or-user@host>`. A remote MCP client discovers OAuth when it connects to `/mcp` or a specific mount. Both flows use the same GitHub account and issue separate credentials for their requested endpoints. Keep the Meter state directory writable so it can persist rotating refresh grants.
 
+Dynamic client registration accepts up to eight exact callback URLs and supports
+`none`, `client_secret_basic`, and `client_secret_post`. New requests that omit
+`token_endpoint_auth_method` use Basic authentication, as specified by
+[RFC 7591](https://www.rfc-editor.org/rfc/rfc7591#section-2).
+Public clients should explicitly request `none`; existing public client IDs
+remain valid. Confidential clients must use their registered method for both
+authorization-code and refresh-token exchanges. Registration returns the secret
+once, while the signed client ID contains only its hash. Registrations that would
+exceed the 4096-byte client-ID limit are rejected before an ID is returned.
+The [Gemini OAuth guide](https://developers.google.com/connected-apps/mcp/oauth)
+lists its six callback families; register the exact application URLs and keep
+PKCE S256 enabled.
+
 ### Share an existing GitHub callback
 
 Set `oauth.github.redirect_uri` to the HTTPS callback registered in GitHub on the configured `public_url`. Meter mounts the callback at the path in that URL. The sign-in path defaults to `/oauth/github`. Set `oauth.github.login_path` to a distinct path when the callback already uses that address.

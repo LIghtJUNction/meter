@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use data_encoding::BASE64URL_NOPAD;
+use data_encoding::{BASE64, BASE64URL_NOPAD};
 use reqwest::Url;
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,9 @@ const MAX_REFRESH: usize = 16_384;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const ACCESS: Duration = Duration::from_secs(3600);
 const REFRESH: u64 = 30 * 86400;
+const MAX_CLIENT_ID: usize = 4096;
+const MAX_REDIRECTS: usize = 8;
+const CLIENT_LIFETIME: Duration = Duration::from_secs(365 * 86400);
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -67,10 +70,39 @@ impl Scope {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ClientAuth {
+    #[default]
+    None,
+    ClientSecretBasic,
+    ClientSecretPost,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Client {
     client_name: String,
     redirect_uris: Vec<String>,
+    // Signed IDs issued before client authentication was added are public clients.
+    #[serde(default)]
+    token_endpoint_auth_method: ClientAuth,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secret_hash: Option<String>,
+}
+
+impl Client {
+    fn authenticates(&self, credentials: &ClientCredentials) -> bool {
+        self.token_endpoint_auth_method == credentials.method
+            && match self.token_endpoint_auth_method {
+                ClientAuth::None => self.secret_hash.is_none() && credentials.secret.is_none(),
+                _ => self.secret_hash.as_deref().is_some_and(|expected| {
+                    credentials
+                        .secret
+                        .as_deref()
+                        .is_some_and(|secret| matches_secret(&hash(secret), expected))
+                }),
+            }
+    }
 }
 
 #[derive(Deserialize)]
@@ -183,12 +215,154 @@ struct Code {
 #[derive(Deserialize)]
 struct Exchange {
     grant_type: String,
-    client_id: String,
+    client_id: Option<String>,
+    client_secret: Option<String>,
     code: Option<String>,
     redirect_uri: Option<String>,
     code_verifier: Option<String>,
     refresh_token: Option<String>,
     resource: Option<String>,
+}
+
+struct ClientCredentials {
+    client_id: String,
+    secret: Option<String>,
+    method: ClientAuth,
+}
+
+fn basic_component(value: &str) -> Option<String> {
+    let encoded = format!("value={value}");
+    let mut fields = form_urlencoded::parse(encoded.as_bytes());
+    let (key, decoded) = fields.next()?;
+    (key == "value" && fields.next().is_none()).then(|| decoded.into_owned())
+}
+
+fn client_credentials(
+    headers: &HeaderMap,
+    input: &Exchange,
+) -> std::result::Result<ClientCredentials, &'static str> {
+    // OAuth treats form parameters without a value as omitted.
+    let body_id = input.client_id.as_deref().filter(|value| !value.is_empty());
+    let body_secret = input
+        .client_secret
+        .as_deref()
+        .filter(|value| !value.is_empty());
+    let credentials = if let Some(header) = headers.get(header::AUTHORIZATION) {
+        if headers.get_all(header::AUTHORIZATION).iter().count() != 1 || body_secret.is_some() {
+            return Err("invalid_request");
+        }
+        let header = header
+            .to_str()
+            .ok()
+            .filter(|value| value.len() <= 8192)
+            .ok_or("invalid_client")?;
+        let (scheme, encoded) = header.split_once(' ').ok_or("invalid_client")?;
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return Err("invalid_client");
+        }
+        let decoded = BASE64
+            .decode(encoded.trim_start_matches(' ').as_bytes())
+            .map_err(|_| "invalid_client")?;
+        let decoded = std::str::from_utf8(&decoded).map_err(|_| "invalid_client")?;
+        let (id, secret) = decoded.split_once(':').ok_or("invalid_client")?;
+        let client_id = basic_component(id).ok_or("invalid_client")?;
+        let secret = basic_component(secret).ok_or("invalid_client")?;
+        if body_id.is_some_and(|id| id != client_id) {
+            return Err("invalid_request");
+        }
+        ClientCredentials {
+            client_id,
+            secret: Some(secret),
+            method: ClientAuth::ClientSecretBasic,
+        }
+    } else {
+        ClientCredentials {
+            client_id: body_id.ok_or("invalid_client")?.to_owned(),
+            secret: body_secret.map(str::to_owned),
+            method: if body_secret.is_some() {
+                ClientAuth::ClientSecretPost
+            } else {
+                ClientAuth::None
+            },
+        }
+    };
+    if !bounded(&credentials.client_id, 1, MAX_CLIENT_ID)
+        || credentials
+            .secret
+            .as_deref()
+            .is_some_and(|secret| !bounded(secret, 1, 128))
+    {
+        return Err("invalid_client");
+    }
+    Ok(credentials)
+}
+
+fn client_failure(headers: &HeaderMap) -> Response {
+    let mut response = failure("invalid_client");
+    if headers.contains_key(header::AUTHORIZATION) {
+        *response.status_mut() = StatusCode::UNAUTHORIZED;
+        response.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"oauth/token\""),
+        );
+    }
+    response
+}
+
+#[test]
+fn existing_client_metadata_stays_public() {
+    let client: Client = serde_json::from_value(json!({
+        "client_name": "Existing client", "redirect_uris": ["https://client.example/callback"]
+    }))
+    .unwrap();
+    let input: Exchange = serde_json::from_value(json!({
+        "grant_type": "refresh_token", "client_id": "existing", "client_secret": ""
+    }))
+    .unwrap();
+    let credentials = client_credentials(&HeaderMap::new(), &input).unwrap();
+    assert!(client.authenticates(&credentials));
+    assert!(client.secret_hash.is_none());
+}
+
+#[test]
+fn basic_client_credentials_decode_form_components_and_reject_ambiguity() {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!(
+            "bAsIc  {}",
+            BASE64.encode(b"client%2B+id:secret%3Avalue%26tail")
+        ))
+        .unwrap(),
+    );
+    let mut input: Exchange = serde_json::from_value(json!({
+        "grant_type": "refresh_token", "client_id": "", "client_secret": ""
+    }))
+    .unwrap();
+    let credentials = client_credentials(&headers, &input).unwrap();
+    assert_eq!(credentials.client_id, "client+ id");
+    assert_eq!(credentials.secret.as_deref(), Some("secret:value&tail"));
+    assert!(credentials.method == ClientAuth::ClientSecretBasic);
+    input.client_id = Some("different".into());
+    assert!(matches!(
+        client_credentials(&headers, &input),
+        Err("invalid_request")
+    ));
+    input.client_id = None;
+    input.client_secret = Some("second authentication".into());
+    assert!(matches!(
+        client_credentials(&headers, &input),
+        Err("invalid_request")
+    ));
+    input.client_secret = None;
+    headers.append(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Basic duplicate"),
+    );
+    assert!(matches!(
+        client_credentials(&headers, &input),
+        Err("invalid_request")
+    ));
 }
 
 pub(super) struct Flow {
@@ -428,11 +602,13 @@ fn legacy_client(app: &App, id: &str) -> Option<Client> {
     (row.expires_unix > crate::commerce::now()).then(|| Client {
         client_name: row.name.clone(),
         redirect_uris: row.redirects.clone(),
+        token_endpoint_auth_method: ClientAuth::None,
+        secret_hash: None,
     })
 }
 
 fn client(app: &App, id: &str) -> Option<Client> {
-    let ("mcp-client1", data) = app.sessions.verify_bounded(id, 4096)? else {
+    let ("mcp-client1", data) = app.sessions.verify_bounded(id, MAX_CLIENT_ID)? else {
         return None;
     };
     let bytes = BASE64URL_NOPAD.decode(data.as_bytes()).ok()?;
@@ -442,43 +618,73 @@ fn client(app: &App, id: &str) -> Option<Client> {
 async fn registration(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    Json(input): Json<Registration>,
+    input: std::result::Result<Json<Registration>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     if !origin_allowed(&app, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let Ok(Json(input)) = input else {
+        return failure("invalid_client_metadata");
+    };
     let client_name = input.client_name.unwrap_or_else(|| "MCP client".into());
-    if !bounded(&client_name, 1, 100)
-        || !(1..=3).contains(&input.redirect_uris.len())
-        || !input.redirect_uris.iter().all(|uri| redirect(uri))
-        || input
-            .token_endpoint_auth_method
-            .as_deref()
-            .is_some_and(|method| method != "none")
-    {
+    if !bounded(&client_name, 1, 100) || !(1..=MAX_REDIRECTS).contains(&input.redirect_uris.len()) {
         return failure("invalid_client_metadata");
     }
+    if !input.redirect_uris.iter().all(|uri| redirect(uri)) {
+        return failure("invalid_redirect_uri");
+    }
+    let method = match input
+        .token_endpoint_auth_method
+        .as_deref()
+        .unwrap_or("client_secret_basic")
+    {
+        "none" => ClientAuth::None,
+        "client_secret_basic" => ClientAuth::ClientSecretBasic,
+        "client_secret_post" => ClientAuth::ClientSecretPost,
+        _ => return failure("invalid_client_metadata"),
+    };
+    let secret = if method == ClientAuth::None {
+        None
+    } else {
+        let Ok(secret) = nonce() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        Some(secret)
+    };
     let record = Client {
         client_name,
         redirect_uris: input.redirect_uris,
+        token_endpoint_auth_method: method,
+        secret_hash: secret.as_deref().map(hash),
     };
+    let issued_at = crate::commerce::now();
     let id = serde_json::to_vec(&record).ok().and_then(|bytes| {
         app.sessions
             .sign(
                 "mcp-client1",
                 &BASE64URL_NOPAD.encode(&bytes),
-                Duration::from_secs(365 * 86400),
+                CLIENT_LIFETIME,
             )
             .ok()
     });
     match id {
-        Some(id) => (
-            StatusCode::CREATED,
-            Json(json!({"client_id":id,"client_name":record.client_name,
-            "redirect_uris":record.redirect_uris,"token_endpoint_auth_method":"none",
-            "grant_types":["authorization_code","refresh_token"],"response_types":["code"]})),
-        )
-            .into_response(),
+        Some(id) if id.len() > MAX_CLIENT_ID => failure("invalid_client_metadata"),
+        Some(id) => {
+            let mut response = json!({"client_id":id,"client_id_issued_at":issued_at,
+                "client_name":record.client_name,"redirect_uris":record.redirect_uris,
+                "token_endpoint_auth_method":method,
+                "grant_types":["authorization_code","refresh_token"],"response_types":["code"]});
+            if let Some(secret) = secret {
+                response["client_secret"] = json!(secret);
+                response["client_secret_expires_at"] = json!(issued_at + CLIENT_LIFETIME.as_secs());
+            }
+            (
+                StatusCode::CREATED,
+                [(header::PRAGMA, "no-cache")],
+                Json(response),
+            )
+                .into_response()
+        }
         None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
@@ -823,20 +1029,35 @@ async fn exchange(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     uri: Uri,
-    Form(input): Form<Exchange>,
+    input: std::result::Result<Form<Exchange>, axum::extract::rejection::FormRejection>,
 ) -> Response {
     if !origin_allowed(&app, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let legacy_refresh = input.grant_type == "refresh_token" && legacy_id(&input.client_id);
+    let Ok(Form(input)) = input else {
+        return failure("invalid_request");
+    };
+    let credentials = match client_credentials(&headers, &input) {
+        Ok(credentials) => credentials,
+        Err("invalid_request") => return failure("invalid_request"),
+        Err(_) => return client_failure(&headers),
+    };
+    let public = credentials.method == ClientAuth::None;
+    let legacy_refresh =
+        public && input.grant_type == "refresh_token" && legacy_id(&credentials.client_id);
     let legacy_exchange = uri.path() == "/oauth/token"
+        && public
         && input.grant_type == "authorization_code"
-        && legacy_client(&app, &input.client_id).is_some();
+        && legacy_client(&app, &credentials.client_id).is_some();
     // Imported refresh grants already bind a verified public client to its token hash.
-    if !legacy_refresh && !legacy_exchange && client(&app, &input.client_id).is_none() {
-        return failure("invalid_client");
+    if !legacy_refresh
+        && !legacy_exchange
+        && client(&app, &credentials.client_id)
+            .is_none_or(|client| !client.authenticates(&credentials))
+    {
+        return client_failure(&headers);
     }
-    let client_id = hash(&input.client_id);
+    let client_id = hash(&credentials.client_id);
     let initial = match input.grant_type.as_str() {
         "authorization_code" => {
             let (Some(code), Some(check), Some(uri)) = (
@@ -908,11 +1129,14 @@ async fn exchange(
         return failure("invalid_grant");
     }
     match issue_access(&app, &grant.subject, grant.scope, &grant.resource, lifetime) {
-        Ok(token) => Json(
-            json!({"access_token":token,"token_type":"Bearer","expires_in":lifetime.as_secs(),
+        Ok(token) => (
+            [(header::PRAGMA, "no-cache")],
+            Json(
+                json!({"access_token":token,"token_type":"Bearer","expires_in":lifetime.as_secs(),
             "refresh_token":refresh,"scope":grant.scope.name()}),
+            ),
         )
-        .into_response(),
+            .into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
@@ -928,7 +1152,7 @@ fn authorization_metadata(
         "authorization_endpoint":format!("{origin}{prefix}/authorize"),
         "token_endpoint":format!("{origin}{prefix}/token"),
         "registration_endpoint":format!("{origin}{prefix}/register"),
-        "token_endpoint_auth_methods_supported":["none"],"response_types_supported":["code"],
+        "token_endpoint_auth_methods_supported":["none","client_secret_basic","client_secret_post"],"response_types_supported":["code"],
         "grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],
         "scopes_supported":scopes
     }))
