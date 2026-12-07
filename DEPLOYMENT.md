@@ -132,3 +132,7 @@ GitHub REST 提交字段、权限与冲突语义见 [Repository contents API](ht
 从 SSMCP 源码安装根目录的 `SKILLS.md` 作为唯一默认内容。Meter 的服务环境变量 `SSMCP_SKILLS_DEFAULT` 指向这份只读文件。网站通过 `/SKILLS.md` 提供当前 Markdown，管理员从 `/account/admin/skills` 编辑。保存后内容持久化到 Meter 的 `state_dir/SKILLS.md`，无需重启。未保存时使用默认内容。
 
 在同站的 `ssmcpd` 服务设置 `SSMCP_SKILLS_FILE`，指向同一个 `state_dir/SKILLS.md` 文件。接收端需要此文件的读取权限以及父目录的遍历权限。商业部署中，MCP 资源树的 `read /SKILLS.md` 每次请求读取该文件。文件尚不存在时，接收端使用随二进制发布的 SSMCP 默认指南。
+
+LMM API 的指南入口是 `/ssmcp/docs/_/skills/raw`，编辑入口是 `/ssmcp/docs/_/skills`。沿用 `/ssmcp/docs/` 反向代理和本站 OIDC 登录。该 Meter 的 `SSMCP_SKILLS_OIDC_ADMINS` 是以空格分隔的本站 OIDC subject 白名单。管理员职责变化时同步更新此名单。两个站点分别设置各自的名单与文件路径。
+
+Meter 与接收端使用不同系统用户时，在二者的服务环境中设置同一 `SSMCP_SKILLS_FILE`，放在专用目录内。目录由 Meter 用户持有，组为接收端组，权限 `2750`。Meter 服务需要该目录的写权限。每次保存通过原子替换发布组可读文件，接收端只需读取权限。

@@ -322,6 +322,50 @@ def main(binary, fixtures):
         checked.append("real HTTPS OIDC code, PKCE, RS256, nonce, callback, and session isolation")
         checked.append("wrong state/issuer/tampered flow rejected before token exchange")
 
+        # Use a separate site state and a dedicated group-readable guide directory.
+        default_guide = root / "default-SKILLS.md"
+        default_guide.write_text("# Default guide\n")
+        shared_guide = root / "shared" / "SKILLS.md"
+        shared_guide.parent.mkdir(mode=0o750)
+        skills_site = Meter(binary, root / "skills-hosted", provider.issuer,
+                            dict(keys, SSMCP_SKILLS_DEFAULT=str(default_guide),
+                                 SSMCP_SKILLS_FILE=str(shared_guide),
+                                 SSMCP_SKILLS_OIDC_ADMINS="123"), provider)
+        stack.callback(skills_site.close)
+        editor = "/ssmcp/docs/_/skills"
+        raw = editor + "/raw"
+        status, _, page = skills_site.request(editor, github)
+        assert status == 401 and f'href="{editor}/login"' in page
+        assert skills_site.request(raw)[2] == default_guide.read_text()
+        assert skills_site.request(raw, host=urlsplit(standalone.origin).netloc)[0] == 404
+        status, headers, _ = skills_site.request(editor + "/login")
+        assert status == 303 and headers["Location"].startswith(provider.issuer + "/authorize?")
+        skills_flow = headers["Set-Cookie"].split(";", 1)[0]
+        callback = urlsplit(provider.authorize(headers["Location"]))
+        status, headers, _ = skills_site.request(callback.path + "?" + callback.query, skills_flow)
+        assert status == 303 and headers["Location"] == editor
+        admin_cookie = next(value.split(";", 1)[0] for value in headers.get_all("Set-Cookie")
+                            if value.startswith("__Host-meter="))
+        status, _, page = skills_site.request(editor, admin_cookie)
+        assert status == 200 and f'action="{editor}"' in page
+        other_account = signed_cookie(keys["MOUNT_TEST_SESSION"], "oidc-web1",
+                         account_key(provider.issuer, "session") + "~" + account_key(provider.issuer, "456"))
+        assert skills_site.request(editor, other_account)[0] == 403
+        revision = re.search(r'name="revision" value="([0-9a-f]{64})"', page)[1]
+        markdown = "# Hosted guide\n"
+        payload = urlencode({"markdown": markdown, "revision": revision})
+        def save(cookie, origin):
+            return skills_site.request(editor, cookie, method="POST", body=payload, origin=origin)
+        assert save(other_account, skills_site.origin)[0] == 403
+        assert save(admin_cookie, standalone.origin)[0] == 403
+        status, headers, _ = save(admin_cookie, skills_site.origin)
+        assert status == 303 and headers["Location"] == raw
+        assert save(admin_cookie, skills_site.origin)[0] == 409
+        assert skills_site.request(raw)[2] == shared_guide.read_text() == markdown
+        assert shared_guide.stat().st_mode & 0o777 == 0o640
+        assert default_guide.read_text() == "# Default guide\n"
+        checked.append("hosted guide uses site OIDC admins, validates Origin, isolates state, and publishes a group-readable file")
+
         # This verifies fail-closed TLS and rendered navigation, not receiver contents.
         for meter, path, cookie in ((standalone, "/account/mounts", github),
                                     (hosted, "/ssmcp/mounts", session_cookie)):

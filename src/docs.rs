@@ -588,6 +588,14 @@ fn navigation(
             r#"<a href="{base}/{language}{suffix}" lang="{language}" hreflang="{language}">{language}</a>"#,
         ));
     }
+    if base == HOSTED_PAGE && crate::skills::enabled() {
+        html.push_str(&format!(
+            r#"<a href="{}">SKILLS.md</a><a href="{}">{}</a>"#,
+            crate::skills::HOSTED_RAW,
+            crate::skills::HOSTED_EDIT,
+            text(locale, "管理员编辑 SKILLS.md", "Admin edit SKILLS.md")
+        ));
+    }
     if signed_in {
         if let Some(name) = name {
             html.push_str(&format!(

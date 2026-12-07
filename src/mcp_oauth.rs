@@ -1365,6 +1365,19 @@ pub(super) async fn docs_login(State(app): State<Arc<App>>, headers: HeaderMap) 
     identity_redirect(&app, frontend, crate::docs::IDENTITY_FLOW)
 }
 
+pub(super) async fn skills_login(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(frontend) = app
+        .publisher_frontend(&headers)
+        .filter(|frontend| frontend.hosts_mcp(&app))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if app.subject(&headers).is_some() {
+        return Redirect::to(crate::skills::HOSTED_EDIT).into_response();
+    }
+    identity_redirect(&app, frontend, crate::skills::IDENTITY_FLOW)
+}
+
 fn identity_redirect(app: &App, frontend: &crate::PublisherFrontend, flow: &str) -> Response {
     let Ok((url, cookie)) = frontend.identity.start(&app.sessions, flow) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1385,7 +1398,12 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         && crate::oidc::is_flow(&app.sessions, &headers, crate::mounts::IDENTITY_FLOW);
     let docs = app.docs.is_some()
         && crate::oidc::is_flow(&app.sessions, &headers, crate::docs::IDENTITY_FLOW);
-    let flow = if docs {
+    let skills = crate::skills::enabled()
+        && frontend.hosts_mcp(&app)
+        && crate::oidc::is_flow(&app.sessions, &headers, crate::skills::IDENTITY_FLOW);
+    let flow = if skills {
+        crate::skills::IDENTITY_FLOW
+    } else if docs {
         crate::docs::IDENTITY_FLOW
     } else if mounts {
         crate::mounts::IDENTITY_FLOW
@@ -1395,7 +1413,11 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         return failure("invalid_request");
     };
     let login_failed = |status| {
-        if docs {
+        if skills {
+            (status, crate::site::document("登录未完成", crate::site::Layout::HostedOAuth,
+                r#"<h1>登录未完成</h1><p><a href="/ssmcp/docs/_/skills">返回 SKILLS.md 编辑器</a></p>"#,
+            )).into_response()
+        } else if docs {
             (
                 status,
                 crate::site::document(
@@ -1434,7 +1456,7 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     if !app.allowed(&identity.subject) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !mounts && !docs && frontend.identity.profile_handles() {
+    if !mounts && !docs && !skills && frontend.identity.profile_handles() {
         let Ok(mut pending) = app.protocol.pending.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -1496,7 +1518,9 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let destination = if docs {
+    let destination = if skills {
+        crate::skills::HOSTED_EDIT
+    } else if docs {
         crate::docs::HOSTED_PAGE
     } else if mounts {
         crate::mounts::HOSTED_PAGE
