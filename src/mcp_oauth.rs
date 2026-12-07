@@ -1279,6 +1279,23 @@ async fn identity_start(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     let Some(flow) = browser_flow(&app, &headers, &frontend.origin) else {
         return failure("invalid_request");
     };
+    identity_redirect(&app, frontend, flow)
+}
+
+pub(super) async fn mounts_login(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(frontend) = app
+        .publisher_frontend(&headers)
+        .filter(|frontend| frontend.hosts_mcp(&app))
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if app.subject(&headers).is_some() {
+        return Redirect::to(crate::mounts::HOSTED_PAGE).into_response();
+    }
+    identity_redirect(&app, frontend, crate::mounts::IDENTITY_FLOW)
+}
+
+fn identity_redirect(app: &App, frontend: &crate::PublisherFrontend, flow: &str) -> Response {
     let Ok((url, cookie)) = frontend.identity.start(&app.sessions, flow) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -1294,31 +1311,47 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     let Some(frontend) = app.publisher_frontend(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(flow) = browser_flow(&app, &headers, &frontend.origin) else {
+    let mounts = frontend.hosts_mcp(&app)
+        && crate::oidc::is_flow(&app.sessions, &headers, crate::mounts::IDENTITY_FLOW);
+    let flow = if mounts {
+        crate::mounts::IDENTITY_FLOW
+    } else if let Some(flow) = browser_flow(&app, &headers, &frontend.origin) {
+        flow
+    } else {
         return failure("invalid_request");
+    };
+    let login_failed = |status| {
+        if mounts {
+            (
+                status,
+                crate::site::document(
+                    "登录未完成",
+                    crate::site::Layout::HostedMounts,
+                    r#"<h1>登录未完成</h1><p class="status">请返回挂载资源重新登录。</p><p><a href="/ssmcp/mounts">返回挂载资源</a></p>"#,
+                ),
+            ).into_response()
+        } else {
+            (status, "登录未完成。请返回终端重新连接。").into_response()
+        }
     };
     let Some(callback) = uri
         .query()
         .filter(|query| query.len() <= 4096)
         .and_then(|query| serde_urlencoded::from_str::<crate::oidc::Callback>(query).ok())
     else {
-        return (StatusCode::BAD_REQUEST, "登录未完成。请返回终端重新连接。").into_response();
+        return login_failed(StatusCode::BAD_REQUEST);
     };
     let Ok(identity) = frontend
         .identity
         .finish(&app.sessions, &headers, flow, callback)
         .await
     else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "无法验证现有账号。请返回终端重新连接。",
-        )
-            .into_response();
+        return login_failed(StatusCode::UNAUTHORIZED);
     };
     if !app.allowed(&identity.subject) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if frontend.identity.profile_handles() {
+    if !mounts && frontend.identity.profile_handles() {
         let Ok(mut pending) = app.protocol.pending.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -1380,7 +1413,12 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let mut response = portal::session("/ssmcp/oauth/consent", &session, "");
+    let destination = if mounts {
+        crate::mounts::HOSTED_PAGE
+    } else {
+        "/ssmcp/oauth/consent"
+    };
+    let mut response = portal::session(destination, &session, "");
     response.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_str(&crate::oidc::cookie("")).expect("fixed cookie"),

@@ -10,7 +10,9 @@ Run `target/debug/meter /path/to/meter.toml`. The reverse proxy should forward t
 
 ## Browse mounted resources
 
-Sign in with GitHub and open **挂载资源** at `/account/mounts`. The page opens the current account's SSMCP root and lists one level at a time. With a publisher that supports native file mounts, the browser shows modification time and permissions and previews UTF-8 text. Meter uses its configured HTTPS origin to reach `/mcp`, which must be accessible from the Meter host.
+Sign in with GitHub and open **挂载资源** at `/account/mounts`. The page lists every online device for the current account, then the selected device's mounts one directory at a time. Existing root links with `?path=%2F` open this device catalog. Each listing shows its item count, and narrow screens and touch devices use rows that keep names, metadata and full MCP addresses readable. Native file mounts expose modification time, permissions and UTF-8 previews.
+
+A hosted relay using its own OpenID Connect account system serves the browser at `/ssmcp/mounts`. Forward that exact path, `/ssmcp/mounts.css` and `/ssmcp/mounts/login` to its own Meter instance, beside the existing `/ssmcp/oauth/` routes. Browser sign-in uses the configured provider and returns to `/ssmcp/mounts`; it does not use the standalone service's GitHub session or origin. Each instance reaches `/mcp` on its own configured HTTPS origin, which must be accessible from the Meter host.
 
 ## OAuth connections
 

@@ -105,6 +105,12 @@ struct UserInfo {
     preferred_username: Option<String>,
 }
 
+pub(super) fn is_flow(credentials: &Credentials, headers: &HeaderMap, flow: &str) -> bool {
+    portal::cookie(headers, COOKIE)
+        .and_then(|cookie| credentials.verify_bounded(cookie, 512))
+        .is_some_and(|(kind, binding)| kind == KIND && binding.split('~').next() == Some(flow))
+}
+
 pub(super) struct Identity {
     pub subject: String,
     pub provider_subject: String,
@@ -378,6 +384,26 @@ pub(super) fn cookie(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_flow_dispatch_requires_the_signed_oidc_cookie() {
+        let credentials = Credentials::new(b"fixture-mount-browser-session-key");
+        let token = credentials
+            .sign(KIND, "mount-browser~state~verifier~nonce", LIFETIME)
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("cookie", format!("{COOKIE}={token}").parse().unwrap());
+        assert!(is_flow(&credentials, &headers, "mount-browser"));
+        assert!(!is_flow(&credentials, &headers, "other-flow"));
+        let altered = token.replace("mount-browser", "other-flow");
+        headers.insert("cookie", format!("{COOKIE}={altered}").parse().unwrap());
+        assert!(!is_flow(&credentials, &headers, "other-flow"));
+        let other = Credentials::new(b"another-service-session-key");
+        headers.insert("cookie", format!("{COOKIE}={token}").parse().unwrap());
+        assert!(!is_flow(&other, &headers, "mount-browser"));
+        headers.append("cookie", format!("{COOKIE}={token}").parse().unwrap());
+        assert!(!is_flow(&credentials, &headers, "mount-browser"));
+    }
 
     #[test]
     fn external_identity_is_scoped_to_its_issuer() {

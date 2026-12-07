@@ -13,6 +13,7 @@ pub(super) async fn stylesheet() -> ([(header::HeaderName, &'static str); 1], &'
 pub(super) enum Layout {
     Account,
     Mounts,
+    HostedMounts,
     HostedOAuth,
 }
 
@@ -29,9 +30,16 @@ pub(super) fn document(title: &str, layout: Layout, body: &str) -> Html<String> 
             "/site.css",
             r#"<link rel="stylesheet" href="/account/mounts.css">"#,
         ),
+        Layout::HostedMounts => (
+            "mounts",
+            "/ssmcp/oauth/style.css",
+            r#"<link rel="stylesheet" href="/ssmcp/mounts.css">"#,
+        ),
         Layout::HostedOAuth => ("account", "/ssmcp/oauth/style.css", ""),
     };
-    let header = if css == "/ssmcp/oauth/style.css" {
+    let header = if layout == "mounts" && css == "/ssmcp/oauth/style.css" {
+        r#"<a class="wordmark" href="/ssmcp">LMM API · SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp">返回 SSMCP</a></nav>"#
+    } else if css == "/ssmcp/oauth/style.css" {
         r#"<a class="wordmark" href="/ssmcp">SSMCP</a>"#
     } else {
         r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="网站导航"><a href="/guide/zh">使用指南</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>"#

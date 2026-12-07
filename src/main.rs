@@ -910,7 +910,11 @@ fn router(app: Arc<App>) -> Router {
             &app.settings.oauth_issuer_path,
             app.publisher_frontend.is_some(),
         ))
-        .merge(mounts::routes())
+        .merge(mounts::routes(
+            app.publisher_frontend
+                .as_ref()
+                .is_some_and(|frontend| frontend.hosts_mcp(&app)),
+        ))
         .route(app.github.login_path(), get(oauth))
         .route(app.github.callback_path(), get(oauth))
         .route(

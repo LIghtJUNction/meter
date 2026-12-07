@@ -20,6 +20,9 @@ use crate::{
 };
 
 const PAGE: &str = "/account/mounts";
+pub(super) const HOSTED_PAGE: &str = "/ssmcp/mounts";
+const HOSTED_LOGIN: &str = "/ssmcp/mounts/login";
+pub(super) const IDENTITY_FLOW: &str = "mount-browser";
 const DEVICES: &str = "/_hosts";
 const PROTOCOL: &str = "2025-11-25";
 const SESSION: &str = "mcp-session-id";
@@ -34,16 +37,26 @@ pub(super) fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
-pub(super) fn routes() -> Router<Arc<App>> {
-    Router::new().route(PAGE, get(browse)).route(
-        "/account/mounts.css",
+pub(super) fn routes(hosted: bool) -> Router<Arc<App>> {
+    let (page, css) = if hosted {
+        (HOSTED_PAGE, "/ssmcp/mounts.css")
+    } else {
+        (PAGE, "/account/mounts.css")
+    };
+    let router = Router::new().route(page, get(browse)).route(
+        css,
         get(|| async {
             (
                 [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
                 include_str!("mounts.css"),
             )
         }),
-    )
+    );
+    if hosted {
+        router.route(HOSTED_LOGIN, get(crate::mcp_oauth::mounts_login))
+    } else {
+        router
+    }
 }
 
 #[derive(Deserialize)]
@@ -154,14 +167,14 @@ fn child(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
 
-fn link(path: &str) -> String {
-    if path == DEVICES {
-        return PAGE.to_owned();
+fn link(page: &str, path: &str) -> String {
+    if matches!(path, DEVICES | "/") {
+        return page.to_owned();
     }
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("path", path)
         .finish();
-    format!("{PAGE}?{query}")
+    format!("{page}?{query}")
 }
 
 fn publisher_target(path: &str) -> Option<(&str, &str)> {
@@ -186,18 +199,38 @@ fn publisher_target(path: &str) -> Option<(&str, &str)> {
     Some((mount, if relative.is_empty() { "/" } else { relative }))
 }
 
+fn browse_path(path: Option<&str>) -> &str {
+    match path {
+        None | Some("/") => DEVICES,
+        Some(path) => path,
+    }
+}
+
 async fn browse(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> Response {
+    let hosted = app
+        .publisher_frontend
+        .as_ref()
+        .is_some_and(|frontend| frontend.hosts_mcp(&app));
+    if hosted && app.publisher_frontend(&headers).is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let page = if hosted { HOSTED_PAGE } else { PAGE };
     let Some(subject) = app.subject(&headers) else {
-        return Redirect::to(app.github.login_path()).into_response();
+        let login = if hosted {
+            HOSTED_LOGIN
+        } else {
+            app.github.login_path()
+        };
+        return Redirect::to(login).into_response();
     };
     let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let path = query.path.as_deref().unwrap_or(DEVICES);
+    let path = browse_path(query.path.as_deref());
     if !valid_path(path) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -219,7 +252,7 @@ async fn browse(
         View::Directory
     };
     let contents = load(&app.mounts_client, &endpoint, &token, relative, view).await;
-    render(origin, path, view, contents)
+    render(origin, page, path, view, contents)
 }
 
 async fn load(
@@ -369,8 +402,8 @@ async fn rpc_result(
     Ok(message["result"].take())
 }
 
-fn preview_link(path: &str) -> String {
-    format!("{}&amp;preview=true", link(path))
+fn preview_link(page: &str, path: &str) -> String {
+    format!("{}&amp;preview=true", link(page, path))
 }
 
 fn modified_time(seconds: Option<i64>) -> String {
@@ -387,7 +420,7 @@ fn modified_time(seconds: Option<i64>) -> String {
     )
 }
 
-fn push_breadcrumbs(html: &mut String, prefix: &mut String, path: &str) {
+fn push_breadcrumbs(html: &mut String, prefix: &mut String, path: &str, page: &str) {
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
         *prefix = child(prefix, part);
@@ -401,7 +434,7 @@ fn push_breadcrumbs(html: &mut String, prefix: &mut String, path: &str) {
             let _ = write!(
                 html,
                 r#" <span aria-hidden="true">/</span> <a href="{}">{label}</a>"#,
-                link(prefix)
+                link(page, prefix)
             );
         }
     }
@@ -409,44 +442,38 @@ fn push_breadcrumbs(html: &mut String, prefix: &mut String, path: &str) {
 
 fn render(
     origin: &str,
+    page: &str,
     path: &str,
     view: View,
     contents: std::result::Result<Contents, BrowseError>,
 ) -> Response {
     let current = match view {
-        View::Directory => link(path),
-        View::File => preview_link(path),
+        View::Directory => link(page, path),
+        View::File => preview_link(page, path),
     };
     let parent = path.rsplit_once('/').map_or(
         "/",
         |(parent, _)| if parent.is_empty() { "/" } else { parent },
     );
     let mut html = r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
-    if path == "/" || path == DEVICES {
-        let label = if path == DEVICES {
-            "设备"
-        } else {
-            "默认挂载"
-        };
-        let _ = write!(html, r#"<span aria-current="page">{label}</span>"#);
+    if path == DEVICES || path == "/" {
+        html.push_str(r#"<span aria-current="page">设备</span>"#);
     } else {
         let mut prefix = String::new();
+        let _ = write!(html, r#"<a href="{}">设备</a>"#, link(page, DEVICES));
         if let Some(device_path) = path.strip_prefix("/_hosts/") {
-            html.push_str(r#"<a href="/account/mounts">设备</a>"#);
             prefix.push_str(DEVICES);
-            push_breadcrumbs(&mut html, &mut prefix, device_path);
+            push_breadcrumbs(&mut html, &mut prefix, device_path, page);
         } else {
-            let _ = write!(html, r#"<a href="{}">默认挂载</a>"#, link("/"));
-            push_breadcrumbs(&mut html, &mut prefix, &path[1..]);
+            push_breadcrumbs(&mut html, &mut prefix, &path[1..], page);
         }
     }
     html.push_str(r#"</nav><div class="actions">"#);
-    if path == DEVICES {
-        let _ = write!(html, r#"<a href="{}">默认挂载</a>"#, link("/"));
-    } else if path == "/" {
-        let _ = write!(html, r#"<a href="{}">设备</a>"#, link(DEVICES));
-    } else {
-        let _ = write!(html, r#"<a href="{}">上一级</a>"#, link(parent));
+    if path != DEVICES && path != "/" {
+        let _ = write!(html, r#"<a href="{}">上一级</a>"#, link(page, parent));
+        if parent != DEVICES {
+            let _ = write!(html, r#"<a href="{}">所有设备</a>"#, link(page, DEVICES));
+        }
     }
     let _ = write!(html, r#"<a href="{current}">刷新</a></div></div>"#);
 
@@ -471,6 +498,13 @@ fn render(
             (StatusCode::OK, "此目录为空。")
         }
         Ok(Contents::Listing(listing)) => {
+            let count = listing.entries.len();
+            let summary = if path == DEVICES {
+                format!("{count} 台在线设备 · 选择设备查看挂载")
+            } else {
+                format!("{count} 项 · 当前目录的全部挂载与文件")
+            };
+            let _ = write!(html, r#"<p class="summary">{summary}</p>"#);
             html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小 / MCP 地址</th></tr></thead><tbody role="rowgroup">"#);
             for entry in listing.entries {
                 let target = child(path, &entry.name);
@@ -481,7 +515,11 @@ fn render(
                 } else {
                     escape(&entry.name)
                 };
-                let label = entry.label();
+                let label = if path == DEVICES {
+                    "设备"
+                } else {
+                    entry.label()
+                };
                 let modified = modified_time(entry.modified_at);
                 let permissions = escape(entry.permissions.as_deref().unwrap_or("—"));
                 let native = matches!(
@@ -505,16 +543,24 @@ fn render(
                 };
                 let name = match entry.kind {
                     Kind::Directory if valid_path(&target) => {
-                        format!(r#"<a href="{}">{name}</a>"#, link(&target))
+                        format!(
+                            r#"<a class="entry-name" href="{}"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></a>"#,
+                            link(page, &target)
+                        )
                     }
                     Kind::File if valid_path(&target) => {
-                        format!(r#"<a href="{}">{name}</a>"#, preview_link(&target))
+                        format!(
+                            r#"<a class="entry-name" href="{}"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></a>"#,
+                            preview_link(page, &target)
+                        )
                     }
-                    _ => name,
+                    _ => format!(
+                        r#"<span class="entry-name"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></span>"#
+                    ),
                 };
                 let _ = write!(
                     html,
-                    r#"<tr role="row"><td role="cell"><span class="{mark}" aria-hidden="true"></span>{name}</td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="{empty_permissions}"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
+                    r#"<tr role="row"><td role="cell">{name}</td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="{empty_permissions}"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
                 );
             }
             html.push_str("</tbody></table>");
@@ -540,7 +586,15 @@ fn render(
     html.push_str("</div>");
     (
         status,
-        crate::site::document("挂载资源", crate::site::Layout::Mounts, &html),
+        crate::site::document(
+            "挂载资源",
+            if page == HOSTED_PAGE {
+                crate::site::Layout::HostedMounts
+            } else {
+                crate::site::Layout::Mounts
+            },
+            &html,
+        ),
     )
         .into_response()
 }
@@ -630,7 +684,7 @@ mod tests {
 
     async fn html(response: Response) -> String {
         assert_eq!(response.status(), StatusCode::OK);
-        let data = to_bytes(response.into_body(), 65536)
+        let data = to_bytes(response.into_body(), 1024 * 1024)
             .await
             .expect("HTML body");
         String::from_utf8(data.to_vec()).expect("UTF-8 HTML")
@@ -638,6 +692,9 @@ mod tests {
 
     #[test]
     fn device_catalog_uses_the_root_session_and_resources_keep_the_device_prefix() {
+        assert_eq!(super::browse_path(None), DEVICES);
+        assert_eq!(super::browse_path(Some("/")), DEVICES);
+        assert_eq!(super::browse_path(Some("/_hosts/light")), "/_hosts/light");
         assert_eq!(publisher_target(DEVICES), Some(("", DEVICES)));
         assert_eq!(
             publisher_target("/_hosts/light"),
@@ -648,6 +705,78 @@ mod tests {
             Some(("/_hosts/light", "/$$skills"))
         );
         assert_eq!(publisher_target("/"), None);
+    }
+
+    #[tokio::test]
+    async fn every_device_and_mount_is_rendered_with_local_navigation() {
+        for (origin, page) in [
+            ("https://standalone.example", super::PAGE),
+            ("https://api.example", super::HOSTED_PAGE),
+        ] {
+            let devices: super::Listing = serde_json::from_value(json!({
+                "path":DEVICES,
+                "entries":(0..130).map(|i| json!({
+                    "name":format!("device-{i:03}"), "kind":"directory", "resourceType":"meta"
+                })).collect::<Vec<_>>()
+            }))
+            .unwrap();
+            let document = html(render(
+                origin,
+                page,
+                DEVICES,
+                View::Directory,
+                Ok(Contents::Listing(devices)),
+            ))
+            .await;
+            assert_eq!(document.matches(r#"<tr role="row">"#).count(), 131);
+            assert!(document.contains("130 台在线设备"));
+            assert!(document.contains("device-129"));
+            assert!(!document.contains("默认挂载"));
+            assert!(document.contains(&format!(r#"href="{page}?path=%2F_hosts%2Fdevice-129""#)));
+            if page == super::HOSTED_PAGE {
+                assert!(!document.contains(r#"href="/account"#));
+                assert!(!document.contains("/account/mounts"));
+                assert!(!document.contains("standalone.example"));
+                assert!(document.contains(r#"href="/ssmcp/mounts.css""#));
+            }
+            let path = "/_hosts/light";
+            let listing: super::Listing = serde_json::from_value(json!({
+                "path":"/", "entries":[
+                    {"name":"文档 与 项目","kind":"directory","resourceType":"directory"},
+                    {"name":"SKILLS.md","kind":"file","resourceType":"file","permissions":"read-only","size":4767},
+                    {"name":"$$skills","kind":"directory","resourceType":"skills"},
+                    {"name":"bash","kind":"mcp","resourceType":"cli2mcp"},
+                    {"name":"p2mcp","kind":"mcp","resourceType":"mcp"},
+                    {"name":"很长的文件名-".repeat(10)+"说明.txt","kind":"file","resourceType":"file","permissions":"read-only","size":1234}
+                ]
+            })).unwrap();
+            let document = html(render(
+                origin,
+                page,
+                path,
+                View::Directory,
+                Ok(Contents::Listing(listing)),
+            ))
+            .await;
+            assert!(document.contains("6 项"));
+            assert!(document.contains(&format!("{origin}/mcp/_hosts/light/p2mcp")));
+            assert!(document.contains(&format!(
+                r#"href="{page}?path=%2F_hosts%2Flight%2FSKILLS.md&amp;preview=true""#
+            )));
+            assert!(document.contains("read-only"));
+            assert!(document.contains("1234 B"));
+            assert!(!document.contains("默认挂载"));
+            if let Ok(directory) = std::env::var("METER_BROWSER_HTML_DIR") {
+                let root = std::path::Path::new(&directory);
+                std::fs::create_dir_all(root).unwrap();
+                let name = if page == super::HOSTED_PAGE {
+                    "hosted"
+                } else {
+                    "standalone"
+                };
+                std::fs::write(root.join(format!("{name}.html")), document).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -732,10 +861,17 @@ mod tests {
         let server = tokio::spawn(async { axum::serve(listener, router).await });
         let client = client().expect("HTTP client");
         let root = load(&client, &endpoint, "browser-account", "/", View::Directory).await;
-        let root = html(render("https://test.example", "/", View::Directory, root)).await;
+        let root = html(render(
+            "https://test.example",
+            super::PAGE,
+            "/",
+            View::Directory,
+            root,
+        ))
+        .await;
         assert!(root.contains("codex"));
-        assert!(root.contains(">bin</a>"));
-        assert!(root.contains(r#"href="/account/mounts?path=%2F%24%24skills">Skills</a>"#));
+        assert!(root.contains(">bin</span></a>"));
+        assert!(root.contains(r#"href="/account/mounts?path=%2F%24%24skills""#));
         let devices = load(
             &client,
             &endpoint,
@@ -746,16 +882,18 @@ mod tests {
         .await;
         let devices = html(render(
             "https://test.example",
+            super::PAGE,
             DEVICES,
             View::Directory,
             devices,
         ))
         .await;
-        assert!(devices.contains(r#"href="/account/mounts?path=%2F_hosts%2Flight">light</a>"#));
+        assert!(devices.contains(r#"href="/account/mounts?path=%2F_hosts%2Flight""#));
         let (device, path) = publisher_target("/_hosts/light/$$skills").expect("device skills");
         let skills = load(&client, &endpoint, "browser-account", path, View::Directory).await;
         let skills = html(render(
             "https://test.example",
+            super::PAGE,
             &format!("{device}{path}"),
             View::Directory,
             skills,
@@ -773,12 +911,13 @@ mod tests {
         .await;
         let directory = html(render(
             "https://test.example",
+            super::PAGE,
             "/文档",
             View::Directory,
             list,
         ))
         .await;
-        assert!(directory.find(">sub</a>") < directory.find("&lt;draft&gt;.txt</a>"));
+        assert!(directory.find(">sub</span></a>") < directory.find("&lt;draft&gt;.txt</span></a>"));
         assert!(directory.contains("&amp;preview=true"));
         assert!(directory.contains("0600"));
         assert!(directory.contains("2023-11-14"));
@@ -786,13 +925,21 @@ mod tests {
 
         let preview = load(&client, &endpoint, "browser-account", FILE, View::File).await;
         assert!(matches!(preview, Ok(Contents::Text(_))));
-        let file = html(render("https://test.example", FILE, View::File, preview)).await;
+        let file = html(render(
+            "https://test.example",
+            super::PAGE,
+            FILE,
+            View::File,
+            preview,
+        ))
+        .await;
         assert!(file.contains("&lt;script&gt;escaped&lt;/script&gt;"));
         assert!(!file.contains("<script>"));
         assert_eq!(deletes.load(Ordering::Relaxed), 5);
         assert_eq!(
             render(
                 "https://test.example",
+                super::PAGE,
                 "/",
                 View::Directory,
                 Err(BrowseError::Quota)
