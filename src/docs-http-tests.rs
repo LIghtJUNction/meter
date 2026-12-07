@@ -56,6 +56,7 @@ impl ApiMock {
         Self {
             repository: Repository {
                 config: config(),
+                storage: Storage::GithubRest {
                 client: Repository::client_builder()
                     .no_proxy()
                     .timeout(timeout)
@@ -63,8 +64,9 @@ impl ApiMock {
                     .build()
                     .unwrap(),
                 token: "test-github-token-only".into(),
-                writes: tokio::sync::Mutex::new(()),
                 test_origin: Some(origin),
+                },
+                writes: tokio::sync::Mutex::new(()),
             },
             state,
             server,

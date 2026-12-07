@@ -1,11 +1,29 @@
-# Merge this section into each instance's existing Meter configuration.
-# Replace OWNER/REPOSITORY and select the intended branch and content directory.
-# The environment variable contains a dedicated GitHub credential with Contents
-# read/write access to this repository. Keep its value outside the repository.
+# Merge into the standalone Meter instance's existing configuration.
+# Both sites use LIghtJUNction/meter, main, docs in this example.
+# Prepare paths and permissions for the actual systemd service user first.
+# SSH paths must be absolute: no symlinks, .., %, $, double quotes, backslashes,
+# or control characters. The backend requires /usr/bin/git and /usr/bin/ssh.
+# Use a repository-scoped writable GitHub deploy key, separate from CI SSH.
 [docs]
-repository = "OWNER/REPOSITORY"
+backend = "git_ssh"
+repository = "LIghtJUNction/meter"
 branch = "main"
 content_root = "docs"
-token_env = "SSMCP_DOCS_GITHUB_TOKEN"
+ssh_key_file = "/etc/meter/docs_ed25519"
+known_hosts_file = "/etc/meter/docs_known_hosts"
+cache_dir = "/var/cache/meter-docs"
 default_locale = "zh-CN"
 locales = ["zh-CN", "en"]
+
+# API instance: replace only the three local paths above with:
+# ssh_key_file = "/etc/lmm-ssmcp-relay/docs_ed25519"
+# known_hosts_file = "/etc/lmm-ssmcp-relay/docs_known_hosts"
+# cache_dir = "/var/cache/lmm-ssmcp-meter-docs"
+# Each instance owns its 0700 cache. Do not share it between processes.
+# The key and pinned GitHub known_hosts must exist, be nonempty and readable.
+
+# REST alternative: remove all three SSH paths, set backend = "github_rest",
+# and add token_env = "SSMCP_DOCS_GITHUB_TOKEN" inside [docs]. Omitting backend
+# also selects github_rest for compatibility with existing token_env settings.
+# Never combine token_env with git_ssh. Keep credential values outside Git.
+# See DEPLOYMENT.md for the required file permissions and verification steps.

@@ -6,13 +6,21 @@ Meter handles GitHub sign-in, OAuth authorization for publishers and remote MCP 
 
 Build with `cargo build --locked`. Copy `meter.example.toml`, configure the HTTPS origin and GitHub OAuth application, and set the three signing and service credentials plus the GitHub client secret in the environment. Use separate random values for the browser session and metering keys. Use the same receiver signing key as the receiving `ssmcpd`.
 
-Run `target/debug/meter /path/to/meter.toml`. The reverse proxy should forward the public Host and route `/account`, `/account/*`, `/oauth/*`, and `/.well-known/*` to Meter. Send the configured Waffo webhook URL to `/payments/waffo/webhook`. Keep `/internal/reserve` accessible only from the receiver.
+Run `target/debug/meter /path/to/meter.toml`. The reverse proxy should forward the public Host and route `/account`, `/account/*`, `/docs`, `/docs/*`, `/oauth/*`, and `/.well-known/*` to Meter. Send the configured Waffo webhook URL to `/payments/waffo/webhook`. Keep `/internal/reserve` accessible only from the receiver.
 
 ## Browse mounted resources
 
 Sign in with GitHub and open **挂载资源** at `/account/mounts`. The page lists every online device for the current account, then the selected device's mounts one directory at a time. Existing root links with `?path=%2F` open this device catalog. Each listing shows its item count, and narrow screens and touch devices use rows that keep names, metadata and full MCP addresses readable. Native file mounts expose modification time, permissions and UTF-8 previews.
 
 A hosted relay using its own OpenID Connect account system serves the browser at `/ssmcp/mounts`. Forward that exact path, `/ssmcp/mounts.css` and `/ssmcp/mounts/login` to its own Meter instance, beside the existing `/ssmcp/oauth/` routes. Browser sign-in uses the configured provider and returns to `/ssmcp/mounts`; it does not use the standalone service's GitHub session or origin. Each instance reaches `/mcp` on its own configured HTTPS origin, which must be accessible from the Meter host.
+
+## Editable documentation and deployment
+
+Visitors can read Markdown at `/docs` or `/ssmcp/docs`; any signed-in user can edit or create a document and explicitly commit it to the configured GitHub branch. Forward the selected entry point and its child paths to the corresponding Meter instance. Existing documents retain their original blob SHA when submitted, so conflicts preserve the draft instead of overwriting another edit.
+
+The `[docs]` configuration selects the repository, branch and content directory. The default `github_rest` backend retains the existing `token_env` configuration. Explicit `git_ssh` uses a writable repository deploy key, pinned GitHub host keys and a separate bare Git cache for each instance; it needs no personal PAT. The two credential configurations are mutually exclusive.
+
+The `main` workflow tests and builds the complete site, then deploys through the `ssmcp` and `lmm_api` Environments. CI deployment keys are separate from the website's documentation keys. Configure the environments and verify the server paths before enabling deployment. See [DEPLOYMENT.md](DEPLOYMENT.md) and [deploy/docs.example.toml](deploy/docs.example.toml) for both backends, the shared `LIghtJUNction/meter` / `main` / `docs` layout, and acceptance steps.
 
 ## OAuth connections
 

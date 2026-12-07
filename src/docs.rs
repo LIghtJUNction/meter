@@ -1,6 +1,9 @@
 //! Markdown documents stored in a configured GitHub repository.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+
+#[path = "docs-git.rs"]
+mod git;
 
 use axum::{
     Form, Router,
@@ -20,13 +23,26 @@ const MAX_RESPONSE: usize = 2 * 1024 * 1024;
 pub(super) const HOSTED_PAGE: &str = "/ssmcp/docs";
 pub(super) const IDENTITY_FLOW: &str = "documentation-web";
 
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Backend {
+    #[default]
+    GithubRest,
+    GitSsh,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
+    #[serde(default)]
+    backend: Backend,
     repository: String,
     branch: String,
     content_root: String,
-    token_env: String,
+    token_env: Option<String>,
+    ssh_key_file: Option<PathBuf>,
+    known_hosts_file: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     #[serde(default = "default_locale")]
     default_locale: String,
     #[serde(default = "default_locales")]
@@ -73,10 +89,6 @@ impl Config {
             || self.branch.chars().any(char::is_control)
             || self.content_root.len() > 240
             || !self.content_root.split('/').all(|part| component(part, 80))
-            || self.token_env.is_empty()
-            || !self.token_env.bytes().enumerate().all(|(index, byte)| {
-                byte == b'_' || byte.is_ascii_alphabetic() || (index > 0 && byte.is_ascii_digit())
-            })
             || self.locales.is_empty()
             || self.locales.len() > 16
             || self.locales.iter().any(|locale| !component(locale, 35))
@@ -86,6 +98,33 @@ impl Config {
             return Err(
                 "invalid docs repository, branch, content_root, token_env or locales".into(),
             );
+        }
+        match self.backend {
+            Backend::GithubRest => {
+                if !self.token_env.as_deref().is_some_and(|value| {
+                    !value.is_empty()
+                        && value.bytes().enumerate().all(|(index, byte)| {
+                            byte == b'_'
+                                || byte.is_ascii_alphabetic()
+                                || (index > 0 && byte.is_ascii_digit())
+                        })
+                }) || self.ssh_key_file.is_some()
+                    || self.known_hosts_file.is_some()
+                    || self.cache_dir.is_some()
+                {
+                    return Err("docs.github_rest requires token_env and rejects SSH fields".into());
+                }
+            }
+            Backend::GitSsh => {
+                if self.token_env.is_some()
+                    || self.ssh_key_file.is_none()
+                    || self.known_hosts_file.is_none()
+                    || self.cache_dir.is_none()
+                    || !git::valid_branch(&self.branch)
+                {
+                    return Err("docs.git_ssh requires a valid Git branch and ssh_key_file, known_hosts_file, cache_dir; token_env is not allowed".into());
+                }
+            }
         }
         Ok(())
     }
@@ -114,11 +153,18 @@ impl Config {
 
 pub(super) struct Repository {
     config: Config,
-    client: reqwest::Client,
-    token: String,
+    storage: Storage,
     writes: tokio::sync::Mutex<()>,
-    #[cfg(test)]
-    test_origin: Option<reqwest::Url>,
+}
+
+enum Storage {
+    GithubRest {
+        client: reqwest::Client,
+        token: String,
+        #[cfg(test)]
+        test_origin: Option<reqwest::Url>,
+    },
+    GitSsh(git::Repository),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -183,19 +229,39 @@ impl Repository {
             return Ok(None);
         };
         config.validate()?;
+        let storage = match config.backend {
+            Backend::GithubRest => Storage::GithubRest {
+                client: Self::client_builder().build()?,
+                token: crate::token(
+                    config
+                        .token_env
+                        .as_deref()
+                        .expect("validated token environment"),
+                )?,
+                #[cfg(test)]
+                test_origin: None,
+            },
+            Backend::GitSsh => Storage::GitSsh(git::Repository::open(config)?),
+        };
         Ok(Some(Self {
             config: config.clone(),
-            client: Self::client_builder().build()?,
-            token: crate::token(&config.token_env)?,
+            storage,
             writes: tokio::sync::Mutex::new(()),
-            #[cfg(test)]
-            test_origin: None,
         }))
     }
 
     fn request(&self, method: reqwest::Method, url: reqwest::Url) -> reqwest::RequestBuilder {
+        let Storage::GithubRest {
+            client,
+            token,
+            #[cfg(test)]
+            test_origin,
+        } = &self.storage
+        else {
+            unreachable!("REST requests use only the GitHub REST backend");
+        };
         #[cfg(test)]
-        let url = if let Some(origin) = &self.test_origin {
+        let url = if let Some(origin) = test_origin {
             let mut redirected = origin.clone();
             redirected.set_path(url.path());
             redirected.set_query(url.query());
@@ -203,9 +269,9 @@ impl Repository {
         } else {
             url
         };
-        self.client
+        client
             .request(method, url)
-            .bearer_auth(&self.token)
+            .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
     }
@@ -223,6 +289,13 @@ impl Repository {
     }
 
     async fn list(&self, locale: &str) -> ApiResult<Vec<String>> {
+        self.config.content_url(locale, None)?;
+        if let Storage::GitSsh(git) = &self.storage {
+            let _operation = tokio::time::timeout(IO_TIMEOUT, self.writes.lock())
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            return git.list(&self.config, locale).await;
+        }
         let entries: Vec<Entry> = self.get(locale, None).await?;
         let mut names: Vec<_> = entries
             .into_iter()
@@ -234,6 +307,13 @@ impl Repository {
     }
 
     async fn document(&self, locale: &str, name: &str) -> ApiResult<Document> {
+        self.config.content_url(locale, Some(name))?;
+        if let Storage::GitSsh(git) = &self.storage {
+            let _operation = tokio::time::timeout(IO_TIMEOUT, self.writes.lock())
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            return git.document(&self.config, locale, name).await;
+        }
         let file: FileContent = self.get(locale, Some(name)).await?;
         if file.kind != "file"
             || file.encoding != "base64"
@@ -264,6 +344,12 @@ impl Repository {
             return Err(Failure::Invalid);
         }
         let url = self.config.content_url(locale, Some(&form.slug))?;
+        if let Storage::GitSsh(git) = &self.storage {
+            let _operation = tokio::time::timeout(IO_TIMEOUT, self.writes.lock())
+                .await
+                .map_err(|_| Failure::Unavailable)?;
+            return git.save(&self.config, locale, form, subject).await;
+        }
         let payload = commit_payload(&self.config.branch, locale, form, subject);
         let body = serde_json::to_vec(&payload).map_err(|_| Failure::Invalid)?;
         // GitHub recommends serializing Contents API writes. The blob SHA also
@@ -358,14 +444,18 @@ fn commit_payload<'a>(
 ) -> CommitPayload<'a> {
     CommitPayload {
         branch,
-        message: format!(
-            "docs: {} ({locale}/{})\n\nSubmitted through SSMCP by account {subject}.",
-            form.message.trim(),
-            form.slug,
-        ),
+        message: commit_message(locale, form, subject),
         content: data_encoding::BASE64.encode(form.content.as_bytes()),
         sha: (!form.sha.is_empty()).then_some(form.sha.as_str()),
     }
+}
+
+fn commit_message(locale: &str, form: &EditForm, subject: &str) -> String {
+    format!(
+        "docs: {} ({locale}/{})\n\nSubmitted through SSMCP by account {subject}.",
+        form.message.trim(),
+        form.slug,
+    )
 }
 
 pub(super) fn routes() -> Router<Arc<App>> {
@@ -849,7 +939,11 @@ mod tests {
             repository: "example/documentation".into(),
             branch: "docs/main".into(),
             content_root: "public/docs".into(),
-            token_env: "DOCUMENTATION_GITHUB_TOKEN".into(),
+            backend: Backend::GithubRest,
+            token_env: Some("DOCUMENTATION_GITHUB_TOKEN".into()),
+            ssh_key_file: None,
+            known_hosts_file: None,
+            cache_dir: None,
             default_locale: "zh-CN".into(),
             locales: default_locales(),
         }

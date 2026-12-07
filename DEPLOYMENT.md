@@ -35,7 +35,7 @@ Environment 的变量与 secret 只供相应部署作业使用。GitHub 官方�
 
 ## 目标服务器条件
 
-目标系统应为 Linux x86-64，并具备 Bash、OpenSSH/SFTP、curl、systemd 与 `flock`。部署账号需要能够写入 `DEPLOY_PATH`。目录应预先建立；配置文件、钱包、账户记录和其他服务状态放在既有配置指定的位置。
+目标系统应为 Linux x86-64，并具备 Bash、OpenSSH/SFTP、curl、systemd 与 `flock`；文档 `git_ssh` 后端还要求 `/usr/bin/git` 与 `/usr/bin/ssh` 存在且可执行，启动时会检查。部署账号需要能够写入预先建立的 `DEPLOY_PATH`。配置、密钥、数据库、账户记录和其他运行状态放在独立目录，沿用现有服务配置，不放入部署账号可写的二进制目录。
 
 现有 systemd 单元的 `ExecStart` 应指向 `DEPLOY_PATH/meter`，并带实际配置文件路径，例如：
 
@@ -43,38 +43,86 @@ Environment 的变量与 secret 只供相应部署作业使用。GitHub 官方�
 ExecStart=/opt/meter/meter /etc/meter/config.toml
 ```
 
-SSH 使用 root 时直接重启指定服务。其他部署账号需要允许无交互执行 `sudo systemctl restart`，权限限定为实际的那个服务。`systemctl is-active` 用于健康验收。
+CI 使用专用 SSH 部署密钥。建议部署账号只写二进制目录，并仅获准无交互执行该服务的 `sudo systemctl restart`；`systemctl is-active` 用于健康验收。确认 systemd 的运行用户及数据目录权限。服务若以 root 运行，可替换其二进制并重启的账号也能执行 root 代码。部署脚本不覆盖生产配置或数据库；发布前仍需确认新程序的启动行为是否涉及数据迁移。
 
 工作流也支持从 Actions 页面手动运行；选择 `main` 即可。重试失败的部署作业会沿用已通过构建的制品。每个环境的部署串行执行。
 
 ## 配置可编辑文档
 
-把 `deploy/docs.example.toml` 中的 `[docs]` 段合并到每个实例的实际配置文件。替换仓库名、分支与文档根目录；这三个值由配置决定。
+把 `deploy/docs.example.toml` 中的 `[docs]` 段合并到每个实例的实际配置文件。本例让两站共用 `LIghtJUNction/meter` 仓库的 `main` 分支和 `docs` 目录；仓库、分支和文档根目录仍由配置决定。文档按语言保存，例如 `docs/zh-CN/getting-started.md` 和 `docs/en/getting-started.md`。
+
+`/docs` 与 `/ssmcp/docs` 提供相同能力，并根据入口生成对应前缀的链接。将所用入口及其子路径转发到对应的 Meter 实例。普通访客可以阅读；已登录用户可以编辑和新增 Markdown 文档。两种后端均只接受配置文档根目录内的 `<locale>/<slug>.md`，沿用登录和提交来源校验。点击“提交到 GitHub”才会直接提交到配置分支，并在提交说明中记录登录账号。
+
+### Git SSH 后端
+
+显式设置 `backend = "git_ssh"`，为每个实例配置该仓库的独立 GitHub deploy key，并启用 **Allow write access**。它只授权一个仓库；文档目录和文件类型的限制由 Meter 检查。该模式不需要个人 PAT，也不使用网页登录的 OAuth 凭据。
+
+独立站配置示例：
 
 ```toml
 [docs]
-repository = "OWNER/REPOSITORY"
+backend = "git_ssh"
+repository = "LIghtJUNction/meter"
 branch = "main"
 content_root = "docs"
-token_env = "SSMCP_DOCS_GITHUB_TOKEN"
+ssh_key_file = "/etc/meter/docs_ed25519"
+known_hosts_file = "/etc/meter/docs_known_hosts"
+cache_dir = "/var/cache/meter-docs"
 default_locale = "zh-CN"
 locales = ["zh-CN", "en"]
 ```
 
-文档目录按语言组织。以上配置对应 `docs/zh-CN/getting-started.md` 和 `docs/en/getting-started.md`。仓库已包含两份入门文档，内容根目录变更时一并移动或复制到所配置的位置。
+API 站保留上述仓库、分支和文档目录，将三个本地路径替换为：
 
-为文档模块配置独立的 GitHub 凭据，仅授予选定文档仓库的 **Contents: read and write** 权限。把凭据值放入服务现有的受保护环境文件，并让 systemd 通过 `EnvironmentFile` 加载；TOML 的 `token_env` 填写环境变量名称。该凭据用于文档读取与提交，网页登录继续使用现有会话机制。
+| 配置项 | API 站路径 |
+| --- | --- |
+| `ssh_key_file` | `/etc/lmm-ssmcp-relay/docs_ed25519` |
+| `known_hosts_file` | `/etc/lmm-ssmcp-relay/docs_known_hosts` |
+| `cache_dir` | `/var/cache/lmm-ssmcp-meter-docs` |
 
-`/docs` 与 `/ssmcp/docs` 提供相同能力，并根据入口生成对应前缀的链接。普通访客可以阅读；已登录用户可以编辑和新增 Markdown 文档。点击“提交到 GitHub”后，修改直接提交到配置的分支，并在提交说明中记录登录账号。已有文件带读取时的 blob SHA 更新；版本冲突时返回草稿，供用户核对后重新编辑。
+先按实际 systemd 运行用户准备目录和文件；这些示例路径可以调整。三个路径必须为绝对路径，不含 `..`、符号链接、控制字符或 SSH 展开、引用字符（`%`、`$`、双引号、反斜杠）；建议采用示例中的普通路径。私钥与 `known_hosts` 必须是已存在、非空且服务可读的普通文件；私钥由服务用户或 root 持有，权限仅限所有者，例如 `0400` 或 `0600`。`known_hosts` 不得允许组或其他用户写入。
 
-当文档使用同一源码仓库的 `main` 分支时，网页提交也会触发本工作流。使用独立文档仓库时，页面直接读取该仓库的新内容。两个实例可以共享文档仓库，也可以配置各自的仓库与目录。
+`known_hosts_file` 保存经核对的 `github.com` 主机公钥。Meter 固定连接 `github.com`，严格校验主机密钥，不使用 SSH agent 或个人全局 Git 配置。密钥缺失、主机密钥不匹配和远端拒绝写入都会报错，不会自动放宽校验。
 
-未配置 `[docs]` 时，文档入口返回 HTTP 503 并显示配置提示。配置段存在但字段无效或指定凭据环境变量缺失时，服务会在启动时报告错误。
+`cache_dir` 由运行 Meter 的用户持有，权限为 `0700`，每个实例独占。可预先创建；若由服务创建，父目录必须已存在且允许创建。缓存内部使用 `repo.git` 裸仓库和临时索引，不检出网站源码；进程锁阻止两个实例同时使用同一缓存。缓存与生产数据库、配置及部署目录分开。
 
-GitHub API 的提交字段、权限与冲突语义见 [Repository contents API](https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents)。
+两类 SSH 密钥用途不同，不要复用：
+
+| 用途 | 私钥位置 | 授权目标 |
+| --- | --- | --- |
+| GitHub Actions 部署 Meter | 各 Environment 的 `DEPLOY_SSH_KEY` | 服务器上的部署账号 |
+| Meter 提交网页文档 | 各实例的 `ssh_key_file` | `LIghtJUNction/meter` 的可写 deploy key |
+
+CI 的 `DEPLOY_KNOWN_HOSTS` 校验部署服务器；文档的 `known_hosts_file` 校验 GitHub。两者也不能混用。
+
+### 兼容 GitHub REST 后端
+
+原有 `token_env` 配置继续有效；省略 `backend` 时仍使用 `github_rest`。切换为 REST 时，保留仓库、分支、目录和语言设置，删除 `ssh_key_file`、`known_hosts_file`、`cache_dir`，在 `[docs]` 中使用：
+
+```toml
+backend = "github_rest"
+token_env = "SSMCP_DOCS_GITHUB_TOKEN"
+```
+
+该环境变量引用独立的 GitHub 凭据，仅授予选定文档仓库 **Contents: read and write** 权限。把凭据值放入服务受保护的环境文件，由 systemd `EnvironmentFile` 加载。反向切换为 `git_ssh` 时必须删除 `token_env`，不能留空代替删除；两套凭据字段互斥，混用会导致启动报错。
+
+### 提交与失败处理
+
+两种后端都用编辑时的原始 blob SHA 防止覆盖他人的修改。Git SSH 后端在提交前获取最新分支，校验文档 SHA，并执行普通 fast-forward push；远端发生并发更新时拒绝本次提交，不强推。提交说明记录服务确认的登录账号，推送认证仍使用配置的服务凭据。Git SSH 提交的作者和提交者固定为 `Meter Docs <docs@ssmcp.invalid>`，实际编辑账号记录在说明中。
+
+版本冲突时页面保留草稿。网络中断或超时导致提交结果不确定时，先到仓库核对是否已有该提交，再决定是否重试；服务不自动重放提交。目标分支必须允许配置凭据直接提交，Meter 不绕过仓库的分支规则。
+
+文档使用同一源码仓库的 `main` 分支时，网页提交也会触发本工作流。使用独立文档仓库时，页面读取该仓库的新内容。两站可以共享文档仓库，但不共享本地 Git 缓存。
+
+未配置 `[docs]` 时，文档入口返回 HTTP 503 并显示配置提示。配置字段无效、REST 凭据环境变量缺失，或 Git SSH 文件及缓存检查失败时，服务启动报错；远端读取、推送失败会在页面报告，不显示虚假的提交成功。
+
+GitHub REST 提交字段、权限与冲突语义见 [Repository contents API](https://docs.github.com/en/rest/repos/contents#create-or-update-file-contents)。
 
 ## 首次验收
 
-确认源码仓库的 `main` 已包含工作流、脚本、`Cargo.lock` 和文档，再查看构建及两个 Environment 的部署结果。两个实例分别检查首页文档链接、匿名阅读、登录后的编辑与新增，以及 `/healthz`。
+以下是接通后的验收步骤，不代表已完成线上验证：
 
-使用同一文档打开两个编辑页面。第一份提交后，第二份保留旧 SHA 的提交应提示冲突并保留草稿。未登录提交和跨站表单提交应被拒绝；这些检查应使用测试文档，避免改动正式内容。
+1. 确认源码仓库 `main` 已包含工作流、脚本、`Cargo.lock` 和文档，检查构建及 `ssmcp`、`lmm_api` 两个 Environment 的部署结果与安装版本。两站分别检查 `/healthz` 和首页文档链接。
+2. 使用测试文档检查匿名阅读、中文与英文页面、登录后的编辑与新增。每次显式提交后，到 `LIghtJUNction/meter` 的 `main` 分支核对 `docs/<locale>/<slug>.md`、提交 SHA 和说明中的账号，再检查另一站是否能读到更新。
+3. 同一文档打开两个编辑页面；第一份提交后，第二份以旧 SHA 提交应提示冲突并保留草稿。未登录及跨站提交应被拒绝，配置文档目录之外的路径不可提交。
+4. 确认部署和文档写入均未替换生产配置或数据库；文档凭据与缓存未写入 Git 仓库或 Actions 制品。使用测试文档完成验收，避免改动正式内容。
