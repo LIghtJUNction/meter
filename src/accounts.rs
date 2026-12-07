@@ -134,6 +134,23 @@ impl Directory {
                 .is_some_and(|account| account.banned)
     }
 
+    pub(super) fn resolve_name(&self, name: &str) -> Option<String> {
+        self.db
+            .accounts
+            .keys()
+            .find(|subject| self.matches_name(subject, name))
+            .cloned()
+    }
+
+    pub(super) fn access_names(&self) -> Vec<(String, String)> {
+        self.db
+            .accounts
+            .iter()
+            .filter(|(subject, _)| self.allowed(subject))
+            .map(|(subject, account)| (subject.clone(), account.name()))
+            .collect()
+    }
+
     pub(super) fn matches_name(&self, subject: &str, name: &str) -> bool {
         if !self.allowed(subject) {
             return false;

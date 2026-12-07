@@ -8,7 +8,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 data-encoding = "2"
 form_urlencoded = "1.2"
@@ -17,6 +17,7 @@ hyper = { version = "1.12.0", features = ["client", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "tokio"] }
 libc = "0.2.191"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider"] }
 ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

@@ -1,0 +1,11 @@
+# Merge this section into each instance's existing Meter configuration.
+# Replace OWNER/REPOSITORY and select the intended branch and content directory.
+# The environment variable contains a dedicated GitHub credential with Contents
+# read/write access to this repository. Keep its value outside the repository.
+[docs]
+repository = "OWNER/REPOSITORY"
+branch = "main"
+content_root = "docs"
+token_env = "SSMCP_DOCS_GITHUB_TOKEN"
+default_locale = "zh-CN"
+locales = ["zh-CN", "en"]

@@ -1,4 +1,4 @@
-//! The signed-in, read-only view of the account's SSMCP mount tree.
+//! The signed-in view of the account's SSMCP resources and access controls.
 
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 
@@ -13,11 +13,7 @@ use reqwest::RequestBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{
-    App, Result,
-    manage::escape,
-    mcp_oauth::{Scope, issue_access},
-};
+use crate::{App, Result, manage::escape};
 
 const PAGE: &str = "/account/mounts";
 pub(super) const HOSTED_PAGE: &str = "/ssmcp/mounts";
@@ -82,6 +78,14 @@ struct Entry {
     modified_at: Option<i64>,
     permissions: Option<String>,
     size: Option<u64>,
+    #[serde(default)]
+    locked: bool,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    can_manage: bool,
+    mode: Option<String>,
+    access_url: Option<String>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -140,6 +144,8 @@ enum BrowseError {
     DirectoryMissing,
     TextUnavailable,
     InvalidReply,
+    HumanAction(String),
+    Denied,
 }
 
 impl From<reqwest::Error> for BrowseError {
@@ -177,6 +183,7 @@ fn link(page: &str, path: &str) -> String {
     format!("{page}?{query}")
 }
 
+#[cfg(test)]
 fn publisher_target(path: &str) -> Option<(&str, &str)> {
     // The relay dispatches device catalog commands on the root MCP session.
     if path == DEVICES {
@@ -235,15 +242,8 @@ async fn browse(
         return StatusCode::BAD_REQUEST.into_response();
     }
     let origin = &app.settings.public_url;
-    let (publisher, relative) = publisher_target(path).unwrap_or(("", path));
-    let endpoint = format!("{origin}/mcp{publisher}");
-    let Ok(token) = issue_access(
-        &app,
-        subject,
-        Scope::Mcp,
-        &endpoint,
-        Duration::from_secs(60),
-    ) else {
+    let endpoint = format!("{origin}/mcp");
+    let Ok(token) = crate::access::browser_token(&app, subject, &headers) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let view = if query.preview == Some(true) {
@@ -251,7 +251,7 @@ async fn browse(
     } else {
         View::Directory
     };
-    let contents = load(&app.mounts_client, &endpoint, &token, relative, view).await;
+    let contents = load(&app.mounts_client, &endpoint, &token, path, view).await;
     render(origin, page, path, view, contents)
 }
 
@@ -326,6 +326,20 @@ async fn load(
         .await?;
         let mut value = rpc_result(response, 2).await?;
         if value["isError"] == true {
+            if value["structuredContent"]["status"] == "human_action_required" {
+                if let Some(url) = value["structuredContent"]["url"]
+                    .as_str()
+                    .filter(|url| human_action_url(endpoint, url))
+                {
+                    return Err(BrowseError::HumanAction(url.to_owned()));
+                }
+            }
+            if matches!(
+                value["structuredContent"]["status"].as_str(),
+                Some("permission_denied" | "access_denied")
+            ) {
+                return Err(BrowseError::Denied);
+            }
             return Err(match view {
                 View::File => BrowseError::TextUnavailable,
                 View::Directory if value["content"][0]["text"] == "directory not found" => {
@@ -373,10 +387,23 @@ async fn load(
     listing
 }
 
+fn human_action_url(endpoint: &str, action: &str) -> bool {
+    let (Ok(endpoint), Ok(action)) = (reqwest::Url::parse(endpoint), reqwest::Url::parse(action))
+    else {
+        return false;
+    };
+    endpoint.origin() == action.origin()
+        && (action.path().starts_with("/_/actions/")
+            || action.path().starts_with("/ssmcp/_/actions/"))
+        && action.username().is_empty()
+        && action.password().is_none()
+}
+
 fn check_status(response: &reqwest::Response) -> std::result::Result<(), BrowseError> {
     match response.status() {
         status if status.is_success() => Ok(()),
         StatusCode::PAYMENT_REQUIRED => Err(BrowseError::Quota),
+        StatusCode::FORBIDDEN => Err(BrowseError::Denied),
         StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE => Err(BrowseError::Unavailable),
         _ => Err(BrowseError::InvalidReply),
     }
@@ -475,7 +502,16 @@ fn render(
             let _ = write!(html, r#"<a href="{}">所有设备</a>"#, link(page, DEVICES));
         }
     }
-    let _ = write!(html, r#"<a href="{current}">刷新</a></div></div>"#);
+    let access_prefix = if page == HOSTED_PAGE {
+        "/ssmcp/_"
+    } else {
+        "/_"
+    };
+    let _ = write!(
+        html,
+        r#"<a href="{}">用户</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
+        link(page, "/_users")
+    );
 
     let (status, message) = match contents {
         Ok(Contents::Text(text)) => {
@@ -521,7 +557,18 @@ fn render(
                     entry.label()
                 };
                 let modified = modified_time(entry.modified_at);
-                let permissions = escape(entry.permissions.as_deref().unwrap_or("—"));
+                let permissions = escape(
+                    entry
+                        .mode
+                        .as_deref()
+                        .or(entry.permissions.as_deref())
+                        .unwrap_or("—"),
+                );
+                let permissions = if entry.read_only && permissions != "read-only" {
+                    format!("{permissions} · 只读")
+                } else {
+                    permissions
+                };
                 let native = matches!(
                     entry.resource_type,
                     Some(ResourceType::Directory | ResourceType::File)
@@ -558,14 +605,30 @@ fn render(
                         r#"<span class="entry-name"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></span>"#
                     ),
                 };
+                let access = entry.access_url.as_deref().filter(|url| {
+                    url.starts_with(&format!("{origin}{access_prefix}/resource?"))
+                }).map(|url| {
+                    let label = if entry.locked { "资源已锁定，打开访问设置" } else if entry.can_manage { "管理访问权限" } else { "查看访问权限" };
+                    let mark = if entry.locked { "🔒" } else { "权限" };
+                    format!(r#"<a class="lock-control" href="{}" aria-label="{label}" title="{label}">{mark}</a>"#, escape(url))
+                }).unwrap_or_else(|| if entry.locked { "<span class=\"lock-control\" aria-label=\"已锁定\">🔒</span>".into() } else { String::new() });
                 let _ = write!(
                     html,
-                    r#"<tr role="row"><td role="cell">{name}</td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="{empty_permissions}"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
+                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="{empty_permissions}"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
                 );
             }
             html.push_str("</tbody></table>");
             (StatusCode::OK, "")
         }
+        Err(BrowseError::HumanAction(url)) => {
+            let _ = write!(
+                html,
+                r#"<section class="status"><p>资源已锁定。请在本站输入口令，完成后返回并刷新。</p><p><a class="button" href="{}">打开解锁页面</a></p></section>"#,
+                escape(&url)
+            );
+            (StatusCode::OK, "")
+        }
+        Err(BrowseError::Denied) => (StatusCode::FORBIDDEN, "此资源未授权访问。"),
         Err(BrowseError::TextUnavailable) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "无法预览此文件。仅支持不超过 256 KiB 的 UTF-8 文本。",

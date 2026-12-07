@@ -391,8 +391,65 @@ pub(super) fn issue_access(
     resource: &str,
     lifetime: Duration,
 ) -> Result<String> {
-    let value = format!("{subject}~{}~{}", scope.name(), hash(resource));
-    app.receiver.sign("gh-oauth1", &value, lifetime)
+    issue_access_token(&app.receiver, subject, scope, resource, lifetime)
+}
+
+fn issue_access_token(
+    receiver: &auth::Credentials,
+    subject: &str,
+    scope: Scope,
+    resource: &str,
+    lifetime: Duration,
+) -> Result<String> {
+    let value = format!(
+        "{subject}~{}~{}~{}",
+        scope.name(),
+        hash(resource),
+        crate::random()?
+    );
+    receiver.sign("gh-oauth1", &value, lifetime)
+}
+
+#[test]
+fn access_tokens_have_distinct_nonces_and_keep_their_verified_claims() {
+    let receiver = auth::Credentials::new(b"nonce-regression-test-signing-key");
+    let oidc_subject = format!("oidc-{}", "a".repeat(64));
+    for subject in ["42", oidc_subject.as_str()] {
+        for (scope, resource) in [
+            (Scope::Mcp, "https://receiver.example/mcp"),
+            (Scope::Publish, "https://receiver.example/tunnel/alice"),
+        ] {
+            let first = issue_access_token(&receiver, subject, scope, resource, ACCESS).unwrap();
+            let second = issue_access_token(&receiver, subject, scope, resource, ACCESS).unwrap();
+            assert_ne!(first, second);
+            let mut nonces = Vec::new();
+            for token in [&first, &second] {
+                assert!(token.len() <= 256);
+                let (kind, claims) = receiver.verify(token).expect("signed access token");
+                assert_eq!(kind, "gh-oauth1");
+                let fields: Vec<_> = claims.split('~').collect();
+                assert_eq!(fields.len(), 4);
+                assert_eq!(fields[0], subject);
+                assert_eq!(fields[1], scope.name());
+                assert_eq!(fields[2], hash(resource));
+                assert_eq!(fields[3].len(), 32);
+                assert!(
+                    fields[3]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                );
+                nonces.push(fields[3].to_owned());
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+                );
+                assert_eq!(meter_subject(&receiver, &headers), Some(subject));
+            }
+            // Distinct expirations alone must not make this test pass.
+            assert_ne!(nonces[0], nonces[1]);
+        }
+    }
 }
 
 fn failure(code: &str) -> Response {
@@ -690,7 +747,7 @@ async fn registration(
     }
 }
 
-fn browser_definition<'a>(
+pub(super) fn browser_definition<'a>(
     app: &'a App,
     headers: &HeaderMap,
     uri: &Uri,
@@ -1295,6 +1352,19 @@ pub(super) async fn mounts_login(State(app): State<Arc<App>>, headers: HeaderMap
     identity_redirect(&app, frontend, crate::mounts::IDENTITY_FLOW)
 }
 
+pub(super) async fn docs_login(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(frontend) = app
+        .publisher_frontend(&headers)
+        .filter(|_| app.docs.is_some())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if app.subject(&headers).is_some() {
+        return Redirect::to(crate::docs::HOSTED_PAGE).into_response();
+    }
+    identity_redirect(&app, frontend, crate::docs::IDENTITY_FLOW)
+}
+
 fn identity_redirect(app: &App, frontend: &crate::PublisherFrontend, flow: &str) -> Response {
     let Ok((url, cookie)) = frontend.identity.start(&app.sessions, flow) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1313,7 +1383,11 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     };
     let mounts = frontend.hosts_mcp(&app)
         && crate::oidc::is_flow(&app.sessions, &headers, crate::mounts::IDENTITY_FLOW);
-    let flow = if mounts {
+    let docs = app.docs.is_some()
+        && crate::oidc::is_flow(&app.sessions, &headers, crate::docs::IDENTITY_FLOW);
+    let flow = if docs {
+        crate::docs::IDENTITY_FLOW
+    } else if mounts {
         crate::mounts::IDENTITY_FLOW
     } else if let Some(flow) = browser_flow(&app, &headers, &frontend.origin) {
         flow
@@ -1321,7 +1395,16 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         return failure("invalid_request");
     };
     let login_failed = |status| {
-        if mounts {
+        if docs {
+            (
+                status,
+                crate::site::document(
+                    "登录未完成",
+                    crate::site::Layout::HostedOAuth,
+                    r#"<h1>登录未完成</h1><p class="status">请返回文档重新登录。</p><p><a href="/ssmcp/docs">返回文档</a></p>"#,
+                ),
+            ).into_response()
+        } else if mounts {
             (
                 status,
                 crate::site::document(
@@ -1351,7 +1434,7 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     if !app.allowed(&identity.subject) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !mounts && frontend.identity.profile_handles() {
+    if !mounts && !docs && frontend.identity.profile_handles() {
         let Ok(mut pending) = app.protocol.pending.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -1413,12 +1496,17 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let destination = if mounts {
+    let destination = if docs {
+        crate::docs::HOSTED_PAGE
+    } else if mounts {
         crate::mounts::HOSTED_PAGE
     } else {
         "/ssmcp/oauth/consent"
     };
     let mut response = portal::session(destination, &session, "");
+    if mounts {
+        crate::access::resume_login(&app, &headers, &mut response);
+    }
     response.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_str(&crate::oidc::cookie("")).expect("fixed cookie"),

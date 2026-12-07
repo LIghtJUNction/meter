@@ -70,10 +70,16 @@ class Provider:
         extensions.write_text("basicConstraints=critical,CA:FALSE\n"
                               "keyUsage=critical,digitalSignature,keyEncipherment\n"
                               "extendedKeyUsage=serverAuth\n"
+                              "subjectKeyIdentifier=hash\n"
+                              "authorityKeyIdentifier=keyid:always\n"
                               "subjectAltName=DNS:localhost,IP:127.0.0.1\n")
         run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
             "-keyout", str(ca_key), "-out", str(ca_cert), "-days", "1", "-subj",
-            "/CN=Mount Browser Test CA")
+            "/CN=Mount Browser Test CA",
+            "-addext", "basicConstraints=critical,CA:TRUE",
+            "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-addext", "subjectKeyIdentifier=hash",
+            "-addext", "authorityKeyIdentifier=keyid:always")
         ca_key.chmod(0o600)
         run("openssl", "req", "-new", "-key", str(self.private_key), "-out", str(csr),
             "-subj", "/CN=localhost")
@@ -174,23 +180,33 @@ class Provider:
 
 
 class Meter:
-    def __init__(self, binary, root, origin, keys, provider=None):
+    def __init__(self, binary, root, origin, keys, provider=None, *, docs=False, public_origin=None):
         root.mkdir(mode=0o700)
+        public_origin = public_origin or origin
         self.origin, self.port = origin, reserve_port()
         config = root / "meter.toml"
         config.write_text(f'''listen = "127.0.0.1:{self.port}"
-public_url = "{origin}"
+public_url = "{public_origin}"
 state_dir = "{root / 'state'}"
 session_key_env = "MOUNT_TEST_SESSION"
 receiver_key_env = "MOUNT_TEST_RECEIVER"
 metering_key_env = "MOUNT_TEST_INTERNAL"
-oauth_issuer_path = "{'/ssmcp' if provider else ''}"
+oauth_issuer_path = "{'/ssmcp' if provider and public_origin == origin else ''}"
 [oauth.github]
 client_id = "fixture-github-client"
 client_secret_env = "MOUNT_TEST_GITHUB"
-redirect_uri = "{origin}/oauth/callback/github"
+redirect_uri = "{public_origin}/oauth/callback/github"
 [commerce]
 enabled = false
+''')
+        if docs:
+            with config.open("a") as stream:
+                stream.write('''[docs]
+repository = "example/documentation"
+branch = "main"
+content_root = "docs"
+token_env = "MOUNT_TEST_DOCS"
+default_locale = "en"
 ''')
         if provider:
             with config.open("a") as stream:
@@ -222,13 +238,17 @@ profile_handles = true
         self.diagnostics.seek(0)
         raise AssertionError("Meter did not start: " + self.diagnostics.read().decode())
 
-    def request(self, path, cookie=None, host=None):
+    def request(self, path, cookie=None, host=None, *, method="GET", body=None, origin=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=12)
         headers = {"Host": host or urlsplit(self.origin).netloc}
         if cookie:
             headers["Cookie"] = cookie
+        if origin is not None:
+            headers["Origin"] = origin
+        if body is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
         try:
-            connection.request("GET", path, headers=headers)
+            connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
             return response.status, response.headers, response.read().decode()
         finally:
@@ -247,8 +267,8 @@ def main(binary, fixtures):
         provider = Provider(root, fixtures)
         stack.callback(provider.close)
         keys = {name: os.urandom(32).hex() for name in
-                ("MOUNT_TEST_SESSION", "MOUNT_TEST_RECEIVER", "MOUNT_TEST_INTERNAL", "MOUNT_TEST_GITHUB")}
-        standalone = Meter(binary, root / "standalone", provider.issuer.replace("127.0.0.1", "localhost"), keys)
+                ("MOUNT_TEST_SESSION", "MOUNT_TEST_RECEIVER", "MOUNT_TEST_INTERNAL", "MOUNT_TEST_GITHUB", "MOUNT_TEST_DOCS")}
+        standalone = Meter(binary, root / "standalone", provider.issuer.replace("127.0.0.1", "localhost"), keys, docs=True)
         stack.callback(standalone.close)
         hosted = Meter(binary, root / "hosted", provider.issuer, keys, provider)
         stack.callback(hosted.close)
@@ -316,6 +336,53 @@ def main(binary, fixtures):
                 assert "GitHub" not in body and "/account" not in body
         assert all(not path.startswith("/mcp") for _, path in provider.events)
         checked.append("private receiver TLS rejected; hosted error-page navigation stays on /ssmcp")
+
+        # Editor and rejected submissions do not issue GitHub requests. The
+        # dedicated hosted fixture has a different public_url, exercising the
+        # docs Origin selection without relying on the mounts login flow.
+        assert standalone.request("/docs")[1]["Location"] == "/docs/en"
+        status, headers, body = standalone.request("/docs/en?new=true")
+        assert status == 401 and 'href="/oauth/github"' in body
+        assert headers["Cache-Control"] == "no-store"
+        assert standalone.request("/docs/en?new=true", github)[0] == 200
+        docs_hosted = Meter(binary, root / "docs-hosted", provider.issuer, keys, provider,
+                            docs=True, public_origin=standalone.origin)
+        stack.callback(docs_hosted.close)
+        assert docs_hosted.request("/ssmcp/docs")[1]["Location"] == "/ssmcp/docs/en"
+        status, _, body = docs_hosted.request("/ssmcp/docs/en?new=true", github)
+        assert status == 401 and 'href="/ssmcp/docs/_/login"' in body
+        assert docs_hosted.request("/ssmcp/docs/_/login", host=urlsplit(standalone.origin).netloc)[0] == 404
+
+        status, headers, _ = docs_hosted.request("/ssmcp/docs/_/login")
+        assert status == 303 and headers["Location"].startswith(provider.issuer + "/authorize?")
+        docs_flow = headers["Set-Cookie"].split(";", 1)[0]
+        callback = urlsplit(provider.authorize(headers["Location"]))
+        status, headers, _ = docs_hosted.request(callback.path + "?" + callback.query, docs_flow)
+        assert status == 303 and headers["Location"] == "/ssmcp/docs"
+        docs_session = next(value.split(";", 1)[0] for value in headers.get_all("Set-Cookie")
+                            if value.startswith("__Host-meter="))
+        assert docs_hosted.request("/ssmcp/docs/_/login", docs_session)[1]["Location"] == "/ssmcp/docs"
+        for locale, title in (("en", "Edit document"), ("zh-CN", "编辑文档")):
+            status, headers, body = docs_hosted.request(f"/ssmcp/docs/{locale}?new=true", docs_session)
+            assert status == 200 and title in body
+            assert f'action="/ssmcp/docs/{locale}"' in body
+            assert headers["Cache-Control"] == "no-store"
+        checked.append("docs standalone auth and hosted OIDC login return to localized editors")
+
+        # Invalid slug guarantees no GitHub mutation even when auth succeeds.
+        draft = urlencode(dict(slug="../outside", content="<draft>& preserved",
+                               message="fixture", sha="", confirm="commit"))
+        assert docs_hosted.request("/ssmcp/docs/en", method="POST", body=draft,
+                                   origin=docs_hosted.origin)[0] == 401
+        for origin in (None, standalone.origin):
+            assert docs_hosted.request("/ssmcp/docs/en", docs_session, method="POST",
+                                       body=draft, origin=origin)[0] == 403
+        status, headers, body = docs_hosted.request("/ssmcp/docs/en", docs_session,
+                                                    method="POST", body=draft, origin=docs_hosted.origin)
+        assert status == 400 and "&lt;draft&gt;&amp; preserved" in body
+        assert headers["Cache-Control"] == "no-store"
+        checked.append("docs POST rejects unsigned/wrong-Origin requests and preserves escaped drafts")
+
     print(json.dumps({"result": "PASS", "checks": checked,
                       "resource_listing": "Covered separately by Rust load/render regression; not claimed by this process test."},
                      ensure_ascii=False, indent=2))

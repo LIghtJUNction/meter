@@ -157,3 +157,17 @@ summary { cursor: pointer; }
 .account .table-scroll { margin-top: .75rem; }
 .account .table-scroll table { min-width: 34rem; }
 .account .table-scroll form:first-child { margin-top: 0; }
+/* Documentation shares the site's spacing, colors and form controls. */
+.documentation .docs-nav { margin-block: 1.1rem 2.5rem; }
+.documentation article > :first-child { margin-top: 0; }
+.documentation article h1 { margin-bottom: 1.6rem; }
+.documentation article h2 { margin-top: 2.5rem; }
+.documentation article h3 { margin-top: 2rem; color: var(--ink); font: 600 1.1rem/1.5 system-ui, sans-serif; }
+.documentation article p, .documentation article pre { margin-block: 1rem; }
+.documentation article img { max-width: 100%; height: auto; }
+.documentation article table { display: block; max-width: 100%; overflow-x: auto; }
+.documentation blockquote { margin-inline: 0; padding-inline-start: 1rem; border-inline-start: 2px solid var(--line); }
+.documentation .docs-list { list-style: none; padding: 0; margin-block: 2rem; }
+.documentation .docs-list li { margin-block: 1rem; }
+.documentation textarea { font-family: var(--mono); line-height: 1.6; }
+.documentation [role="alert"] { padding-block: 1rem; }

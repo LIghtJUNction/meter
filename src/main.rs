@@ -1,7 +1,9 @@
+mod access;
 mod accounts;
 mod auth;
 mod commerce;
 mod core_wallet;
+mod docs;
 mod home;
 mod http_client;
 mod manage;
@@ -96,6 +98,7 @@ struct Config {
     #[serde(default)]
     commerce: CommerceConfig,
     lmm_wallet: Option<core_wallet::Config>,
+    docs: Option<docs::Config>,
 }
 
 #[derive(Deserialize)]
@@ -129,10 +132,12 @@ struct App {
     meter_proof: ring::hmac::Tag,
     commerce: Option<Commerce>,
     lmm_wallet: Option<core_wallet::Wallet>,
+    docs: Option<docs::Repository>,
     state_dir: File,
     _lease: File,
     traffic: Mutex<TrafficLedger>,
     directory: Mutex<accounts::Directory>,
+    access: Mutex<access::State>,
 }
 
 fn token(setting: &str) -> Result<String> {
@@ -230,6 +235,8 @@ impl App {
         }
 
         let directory = accounts::Directory::open(&state_dir, settings.existing_ledger)?;
+        let access = access::State::open(&state_dir)?;
+        let docs = docs::Repository::open(settings.docs.as_ref())?;
         let github = oauth::Github::new(settings.oauth.clone(), &settings.public_url)?;
         let mut settings = settings;
         let publisher_frontend = settings
@@ -302,10 +309,12 @@ impl App {
             meter_proof,
             commerce,
             lmm_wallet,
+            docs,
             state_dir,
             _lease: lease,
             traffic: Mutex::new(traffic),
             directory: Mutex::new(directory),
+            access: Mutex::new(access),
         })
     }
 
@@ -497,17 +506,25 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
+        let timestamp = commerce::now();
         if let Some(pending) = orders
             .iter()
             .find(|order| order.period == period && order.state == OrderState::Reserved)
         {
-            html.push_str(&format!(
-                "<h2>待付款订单</h2><p>你已预留 {} GB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>",
-                pending.quantity_gb, pending.id
-            ));
+            if timestamp < pending.checkout_deadline {
+                html.push_str(&format!(
+                    "<h2>待付款订单</h2><p>你已预留 {} GB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>",
+                    pending.quantity_gb, pending.id
+                ));
+            } else {
+                html.push_str(&format!(
+                    "<h2>待核对订单</h2><p>这笔 {} GB 订单已超过付款窗口，付款结果仍待核对。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>",
+                    pending.quantity_gb, pending.id
+                ));
+            }
         } else if let Some((min, max)) = billing.config.quantity_range(stock)
             && can_purchase
-            && end.saturating_sub(commerce::now()) >= commerce::CHECKOUT_SECONDS + 60
+            && end.saturating_sub(timestamp) >= commerce::CHECKOUT_SECONDS + 60
         {
             let Ok(nonce) = random() else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -528,7 +545,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
                 "<li><a href=/account/traffic/orders/{}>{}</a> · {}</li>",
                 order.id,
                 order.period,
-                order_state(order.state)
+                order_state(&order, timestamp)
             );
         }
         html.push_str("</ul>");
@@ -538,14 +555,17 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 }
 
 async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Response {
-    let resume = req.uri().path() == app.github.callback_path()
-        && app.protocol.pending_browser(req.headers());
+    let callback = req.uri().path() == app.github.callback_path();
+    let resume = callback && app.protocol.pending_browser(req.headers());
+    let login_headers = req.headers().clone();
     let mut response = app.github.route(&app.sessions, req).await;
     if resume && response.status() == StatusCode::SEE_OTHER {
         response.headers_mut().insert(
             header::LOCATION,
             axum::http::HeaderValue::from_static("/oauth/consent"),
         );
+    } else if callback {
+        access::resume_login(&app, &login_headers, &mut response);
     }
     response
 }
@@ -669,8 +689,9 @@ fn order_failure(error: Error, detail: &str) -> Response {
     reply
 }
 
-fn order_state(state: OrderState) -> &'static str {
-    match state {
+fn order_state(order: &Order, timestamp: u64) -> &'static str {
+    match order.state {
+        OrderState::Reserved if timestamp >= order.checkout_deadline => "付款窗口已结束，待核对",
         OrderState::Reserved => "待付款",
         OrderState::Paid => "已付款",
         OrderState::Granted => "已到账",
@@ -680,25 +701,32 @@ fn order_state(state: OrderState) -> &'static str {
 }
 
 fn order_page(order: &Order, detail: &str) -> Response {
+    let timestamp = commerce::now();
     let base = commerce::amount(order.base_minor, order.currency_decimals);
     let mut html = format!(
         "<h1>订单</h1><p>{} GB，{} {}（税前），{}</p>",
         order.quantity_gb,
         base,
         order.currency,
-        order_state(order.state)
+        order_state(order, timestamp)
     );
     if order.state == OrderState::Reserved {
-        let now = commerce::now();
-        if now < order.checkout_deadline {
+        if let Ok(deadline) =
+            commerce::expiry_label(order.checkout_deadline, order.utc_offset_minutes)
+        {
+            html.push_str(&format!("<p>付款入口截止：{deadline}</p>"));
+        }
+        if timestamp < order.checkout_deadline {
             html.push_str(&format!(
                 r#"<form method="post" action="{detail}/checkout"><button>打开收银台</button></form>"#
             ));
         } else {
-            html.push_str("<p>付款链接已过期。若已付款，请等待支付平台确认。</p>");
-            if order
+            html.push_str("<p>本订单已超过付款窗口，付款结果仍待支付平台确认。若已付款但迟迟未到账，请联系管理员并提供本订单链接与支付凭证。</p>");
+            if order.session_id.is_none() || order.session_expires_at.is_none() {
+                html.push_str("<p>此订单暂时无法自动核对，请联系管理员并提供订单链接。</p>");
+            } else if order
                 .session_expires_at
-                .is_some_and(|expiry| now >= expiry.saturating_add(60))
+                .is_some_and(|expiry| timestamp >= expiry.saturating_add(60))
             {
                 html.push_str(&format!(
                     r#"<form method="post" action="{detail}/reconcile"><button>核对已取消订单</button></form>"#
@@ -871,7 +899,9 @@ async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
     let path = path.strip_prefix("/ssmcp").unwrap_or(path);
     let consent_form = req.method() == axum::http::Method::GET && path == "/oauth/consent";
     let policy = match path {
-        path if path.starts_with("/oauth/") && !consent_form => "no-referrer",
+        path if path.starts_with("/_/") || (path.starts_with("/oauth/") && !consent_form) => {
+            "no-referrer"
+        }
         _ => "same-origin",
     };
     let mut response = next.run(req).await;
@@ -901,6 +931,8 @@ fn router(app: Arc<App>) -> Router {
         .map(|_| mcp_oauth::publisher_routes(app.clone()));
     let router = Router::new()
         .merge(home::routes())
+        .merge(docs::routes())
+        .merge(access::routes(&app))
         .route("/site.css", get(site::stylesheet))
         .route("/account", get(account))
         .route("/account/traffic", get(account))

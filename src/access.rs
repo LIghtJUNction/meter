@@ -1,0 +1,1936 @@
+//! Human-approved access changes and private, instance-local resource permissions.
+
+mod store;
+
+use std::{collections::HashMap, fmt::Write as _, fs::File, sync::Arc, time::Duration};
+
+use axum::{
+    Form, Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, State as ExtractState},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Redirect, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{App, Result, commerce::now, manage::escape};
+use store::{Grant, Operation, PolicyChange, Resource, Store};
+
+const ACTION_SECONDS: u64 = 600;
+const CLIENT_SECONDS: u64 = 1800;
+const MAX_ACTIONS: usize = 4096;
+const MAX_ACCOUNT_ACTIONS: usize = 64;
+const RETURN_COOKIE: &str = "__Host-meter-access-return";
+
+pub(super) struct State {
+    store: Store,
+    actions: HashMap<String, Action>,
+    browsers: HashMap<String, BrowserToken>,
+}
+
+struct BrowserToken {
+    token: String,
+    expires: u64,
+}
+
+#[derive(Clone)]
+struct Action {
+    requester: String,
+    approver: String,
+    client: String,
+    resource: Resource,
+    owner_name: String,
+    spec: ActionSpec,
+    resolved_group: Vec<String>,
+    recipient: Option<String>,
+    revision: u64,
+    expires: u64,
+    csrf: String,
+    status: Outcome,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Outcome {
+    Pending,
+    Approved(Option<String>),
+    Rejected,
+    Expired,
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionSpec {
+    kind: String,
+    visible: Option<bool>,
+    mode: Option<String>,
+    group: Option<Vec<String>>,
+    read_only: Option<bool>,
+    user: Option<String>,
+    permissions: Option<String>,
+    expires_in: Option<u64>,
+    question: Option<String>,
+    #[serde(default)]
+    choices: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessRequest {
+    op: String,
+    owner: Option<String>,
+    device: Option<String>,
+    path: Option<String>,
+    permission: Option<String>,
+    client: Option<String>,
+    #[serde(default)]
+    entries: Vec<Value>,
+    action: Option<Value>,
+    action_id: Option<String>,
+}
+
+impl State {
+    pub(super) fn open(directory: &File) -> Result<Self> {
+        Ok(Self {
+            store: Store::open(directory)?,
+            actions: HashMap::new(),
+            browsers: HashMap::new(),
+        })
+    }
+
+    fn reap(&mut self) {
+        let clock = now();
+        self.actions
+            .retain(|_, action| action.expires + ACTION_SECONDS > clock);
+        self.browsers.retain(|_, token| token.expires > clock);
+    }
+
+    fn insert(&mut self, action: Action) -> Result<String> {
+        self.reap();
+        if self.actions.len() >= MAX_ACTIONS
+            || self
+                .actions
+                .values()
+                .filter(|item| {
+                    item.requester == action.requester
+                        && item.expires > now()
+                        && item.status == Outcome::Pending
+                })
+                .count()
+                >= MAX_ACCOUNT_ACTIONS
+        {
+            return Err("too many pending human actions".into());
+        }
+        let id = crate::random()?;
+        self.actions.insert(id.clone(), action);
+        Ok(id)
+    }
+}
+
+pub(super) fn prefix(app: &App) -> &'static str {
+    if app.settings.oauth_issuer_path == "/ssmcp" {
+        "/ssmcp/_"
+    } else {
+        "/_"
+    }
+}
+
+fn hosted(app: &App) -> bool {
+    app.settings.oauth_issuer_path == "/ssmcp"
+}
+
+fn browser_page(app: &App) -> &'static str {
+    if hosted(app) {
+        crate::mounts::HOSTED_PAGE
+    } else {
+        "/account/mounts"
+    }
+}
+
+fn document(app: &App, title: &str, body: &str) -> Response {
+    crate::site::document(
+        title,
+        if hosted(app) {
+            crate::site::Layout::HostedMounts
+        } else {
+            crate::site::Layout::Mounts
+        },
+        body,
+    )
+    .into_response()
+}
+
+fn failure(app: &App, status: StatusCode, message: &str) -> Response {
+    let mut response = document(
+        app,
+        "操作未完成",
+        &format!(
+            "<h1>操作未完成</h1><p>{}</p><p><a href=\"{}\">返回挂载资源</a></p>",
+            escape(message),
+            browser_page(app)
+        ),
+    );
+    *response.status_mut() = status;
+    response
+}
+
+pub(super) fn routes(app: &App) -> Router<Arc<App>> {
+    let base = prefix(app);
+    let human = Router::new()
+        .route(
+            &format!("{base}/actions/{{id}}"),
+            get(show_action).post(submit_action),
+        )
+        .route(
+            &format!("{base}/resource"),
+            get(resource_page).post(resource_action),
+        )
+        .route(
+            &format!("{base}/profile"),
+            get(profile_page).post(profile_action),
+        )
+        .layer(DefaultBodyLimit::max(16 * 1024));
+    human.route("/internal/access", post(internal))
+}
+
+fn hash(value: &[u8]) -> String {
+    data_encoding::HEXLOWER.encode(ring::digest::digest(&ring::digest::SHA256, value).as_ref())
+}
+
+fn client_key(token: &str) -> String {
+    hash(format!("Bearer {token}").as_bytes())
+}
+
+fn valid_client(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub(super) fn browser_token(app: &App, subject: &str, headers: &HeaderMap) -> Result<String> {
+    let cookie =
+        crate::portal::cookie(headers, crate::portal::COOKIE).ok_or("browser session required")?;
+    let key = hash(format!("{subject}\n{cookie}").as_bytes());
+    let mut state = app.access.lock().map_err(|_| "access state unavailable")?;
+    state.reap();
+    if let Some(token) = state.browsers.get(&key) {
+        return Ok(token.token.clone());
+    }
+    if state.browsers.len() >= 4096 {
+        return Err("browser client limit reached".into());
+    }
+    let token = crate::mcp_oauth::issue_access(
+        app,
+        subject,
+        crate::mcp_oauth::Scope::Mcp,
+        &format!("{}/mcp", app.settings.public_url),
+        Duration::from_secs(CLIENT_SECONDS),
+    )?;
+    state.browsers.insert(
+        key,
+        BrowserToken {
+            token: token.clone(),
+            expires: now() + CLIENT_SECONDS - 5,
+        },
+    );
+    Ok(token)
+}
+
+fn safe_return(app: &App, path: &str) -> bool {
+    path.len() <= 4096
+        && !path.chars().any(char::is_control)
+        && ["/actions/", "/resource?", "/profile"]
+            .iter()
+            .any(|suffix| path.starts_with(&format!("{}{suffix}", prefix(app))))
+        && !path.contains('\\')
+}
+
+fn login(app: &App, destination: &str) -> Response {
+    let target = if hosted(app) {
+        "/ssmcp/mounts/login"
+    } else {
+        app.github.login_path()
+    };
+    let mut response = Redirect::to(target).into_response();
+    if safe_return(app, destination)
+        && let Ok(token) = app.sessions.sign(
+            "access-return1",
+            destination,
+            Duration::from_secs(ACTION_SECONDS),
+        )
+        && let Ok(cookie) = HeaderValue::from_str(&format!(
+            "{RETURN_COOKIE}={token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ACTION_SECONDS}"
+        ))
+    {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+pub(super) fn resume_login(app: &App, headers: &HeaderMap, response: &mut Response) {
+    if response.status() != StatusCode::SEE_OTHER {
+        return;
+    }
+    let Some(("access-return1", destination)) = crate::portal::cookie(headers, RETURN_COOKIE)
+        .and_then(|token| app.sessions.verify_bounded(token, 8192))
+    else {
+        return;
+    };
+    if !safe_return(app, destination) {
+        return;
+    }
+    if let Ok(location) = HeaderValue::from_str(destination) {
+        response.headers_mut().insert(header::LOCATION, location);
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            HeaderValue::from_static(
+                "__Host-meter-access-return=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+            ),
+        );
+    }
+}
+
+fn form_csrf(app: &App, headers: &HeaderMap) -> Result<String> {
+    let cookie =
+        crate::portal::cookie(headers, crate::portal::COOKIE).ok_or("browser session required")?;
+    app.sessions.sign(
+        "access-form1",
+        &hash(cookie.as_bytes()),
+        Duration::from_secs(ACTION_SECONDS),
+    )
+}
+
+fn verify_form(app: &App, headers: &HeaderMap, token: &str) -> bool {
+    let Some(cookie) = crate::portal::cookie(headers, crate::portal::COOKIE) else {
+        return false;
+    };
+    app.check_origin(headers)
+        && app
+            .sessions
+            .verify(token)
+            .is_some_and(|(kind, value)| kind == "access-form1" && value == hash(cookie.as_bytes()))
+}
+
+fn receiver_key(subject: &str) -> String {
+    if subject.starts_with("oidc-") {
+        subject.to_owned()
+    } else {
+        format!("github:github-{subject}")
+    }
+}
+
+fn owner(
+    app: &App,
+    actor: &str,
+    name: Option<&str>,
+) -> std::result::Result<(String, String), StatusCode> {
+    let directory = app
+        .directory
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let subject = match name.filter(|value| !value.is_empty()) {
+        None => actor.to_owned(),
+        Some(name) if directory.matches_name(actor, name) => actor.to_owned(),
+        Some(name) => directory.resolve_name(name).ok_or(StatusCode::NOT_FOUND)?,
+    };
+    if !directory.allowed(&subject) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let name = directory.account(&subject).name();
+    Ok((subject, name))
+}
+
+fn operation(name: &str) -> Option<Operation> {
+    Some(match name {
+        "list" => Operation::List,
+        "read" => Operation::Read,
+        "traverse" => Operation::Traverse,
+        "write" => Operation::Write,
+        "create" => Operation::Create,
+        "call" => Operation::Call,
+        "inspect" => Operation::Inspect,
+        _ => return None,
+    })
+}
+
+fn mode(value: &str) -> Result<u16> {
+    if !(value.len() == 3 || (value.len() == 4 && value.starts_with('0')))
+        || !value.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+    {
+        return Err("mode must contain three octal digits".into());
+    }
+    Ok(u16::from_str_radix(value, 8)?)
+}
+
+fn permissions(value: &str) -> Result<u8> {
+    if value.len() == 1 && value.as_bytes()[0].is_ascii_digit() {
+        let bits = value.as_bytes()[0] - b'0';
+        if (1..=7).contains(&bits) {
+            return Ok(bits);
+        }
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() == 3
+        && matches!(bytes[0], b'r' | b'-')
+        && matches!(bytes[1], b'w' | b'-')
+        && matches!(bytes[2], b'x' | b'-')
+    {
+        let bits = u8::from(bytes[0] == b'r') * 4
+            + u8::from(bytes[1] == b'w') * 2
+            + u8::from(bytes[2] == b'x');
+        if bits != 0 {
+            return Ok(bits);
+        }
+    }
+    Err("permissions must be a nonempty rwx mask or an octal digit 1-7".into())
+}
+
+fn access_url(app: &App, name: &str, resource: &Resource) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("owner", name)
+        .append_pair("device", &resource.device)
+        .append_pair("path", &resource.path)
+        .finish();
+    format!(
+        "{}{}/resource?{query}",
+        app.settings.public_url,
+        prefix(app)
+    )
+}
+
+fn action_url(app: &App, id: &str) -> String {
+    format!("{}{}/actions/{id}", app.settings.public_url, prefix(app))
+}
+
+fn action_reply(app: &App, id: &str, action: &Action) -> Value {
+    json!({"status":"human_action_required","action_id":id,"url":action_url(app,id),
+        "expires_at":action.expires,"summary":summary(action)})
+}
+
+fn summary(action: &Action) -> String {
+    let resource = format!(
+        "{}/{}{}",
+        action.owner_name, action.resource.device, action.resource.path
+    );
+    match action.spec.kind.as_str() {
+        "visibility" => if action.spec.visible == Some(true) {
+            "公开显示连接名"
+        } else {
+            "隐藏连接名"
+        }
+        .into(),
+        "permissions" => format!("修改 {resource} 的访问权限"),
+        "grant" => format!(
+            "将 {resource} 授权给 {}（{}）",
+            action.spec.user.as_deref().unwrap_or(""),
+            action.spec.permissions.as_deref().unwrap_or("")
+        ),
+        "revoke" => format!(
+            "撤销 {} 对 {resource} 的授权",
+            action.spec.user.as_deref().unwrap_or("")
+        ),
+        "set_password" => format!("为 {resource} 设置口令"),
+        "change_password" => format!("修改 {resource} 的口令"),
+        "reset_password" => format!("重置 {resource} 的口令，并使现有解锁失效"),
+        "remove_password" => format!("移除 {resource} 的口令锁"),
+        "unlock" => format!("为发起请求的客户端解锁 {resource}，有效期30分钟"),
+        "choice" | "confirm" => action
+            .spec
+            .question
+            .clone()
+            .unwrap_or_else(|| "请确认此操作".into()),
+        _ => "人工操作".into(),
+    }
+}
+
+fn new_action(
+    app: &App,
+    state: &mut State,
+    actor: &str,
+    client: &str,
+    resource: Resource,
+    owner_name: String,
+    spec: ActionSpec,
+) -> Result<Value> {
+    if !valid_client(client) {
+        return Err("client identity is required".into());
+    }
+    let personal = matches!(spec.kind.as_str(), "confirm" | "choice" | "unlock");
+    if !personal && actor != resource.owner {
+        return Err("only the resource owner may change access".into());
+    }
+    let decision = state
+        .store
+        .check(actor, client, &resource, Operation::Inspect);
+    if !decision.allowed && actor != resource.owner {
+        return Err("resource access denied".into());
+    }
+    if spec.kind == "unlock" && actor != resource.owner && decision.reason == "name_only" {
+        return Err("resource access denied".into());
+    }
+    if !matches!(
+        spec.kind.as_str(),
+        "visibility"
+            | "permissions"
+            | "grant"
+            | "revoke"
+            | "set_password"
+            | "change_password"
+            | "reset_password"
+            | "remove_password"
+            | "unlock"
+            | "confirm"
+            | "choice"
+    ) {
+        return Err("unknown human action".into());
+    }
+    if let Some(value) = &spec.mode {
+        mode(value)?;
+    }
+    if spec.kind == "visibility" && spec.visible.is_none() {
+        return Err("visible is required".into());
+    }
+    if spec.kind == "permissions"
+        && spec.mode.is_none()
+        && spec.group.is_none()
+        && spec.read_only.is_none()
+    {
+        return Err("provide mode, group, or read_only".into());
+    }
+    if spec
+        .expires_in
+        .is_some_and(|seconds| seconds > 365 * 24 * 60 * 60)
+    {
+        return Err("share lifetime must not exceed one year".into());
+    }
+    if spec.kind == "grant" {
+        permissions(
+            spec.permissions
+                .as_deref()
+                .ok_or("permissions are required")?,
+        )?;
+    }
+    if matches!(spec.kind.as_str(), "confirm" | "choice")
+        && spec
+            .question
+            .as_ref()
+            .is_none_or(|text| text.trim().is_empty() || text.len() > 2048)
+    {
+        return Err("a question of at most 2048 bytes is required".into());
+    }
+    if spec.kind == "choice"
+        && (!(2..=12).contains(&spec.choices.len())
+            || spec
+                .choices
+                .iter()
+                .any(|choice| choice.trim().is_empty() || choice.len() > 256)
+            || spec
+                .choices
+                .iter()
+                .enumerate()
+                .any(|(index, value)| spec.choices[..index].contains(value)))
+    {
+        return Err("provide 2-12 distinct choices, each at most 256 bytes".into());
+    }
+    let (resolved_group, recipient) = {
+        let directory = app
+            .directory
+            .lock()
+            .map_err(|_| "account directory unavailable")?;
+        let group = spec.group.as_deref().unwrap_or_default();
+        if group.len() > 128 {
+            return Err("group has too many members".into());
+        }
+        let group = group
+            .iter()
+            .map(|name| directory.resolve_name(name).ok_or("group member not found"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let recipient = if spec.kind == "revoke" {
+            Some(
+                revocation_recipient(
+                    &directory,
+                    &state.store.view(&resource).grants,
+                    spec.user.as_deref().ok_or("recipient is required")?,
+                )
+                .ok_or("existing recipient grant not found")?,
+            )
+        } else if spec.kind == "grant" {
+            Some(
+                directory
+                    .resolve_name(spec.user.as_deref().ok_or("recipient is required")?)
+                    .ok_or("recipient not found")?,
+            )
+        } else {
+            None
+        };
+        (group, recipient)
+    };
+    let action = Action {
+        requester: actor.to_owned(),
+        approver: actor.to_owned(),
+        client: client.to_owned(),
+        resource,
+        owner_name,
+        spec,
+        resolved_group,
+        recipient,
+        revision: state.store.revision(),
+        expires: now() + ACTION_SECONDS,
+        csrf: crate::random()?,
+        status: Outcome::Pending,
+    };
+    let id = state.insert(action.clone())?;
+    Ok(action_reply(app, &id, &action))
+}
+
+fn pending_unlock(
+    app: &App,
+    state: &mut State,
+    actor: &str,
+    client: &str,
+    resource: Resource,
+    name: String,
+) -> Result<Value> {
+    if let Some((id, action)) = state.actions.iter().find(|(_, item)| {
+        item.requester == actor
+            && item.client == client
+            && item.resource == resource
+            && item.spec.kind == "unlock"
+            && item.status == Outcome::Pending
+            && item.expires > now()
+            && item.revision == state.store.revision()
+    }) {
+        return Ok(action_reply(app, id, action));
+    }
+    new_action(
+        app,
+        state,
+        actor,
+        client,
+        resource,
+        name,
+        ActionSpec {
+            kind: "unlock".into(),
+            ..Default::default()
+        },
+    )
+}
+
+async fn internal(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Json(query): Json<AccessRequest>,
+) -> Response {
+    if !app.verify_meter(&headers) || headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let subject = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .and_then(|(_, token)| app.receiver.verify(token))
+        .filter(|(kind, _)| *kind == "gh-oauth1")
+        .and_then(|(_, value)| value.split_once('~'))
+        .filter(|(_, grant)| {
+            grant
+                .split_once('~')
+                .is_some_and(|(scope, _)| scope == "mcp")
+        })
+        .map(|(subject, _)| subject.to_owned())
+        .filter(|subject| app.allowed(subject));
+    let Some(subject) = subject else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || process(&app, &subject, query)).await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(status)) => status.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+fn unlock_target(decision: &store::Decision, permission: Operation) -> Option<Resource> {
+    if permission != Operation::Inspect && decision.reason == "human unlock required" {
+        decision.locked.clone()
+    } else {
+        None
+    }
+}
+
+fn revocation_recipient(
+    directory: &crate::accounts::Directory,
+    grants: &[Grant],
+    name: &str,
+) -> Option<String> {
+    grants
+        .iter()
+        .find(|grant| {
+            grant.subject == name
+                || directory
+                    .account(&grant.subject)
+                    .name()
+                    .eq_ignore_ascii_case(name)
+                || directory.matches_name(&grant.subject, name)
+        })
+        .map(|grant| grant.subject.clone())
+}
+
+fn recipient_snapshot_valid(directory: &crate::accounts::Directory, action: &Action) -> bool {
+    if action.spec.kind != "revoke"
+        && let Some(recipient) = &action.recipient
+        && !action
+            .spec
+            .user
+            .as_deref()
+            .is_some_and(|name| directory.matches_name(recipient, name))
+    {
+        return false;
+    }
+    action
+        .spec
+        .group
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .zip(&action.resolved_group)
+        .all(|(name, subject)| directory.matches_name(subject, name))
+}
+
+fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<Value, StatusCode> {
+    if query.op == "status" {
+        let state = app
+            .access
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let action = query
+            .action_id
+            .as_ref()
+            .and_then(|id| state.actions.get(id))
+            .filter(|action| action.requester == actor)
+            .ok_or(StatusCode::NOT_FOUND)?;
+        return Ok(status_reply(action));
+    }
+    let (owner, name) = owner(app, actor, query.owner.as_deref())?;
+    let mut state = app
+        .access
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if query.op == "users" {
+        let directory = app
+            .directory
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut users = directory.access_names();
+        if !users.iter().any(|(id, _)| id == actor) {
+            users.push((actor.to_owned(), directory.account(actor).name()));
+        }
+        let entries = users
+            .into_iter()
+            .filter(|(id, name)| {
+                (id == actor || state.store.visible(id))
+                    && !name.chars().any(|ch| ch == '/' || ch.is_control())
+                    && name.is_ascii()
+            })
+            .map(|(_, name)| {
+                json!({"name":name,"path":format!("/_users/{name}"),
+                "kind":"directory","resourceType":"meta"})
+            })
+            .collect::<Vec<_>>();
+        return Ok(json!({"path":"/_users","entries":entries}));
+    }
+    if query.op == "resolve" {
+        return Ok(json!({"owner_key":receiver_key(&owner),"name":name,"is_owner":owner==actor}));
+    }
+    let resource = Resource {
+        owner: owner.clone(),
+        device: query.device.unwrap_or_else(|| "default".into()),
+        path: query.path.unwrap_or_else(|| "/".into()),
+    };
+    let client = query
+        .client
+        .as_deref()
+        .filter(|client| valid_client(client))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if query.op == "action" {
+        let spec =
+            serde_json::from_value::<ActionSpec>(query.action.ok_or(StatusCode::BAD_REQUEST)?)
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+        return new_action(app, &mut state, actor, client, resource, name, spec)
+            .map_err(|_| StatusCode::BAD_REQUEST);
+    }
+    if query.op == "decorate" {
+        if query.entries.len() > 4096 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut entries = Vec::new();
+        for mut entry in query.entries {
+            let Some(child) = entry["name"].as_str().filter(|name| {
+                !name.is_empty()
+                    && !matches!(*name, "." | "..")
+                    && !name.contains('/')
+                    && !name.contains('\\')
+                    && !name.chars().any(char::is_control)
+            }) else {
+                continue;
+            };
+            let target = if entry["path"] == resource.path && entry["kind"] == "file" {
+                resource.clone()
+            } else {
+                Resource {
+                    path: format!("{}/{child}", resource.path.trim_end_matches('/')),
+                    ..resource.clone()
+                }
+            };
+            let decision = state
+                .store
+                .check(actor, client, &target, Operation::Inspect);
+            if !decision.allowed && owner != actor {
+                continue;
+            }
+            if child.starts_with('_') && resource.path == "/" {
+                continue;
+            }
+            if decision.reason == "name_only" && owner != actor {
+                entries.push(json!({"name":entry["name"],"kind":entry["kind"],
+                    "path":entry["path"],"locked":decision.locked.is_some()}));
+                continue;
+            }
+            entry["locked"] = json!(decision.locked.is_some());
+            entry["mode"] = json!(format!("{:03o}", decision.mode));
+            entry["read_only"] = json!(
+                decision.read_only
+                    || entry["readOnly"] == true
+                    || entry["permissions"] == "read-only"
+            );
+            entry["can_manage"] = json!(owner == actor);
+            entry["access_url"] = json!(access_url(app, &name, &target));
+            entries.push(entry);
+        }
+        return Ok(json!({"entries":entries}));
+    }
+    if query.op != "check" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let permission = query
+        .permission
+        .as_deref()
+        .and_then(operation)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let decision = state.store.check(actor, client, &resource, permission);
+    let mut result = json!({"allowed":decision.allowed,"locked":decision.locked.is_some(),"reason":decision.reason,
+        "mode":format!("{:03o}",decision.mode),"read_only":decision.read_only,
+        "owner_key":receiver_key(&owner),"name":name,"is_owner":owner==actor});
+    if let Some(locked) = unlock_target(&decision, permission) {
+        let action = pending_unlock(app, &mut state, actor, client, locked, name)
+            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        for field in ["status", "action_id", "url", "expires_at", "summary"] {
+            result[field] = action[field].clone();
+        }
+        result["action"] = action;
+    }
+    Ok(result)
+}
+
+fn status_reply(action: &Action) -> Value {
+    match &action.status {
+        Outcome::Pending if action.expires <= now() => json!({"status":"expired"}),
+        Outcome::Pending => json!({"status":"pending","expires_at":action.expires}),
+        Outcome::Approved(choice) => json!({"status":"completed","choice":choice}),
+        Outcome::Rejected => json!({"status":"rejected"}),
+        Outcome::Expired => json!({"status":"expired"}),
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+async fn show_action(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !valid_id(&id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(subject) = app.subject(&headers) else {
+        return login(&app, &format!("{}/actions/{id}", prefix(&app)));
+    };
+    let action = app.access.lock().ok().and_then(|state| {
+        state
+            .actions
+            .get(&id)
+            .filter(|action| action.approver == subject)
+            .cloned()
+    });
+    let Some(action) = action else {
+        return failure(&app, StatusCode::NOT_FOUND, "链接不存在或不属于当前账号。");
+    };
+    render_action(&app, &id, &action, None)
+}
+
+fn render_action(app: &App, id: &str, action: &Action, error: Option<&str>) -> Response {
+    if action.status == Outcome::Expired
+        || (action.status == Outcome::Pending && action.expires <= now())
+    {
+        return failure(
+            app,
+            StatusCode::GONE,
+            "此请求已过期或资源权限已变化。请重新发起操作。",
+        );
+    }
+    if action.status != Outcome::Pending {
+        let message = if action.status == Outcome::Rejected {
+            "你已拒绝此请求。"
+        } else {
+            "此操作已完成。可以返回 agent 继续。"
+        };
+        let shared = if action.spec.kind == "grant" && matches!(action.status, Outcome::Approved(_))
+        {
+            format!(
+                "<p>共享路径：<code>{}</code></p>",
+                escape(&format!(
+                    "/_users/{}/~{}{}",
+                    action.owner_name, action.resource.device, action.resource.path
+                ))
+            )
+        } else {
+            String::new()
+        };
+        return document(
+            app,
+            "操作结果",
+            &format!(
+                "<h1>操作结果</h1><p>{message}</p>{shared}<p><a href=\"{}\">返回挂载资源</a></p>",
+                browser_page(app)
+            ),
+        );
+    }
+    let mut body = format!(
+        "<h1>请你确认</h1><p class=\"intro\">{}</p>",
+        escape(&summary(action))
+    );
+    if let Some(error) = error {
+        let _ = write!(
+            body,
+            "<p class=\"status\" role=\"alert\">{}</p>",
+            escape(error)
+        );
+    }
+    if !matches!(
+        action.spec.kind.as_str(),
+        "visibility" | "confirm" | "choice"
+    ) {
+        let _ = write!(
+            body,
+            "<dl class=\"access-details\"><dt>账户</dt><dd>{}</dd><dt>设备</dt><dd>{}</dd><dt>资源</dt><dd><code>{}</code></dd></dl>",
+            escape(&action.owner_name),
+            escape(&action.resource.device),
+            escape(&action.resource.path)
+        );
+    }
+    if action.spec.kind == "permissions" {
+        if let Some(mode) = &action.spec.mode {
+            let _ = write!(
+                body,
+                "<p>访问模式：<code>{}</code>（所有者 / 组 / 其他人）</p>",
+                escape(mode)
+            );
+        }
+        if let Some(group) = &action.spec.group {
+            let _ = write!(body, "<p>组成员：{}</p>", escape(&group.join(", ")));
+        }
+        if let Some(read_only) = action.spec.read_only {
+            let _ = write!(
+                body,
+                "<p>只读限制：{}</p>",
+                if read_only {
+                    "开启"
+                } else {
+                    "关闭；仍受发布端挂载限制"
+                }
+            );
+        }
+    }
+    if action.spec.kind == "grant" {
+        let lifetime = action
+            .spec
+            .expires_in
+            .filter(|value| *value > 0)
+            .map_or_else(
+                || "直到撤销".into(),
+                |seconds| format!("批准后 {seconds} 秒"),
+            );
+        let shared = format!(
+            "/_users/{}/~{}{}",
+            action.owner_name, action.resource.device, action.resource.path
+        );
+        let _ = write!(
+            body,
+            "<p>有效期：{}</p><p>共享路径：<code>{}</code></p><p>授权包含该资源的子项；发布端只读限制和口令锁继续生效。</p>",
+            escape(&lifetime),
+            escape(&shared)
+        );
+    }
+    let _ = write!(
+        body,
+        "<form method=\"post\" action=\"{}/actions/{}\" class=\"access-form\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+        prefix(app),
+        id,
+        action.csrf
+    );
+    if action.spec.kind == "change_password" {
+        body.push_str("<label>当前口令<input type=\"password\" name=\"old_password\" autocomplete=\"current-password\" required maxlength=\"1024\"></label>");
+    }
+    if matches!(
+        action.spec.kind.as_str(),
+        "set_password" | "change_password" | "reset_password" | "unlock"
+    ) {
+        let new = action.spec.kind != "unlock";
+        let _ = write!(
+            body,
+            "<label>{}<input type=\"password\" name=\"password\" autocomplete=\"{}\" minlength=\"8\" maxlength=\"1024\" required></label>",
+            if new { "新口令" } else { "口令" },
+            if new {
+                "new-password"
+            } else {
+                "current-password"
+            }
+        );
+        if new {
+            body.push_str("<label>再次输入新口令<input type=\"password\" name=\"repeat_password\" autocomplete=\"new-password\" minlength=\"8\" maxlength=\"1024\" required></label>");
+        }
+        body.push_str("<p>口令直接提交给本站。agent 只会收到完成状态。</p>");
+    }
+    if action.spec.kind == "choice" {
+        body.push_str("<fieldset><legend>请选择</legend>");
+        for (index, choice) in action.spec.choices.iter().enumerate() {
+            let _ = write!(
+                body,
+                "<label><input type=\"radio\" name=\"choice\" value=\"{index}\" required>{}</label>",
+                escape(choice)
+            );
+        }
+        body.push_str("</fieldset>");
+    }
+    body.push_str("<div class=\"access-actions\"><button name=\"decision\" value=\"approve\">确认</button><button name=\"decision\" value=\"reject\" formnovalidate>拒绝</button></div></form><p class=\"summary\">请求在生成后10分钟过期，仅可成功执行一次。</p>");
+    document(app, "人工确认", &body)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Submission {
+    csrf: String,
+    decision: String,
+    password: Option<String>,
+    old_password: Option<String>,
+    repeat_password: Option<String>,
+    choice: Option<usize>,
+}
+
+fn apply(state: &mut State, action: &Action, submission: &Submission) -> Result<Option<String>> {
+    if state.store.revision() != action.revision {
+        return Err("resource permissions changed; create a new request".into());
+    }
+    let owner = action.requester.as_str();
+    let resource = &action.resource;
+    let expected = action.revision;
+    match action.spec.kind.as_str() {
+        "visibility" => {
+            state.store.set_visibility(
+                owner,
+                owner,
+                action.spec.visible.unwrap_or(false),
+                expected,
+            )?;
+        }
+        "permissions" => {
+            state.store.update(
+                owner,
+                resource,
+                PolicyChange {
+                    mode: action.spec.mode.as_deref().map(mode).transpose()?,
+                    group: action
+                        .spec
+                        .group
+                        .as_ref()
+                        .map(|_| action.resolved_group.clone()),
+                    read_only: action.spec.read_only,
+                },
+                expected,
+            )?;
+        }
+        "grant" => {
+            state.store.grant(
+                owner,
+                resource,
+                Grant {
+                    subject: action.recipient.clone().ok_or("recipient missing")?,
+                    permissions: permissions(
+                        action
+                            .spec
+                            .permissions
+                            .as_deref()
+                            .ok_or("permissions missing")?,
+                    )?,
+                    expires_at: action
+                        .spec
+                        .expires_in
+                        .filter(|value| *value > 0)
+                        .map_or(0, |seconds| now() + seconds),
+                },
+                expected,
+            )?;
+        }
+        "revoke" => {
+            state.store.revoke(
+                owner,
+                resource,
+                action.recipient.as_deref().ok_or("recipient missing")?,
+                expected,
+            )?;
+        }
+        "set_password" | "change_password" | "reset_password" => {
+            let password = submission.password.as_deref().ok_or("password required")?;
+            if submission.repeat_password.as_deref() != Some(password) {
+                return Err("passwords do not match".into());
+            }
+            match action.spec.kind.as_str() {
+                "set_password" => {
+                    state
+                        .store
+                        .set_password(owner, resource, password, expected)?;
+                }
+                "change_password" => {
+                    state.store.change_password(
+                        owner,
+                        resource,
+                        submission
+                            .old_password
+                            .as_deref()
+                            .ok_or("current password required")?,
+                        password,
+                        expected,
+                    )?;
+                }
+                _ => {
+                    state
+                        .store
+                        .reset_password(owner, resource, password, expected)?;
+                }
+            }
+        }
+        "remove_password" => {
+            state.store.remove_password(owner, resource, expected)?;
+        }
+        "unlock" => {
+            state.store.unlock(
+                owner,
+                &action.client,
+                resource,
+                submission.password.as_deref().ok_or("password required")?,
+            )?;
+        }
+        "confirm" => {}
+        "choice" => {
+            return Ok(Some(
+                action
+                    .spec
+                    .choices
+                    .get(submission.choice.ok_or("choose an option")?)
+                    .ok_or("invalid choice")?
+                    .clone(),
+            ));
+        }
+        _ => return Err("unknown human action".into()),
+    }
+    Ok(None)
+}
+
+fn complete(
+    state: &mut State,
+    id: &str,
+    subject: &str,
+    submission: &Submission,
+) -> std::result::Result<Action, StatusCode> {
+    let action = state
+        .actions
+        .get(id)
+        .filter(|action| action.approver == subject)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if action.csrf != submission.csrf {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    match &action.status {
+        Outcome::Approved(_) | Outcome::Rejected => return Err(StatusCode::CONFLICT),
+        Outcome::Expired => return Err(StatusCode::GONE),
+        Outcome::Pending => {}
+    }
+    if action.expires <= now() || state.store.revision() != action.revision {
+        state.actions.get_mut(id).expect("action exists").status = Outcome::Expired;
+        return Err(StatusCode::GONE);
+    }
+    let status = match submission.decision.as_str() {
+        "reject" => Outcome::Rejected,
+        "approve" => Outcome::Approved(
+            apply(state, &action, submission).map_err(|_| StatusCode::BAD_REQUEST)?,
+        ),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let action = state.actions.get_mut(id).expect("action exists");
+    action.status = status;
+    Ok(action.clone())
+}
+
+fn current_recipients(app: &App, action: &Action) -> bool {
+    let Ok(directory) = app.directory.lock() else {
+        return false;
+    };
+    recipient_snapshot_valid(&directory, action)
+}
+
+async fn submit_action(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(submission): Form<Submission>,
+) -> Response {
+    if !valid_id(&id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(subject) = app.subject(&headers).map(str::to_owned) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !app.check_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let task_app = app.clone();
+    let task_id = id.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut state = task_app
+            .access
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if submission.decision == "approve"
+            && let Some(action) = state
+                .actions
+                .get(&task_id)
+                .filter(|action| action.approver == subject)
+            && !current_recipients(&task_app, action)
+        {
+            return Err(StatusCode::GONE);
+        }
+        complete(&mut state, &task_id, &subject, &submission)
+    })
+    .await;
+    match result {
+        Ok(Ok(action)) => render_action(&app, &id, &action, None),
+        Ok(Err(StatusCode::BAD_REQUEST)) => {
+            let action = app
+                .access
+                .lock()
+                .ok()
+                .and_then(|state| state.actions.get(&id).cloned());
+            match action {
+                Some(action) => {
+                    let mut response = render_action(
+                        &app,
+                        &id,
+                        &action,
+                        Some(
+                            "提交未通过。请检查口令、两次输入是否一致或选择项；连续失败请稍后再试。",
+                        ),
+                    );
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    response
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        Ok(Err(status)) => failure(
+            &app,
+            status,
+            "此请求不可执行。它可能已完成、已过期或资源权限已变化。",
+        ),
+        Err(_) => failure(
+            &app,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "暂时无法保存，请稍后重试。",
+        ),
+    }
+}
+
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceQuery {
+    owner: Option<String>,
+    device: Option<String>,
+    path: Option<String>,
+}
+
+fn resource_from_query(
+    app: &App,
+    actor: &str,
+    query: &ResourceQuery,
+) -> std::result::Result<(Resource, String), StatusCode> {
+    let (subject, name) = owner(app, actor, query.owner.as_deref())?;
+    Ok((
+        Resource {
+            owner: subject,
+            device: query.device.clone().unwrap_or_else(|| "default".into()),
+            path: query.path.clone().unwrap_or_else(|| "/".into()),
+        },
+        name,
+    ))
+}
+
+async fn resource_page(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<ResourceQuery>,
+) -> Response {
+    let Some(actor) = app.subject(&headers) else {
+        let encoded = form_urlencoded::Serializer::new(String::new())
+            .append_pair("owner", query.owner.as_deref().unwrap_or(""))
+            .append_pair("device", query.device.as_deref().unwrap_or("default"))
+            .append_pair("path", query.path.as_deref().unwrap_or("/"))
+            .finish();
+        return login(&app, &format!("{}/resource?{encoded}", prefix(&app)));
+    };
+    let (resource, name) = match resource_from_query(&app, actor, &query) {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
+    let token = match browser_token(&app, actor, &headers) {
+        Ok(value) => value,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let client = client_key(&token);
+    let (view, decision) = match app.access.lock() {
+        Ok(state) => (
+            state.store.view(&resource),
+            state
+                .store
+                .check(actor, &client, &resource, Operation::Inspect),
+        ),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if actor != resource.owner && !decision.allowed {
+        return failure(&app, StatusCode::NOT_FOUND, "资源不存在或未授权。");
+    }
+    if actor != resource.owner && decision.reason == "name_only" {
+        return failure(
+            &app,
+            StatusCode::FORBIDDEN,
+            "你可以看见此资源的名称。进入或查看访问设置需要所有者授权。",
+        );
+    }
+    let csrf = match form_csrf(&app, &headers) {
+        Ok(value) => value,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let fields = format!(
+        "<input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"owner\" value=\"{}\"><input type=\"hidden\" name=\"device\" value=\"{}\"><input type=\"hidden\" name=\"path\" value=\"{}\">",
+        escape(&csrf),
+        escape(&name),
+        escape(&resource.device),
+        escape(&resource.path)
+    );
+    let endpoint = format!("{}/resource", prefix(&app));
+    let mut body = format!(
+        "<h1>资源访问</h1><p class=\"intro\">{} · {} · <code>{}</code></p><p>权限 <code>{:03o}</code> · {}</p>",
+        escape(&name),
+        escape(&resource.device),
+        escape(&resource.path),
+        decision.mode,
+        if decision.read_only {
+            "只读"
+        } else {
+            "按上述权限访问；发布端挂载限制仍然生效"
+        }
+    );
+    let form_start =
+        format!("<form method=\"post\" action=\"{endpoint}\" class=\"access-form\">{fields}");
+    if let Some(locked) = decision.locked {
+        let _ = write!(
+            body,
+            "<section><h2>口令锁</h2><p>受 <code>{}</code> 的口令锁保护。</p>{form_start}<button name=\"kind\" value=\"unlock\">为当前浏览器解锁</button></form></section>",
+            escape(&locked.path)
+        );
+    }
+    if actor == resource.owner {
+        body.push_str("<section><h2>口令</h2>");
+        body.push_str(&form_start);
+        if view.locked {
+            body.push_str("<div class=\"access-actions\"><button name=\"kind\" value=\"change_password\">修改口令</button><button name=\"kind\" value=\"reset_password\">重置口令</button><button name=\"kind\" value=\"remove_password\">移除口令锁</button></div>");
+        } else {
+            body.push_str("<button name=\"kind\" value=\"set_password\">设置口令</button>");
+        }
+        body.push_str("</form></section><section><h2>访问权限</h2>");
+        let group = app
+            .directory
+            .lock()
+            .map(|directory| {
+                view.group
+                    .iter()
+                    .map(|id| directory.account(id).name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let _ = write!(
+            body,
+            "{form_start}<input type=\"hidden\" name=\"kind\" value=\"permissions\"><label>模式（所有者 / 组 / 其他人）<input name=\"mode\" value=\"{:03o}\" pattern=\"[0-7]{{3}}\" maxlength=\"3\" required></label><label>组成员（连接名，逗号分隔）<input name=\"group\" value=\"{}\" maxlength=\"4096\"></label><label><input type=\"checkbox\" name=\"read_only\" value=\"yes\" {}>只读：禁止修改与工具执行</label><p>r=4 读取，w=2 写入，x=1 穿过目录或调用。调用通用 MCP 同时需要 w 和 x。</p><button>确认权限</button></form></section>",
+            view.mode,
+            escape(&group),
+            if view.read_only { "checked" } else { "" }
+        );
+        let _ = write!(
+            body,
+            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人的连接名<input name=\"user\" required maxlength=\"64\"></label><label>权限<select name=\"permissions\"><option value=\"r-x\">只读和目录访问</option><option value=\"rwx\">读写与工具调用</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>"
+        );
+        if !view.grants.is_empty() {
+            body.push_str("<h3>已有授权</h3><ul>");
+            for grant in &view.grants {
+                let recipient = app
+                    .directory
+                    .lock()
+                    .map(|directory| directory.account(&grant.subject).name())
+                    .unwrap_or_default();
+                let _ = write!(
+                    body,
+                    "<li>{} · 权限 {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">撤销授权</button></form></li>",
+                    escape(&recipient),
+                    grant.permissions,
+                    escape(&recipient)
+                );
+            }
+            body.push_str("</ul>");
+        }
+        body.push_str("</section>");
+    }
+    let _ = write!(
+        body,
+        "<p><a href=\"{}\">返回挂载资源</a></p>",
+        browser_page(&app)
+    );
+    document(&app, "资源访问", &body)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceForm {
+    csrf: String,
+    owner: Option<String>,
+    device: Option<String>,
+    path: Option<String>,
+    kind: String,
+    mode: Option<String>,
+    group: Option<String>,
+    read_only: Option<String>,
+    user: Option<String>,
+    permissions: Option<String>,
+    expires_in: Option<u64>,
+}
+
+async fn resource_action(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Form(form): Form<ResourceForm>,
+) -> Response {
+    let Some(actor) = app.subject(&headers).map(str::to_owned) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !verify_form(&app, &headers, &form.csrf) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let (mut resource, name) = match resource_from_query(
+        &app,
+        &actor,
+        &ResourceQuery {
+            owner: form.owner,
+            device: form.device,
+            path: form.path,
+        },
+    ) {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
+    let token = match browser_token(&app, &actor, &headers) {
+        Ok(value) => value,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let client = client_key(&token);
+    let spec = ActionSpec {
+        kind: form.kind.clone(),
+        mode: form.mode,
+        group: form.group.map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        }),
+        read_only: (form.kind == "permissions").then_some(form.read_only.as_deref() == Some("yes")),
+        user: form.user,
+        permissions: form.permissions,
+        expires_in: form.expires_in,
+        ..Default::default()
+    };
+    let task_app = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut state = task_app
+            .access
+            .lock()
+            .map_err(|_| "access state unavailable")?;
+        if spec.kind == "unlock"
+            && let Some(locked) = state
+                .store
+                .check(&actor, &client, &resource, Operation::Inspect)
+                .locked
+        {
+            resource = locked;
+        }
+        new_action(&task_app, &mut state, &actor, &client, resource, name, spec)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => {
+            Redirect::to(value["url"].as_str().unwrap_or(browser_page(&app))).into_response()
+        }
+        _ => failure(
+            &app,
+            StatusCode::BAD_REQUEST,
+            "无法创建请求。请检查资源、接收人和权限。",
+        ),
+    }
+}
+
+async fn profile_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(actor) = app.subject(&headers) else {
+        return login(&app, &format!("{}/profile", prefix(&app)));
+    };
+    let visible = app
+        .access
+        .lock()
+        .is_ok_and(|state| state.store.visible(actor));
+    let csrf = match form_csrf(&app, &headers) {
+        Ok(value) => value,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let body = format!(
+        "<h1>用户可见性</h1><p class=\"intro\">公开连接名后，其他人可在 <code>/_users/</code> 看见你的名字。访问资源仍需独立授权。</p><form method=\"post\" action=\"{}/profile\" class=\"access-form\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"visible\" value=\"yes\" {}>公开显示我的连接名</label><button>查看确认</button></form><p><a href=\"{}\">返回挂载资源</a></p>",
+        prefix(&app),
+        escape(&csrf),
+        if visible { "checked" } else { "" },
+        browser_page(&app)
+    );
+    document(&app, "用户可见性", &body)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VisibilityForm {
+    csrf: String,
+    visible: Option<String>,
+}
+
+async fn profile_action(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Form(form): Form<VisibilityForm>,
+) -> Response {
+    let Some(actor) = app.subject(&headers).map(str::to_owned) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !verify_form(&app, &headers, &form.csrf) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let token = match browser_token(&app, &actor, &headers) {
+        Ok(value) => value,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let client = client_key(&token);
+    let (_, name) = match owner(&app, &actor, None) {
+        Ok(value) => value,
+        Err(status) => return status.into_response(),
+    };
+    let task_app = app.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut state = task_app
+            .access
+            .lock()
+            .map_err(|_| "access state unavailable")?;
+        new_action(
+            &task_app,
+            &mut state,
+            &actor,
+            &client,
+            Resource {
+                owner: actor.clone(),
+                device: "default".into(),
+                path: "/".into(),
+            },
+            name,
+            ActionSpec {
+                kind: "visibility".into(),
+                visible: Some(form.visible.as_deref() == Some("yes")),
+                ..Default::default()
+            },
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => {
+            Redirect::to(value["url"].as_str().unwrap_or(browser_page(&app))).into_response()
+        }
+        _ => failure(&app, StatusCode::BAD_REQUEST, "无法创建请求，请稍后重试。"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn state() -> (State, std::path::PathBuf) {
+        let path =
+            std::env::temp_dir().join(format!("meter-access-http-{}", crate::random().unwrap()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (State::open(&File::open(&path).unwrap()).unwrap(), path)
+    }
+
+    fn action(revision: u64) -> Action {
+        Action {
+            requester: "42".into(),
+            approver: "42".into(),
+            client: "a".repeat(64),
+            resource: Resource {
+                owner: "42".into(),
+                device: "light".into(),
+                path: "/docs".into(),
+            },
+            owner_name: "alice".into(),
+            spec: ActionSpec {
+                kind: "confirm".into(),
+                question: Some("Continue?".into()),
+                ..Default::default()
+            },
+            resolved_group: vec![],
+            recipient: None,
+            revision,
+            expires: now() + 600,
+            csrf: "csrf".into(),
+            status: Outcome::Pending,
+        }
+    }
+
+    #[test]
+    fn action_actor_csrf_expiry_and_replay_are_enforced() {
+        let (mut state, path) = state();
+        let id = state.insert(action(0)).unwrap();
+        let input = Submission {
+            csrf: "csrf".into(),
+            decision: "approve".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            complete(&mut state, &id, "7", &input).err(),
+            Some(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            complete(
+                &mut state,
+                &id,
+                "42",
+                &Submission {
+                    csrf: "wrong".into(),
+                    decision: "approve".into(),
+                    ..Default::default()
+                }
+            )
+            .err(),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert!(complete(&mut state, &id, "42", &input).is_ok());
+        assert_eq!(
+            complete(&mut state, &id, "42", &input).err(),
+            Some(StatusCode::CONFLICT)
+        );
+        let mut old = action(0);
+        old.expires = now() - 1;
+        let old = state.insert(old).unwrap();
+        assert_eq!(
+            complete(&mut state, &old, "42", &input).err(),
+            Some(StatusCode::GONE)
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn completed_mutations_keep_their_result_after_replay_and_timeout() {
+        for expired in [false, true] {
+            let (mut state, path) = state();
+            let mut pending = action(0);
+            pending.spec.kind = "visibility".into();
+            pending.spec.visible = Some(true);
+            let id = state.insert(pending).unwrap();
+            let input = Submission {
+                csrf: "csrf".into(),
+                decision: "approve".into(),
+                ..Default::default()
+            };
+            let completed = complete(&mut state, &id, "42", &input).unwrap();
+            let original_result = status_reply(&completed);
+            let revision = state.store.revision();
+            assert_eq!(original_result["status"], "completed");
+            assert_eq!(revision, 1);
+            assert!(state.store.visible("42"));
+            if expired {
+                state.actions.get_mut(&id).unwrap().expires = now() - 1;
+            }
+            for decision in ["approve", "reject"] {
+                let replay = Submission {
+                    csrf: "csrf".into(),
+                    decision: decision.into(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    complete(&mut state, &id, "42", &replay).err(),
+                    Some(StatusCode::CONFLICT)
+                );
+                assert_eq!(state.store.revision(), revision);
+                assert!(state.store.visible("42"));
+                assert_eq!(
+                    status_reply(state.actions.get(&id).unwrap()),
+                    original_result
+                );
+            }
+            drop(state);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_actions_do_not_change_new_policy_and_status_contains_no_secrets() {
+        let (mut state, path) = state();
+        let mut pending = action(0);
+        pending.spec.kind = "set_password".into();
+        let resource = pending.resource.clone();
+        let id = state.insert(pending).unwrap();
+        state.store.set_visibility("42", "42", true, 0).unwrap();
+        let revision = state.store.revision();
+        let input = Submission {
+            csrf: "csrf".into(),
+            decision: "approve".into(),
+            password: Some("never-return-this".into()),
+            repeat_password: Some("never-return-this".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            complete(&mut state, &id, "42", &input).err(),
+            Some(StatusCode::GONE)
+        );
+        assert_eq!(state.store.revision(), revision);
+        assert!(!state.store.view(&resource).locked);
+        assert_eq!(
+            status_reply(state.actions.get(&id).unwrap())["status"],
+            "expired"
+        );
+        let status = status_reply(state.actions.get(&id).unwrap()).to_string();
+        assert!(!status.contains("never-return-this"));
+        assert!(!status.contains("csrf"));
+        assert!(!status.contains("password"));
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn permissions_and_choice_values_are_exact() {
+        assert_eq!(mode("750").unwrap(), 0o750);
+        assert!(mode("1750").is_err());
+        assert!(mode("78").is_err());
+        assert_eq!(permissions("r-x").unwrap(), 5);
+        assert_eq!(permissions("7").unwrap(), 7);
+        assert!(permissions("--r").is_err());
+        assert!(permissions("0").is_err());
+        let (mut state, path) = state();
+        let mut request = action(0);
+        request.spec.kind = "choice".into();
+        request.spec.choices = vec!["A".into(), "B".into()];
+        let id = state.insert(request).unwrap();
+        let selected = complete(
+            &mut state,
+            &id,
+            "42",
+            &Submission {
+                csrf: "csrf".into(),
+                decision: "approve".into(),
+                choice: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(status_reply(&selected)["choice"], "B");
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn read_only_lock_does_not_offer_an_unlock_for_forbidden_operations() {
+        let (mut state, path) = state();
+        let resource = action(0).resource;
+        state
+            .store
+            .update(
+                "42",
+                &resource,
+                PolicyChange {
+                    read_only: Some(true),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        state
+            .store
+            .set_password("42", &resource, "test-password", state.store.revision())
+            .unwrap();
+        let client = "a".repeat(64);
+        for operation in [Operation::Write, Operation::Create, Operation::Call] {
+            let decision = state.store.check("42", &client, &resource, operation);
+            assert!(!decision.allowed);
+            assert_eq!(decision.reason, "read-only mount");
+            assert!(decision.locked.is_some());
+            assert!(unlock_target(&decision, operation).is_none());
+        }
+        let read = state.store.check("42", &client, &resource, Operation::Read);
+        assert_eq!(
+            unlock_target(&read, Operation::Read),
+            Some(resource.clone())
+        );
+        let inspect = state
+            .store
+            .check("42", &client, &resource, Operation::Inspect);
+        assert!(unlock_target(&inspect, Operation::Inspect).is_none());
+        assert!(state.actions.is_empty());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn existing_grants_can_be_revoked_after_recipient_ban_or_deletion() {
+        for deleted in [false, true] {
+            let (mut state, path) = state();
+            let root = File::open(&path).unwrap();
+            let mut directory = crate::accounts::Directory::open(&root, false).unwrap();
+            directory.register("7").unwrap();
+            directory.register_connection("7", "alice").unwrap();
+            let resource = action(0).resource;
+            state
+                .store
+                .grant(
+                    "42",
+                    &resource,
+                    Grant {
+                        subject: "7".into(),
+                        permissions: 5,
+                        expires_at: 0,
+                    },
+                    0,
+                )
+                .unwrap();
+            let mut request = action(state.store.revision());
+            request.spec.kind = "revoke".into();
+            request.spec.user = Some("alice".into());
+            request.recipient = Some("7".into());
+            let id = state.insert(request.clone()).unwrap();
+            if deleted {
+                directory.delete("7").unwrap();
+            } else {
+                directory.ban("7", true).unwrap();
+            }
+            assert!(directory.resolve_name("alice").is_none());
+            let grants = state.store.view(&resource).grants;
+            assert_eq!(
+                revocation_recipient(&directory, &grants, "7"),
+                Some("7".into())
+            );
+            let name = directory.account("7").name();
+            assert_eq!(
+                revocation_recipient(&directory, &grants, &name),
+                Some("7".into())
+            );
+            assert!(revocation_recipient(&directory, &grants, "unrelated").is_none());
+            assert!(recipient_snapshot_valid(&directory, &request));
+            request.spec.kind = "grant".into();
+            assert!(!recipient_snapshot_valid(&directory, &request));
+            assert_eq!(
+                complete(
+                    &mut state,
+                    &id,
+                    "7",
+                    &Submission {
+                        csrf: "csrf".into(),
+                        decision: "approve".into(),
+                        ..Default::default()
+                    }
+                )
+                .err(),
+                Some(StatusCode::NOT_FOUND)
+            );
+            assert_eq!(
+                complete(
+                    &mut state,
+                    &id,
+                    "42",
+                    &Submission {
+                        csrf: "wrong".into(),
+                        decision: "approve".into(),
+                        ..Default::default()
+                    }
+                )
+                .err(),
+                Some(StatusCode::FORBIDDEN)
+            );
+            complete(
+                &mut state,
+                &id,
+                "42",
+                &Submission {
+                    csrf: "csrf".into(),
+                    decision: "approve".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(state.store.view(&resource).grants.is_empty());
+            assert!(
+                complete(
+                    &mut state,
+                    &id,
+                    "42",
+                    &Submission {
+                        csrf: "csrf".into(),
+                        decision: "approve".into(),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+            drop(state);
+            drop(directory);
+            drop(root);
+            std::fs::remove_dir_all(path).unwrap();
+        }
+    }
+}

@@ -38,11 +38,11 @@ pub(super) fn document(title: &str, layout: Layout, body: &str) -> Html<String> 
         Layout::HostedOAuth => ("account", "/ssmcp/oauth/style.css", ""),
     };
     let header = if layout == "mounts" && css == "/ssmcp/oauth/style.css" {
-        r#"<a class="wordmark" href="/ssmcp">LMM API · SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp">返回 SSMCP</a></nav>"#
+        r#"<a class="wordmark" href="/ssmcp">LMM API · SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/docs">文档</a><a href="/ssmcp">返回 SSMCP</a></nav>"#
     } else if css == "/ssmcp/oauth/style.css" {
-        r#"<a class="wordmark" href="/ssmcp">SSMCP</a>"#
+        r#"<a class="wordmark" href="/ssmcp">SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/docs">文档</a></nav>"#
     } else {
-        r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="网站导航"><a href="/guide/zh">使用指南</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>"#
+        r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="网站导航"><a href="/docs">文档</a><a href="/guide/zh">使用指南</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>"#
     };
     Html(format!(
         r#"<!doctype html>

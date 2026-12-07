@@ -1,0 +1,114 @@
+name: Meter site
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install the package's Rust toolchain and musl target
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain=$(python3 - <<'PY'
+          import re, tomllib
+          with open('Cargo.toml', 'rb') as source:
+              version = tomllib.load(source)['package']['rust-version']
+          if not re.fullmatch(r'\d+\.\d+(?:\.\d+)?', version):
+              raise SystemExit('Cargo.toml must declare a numeric rust-version')
+          print(version + '.0' if version.count('.') == 1 else version)
+          PY
+          )
+          rustup toolchain install "$toolchain" --profile minimal --component rustfmt --target x86_64-unknown-linux-musl --no-self-update
+          printf 'RUSTUP_TOOLCHAIN=%s\n' "$toolchain" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes musl-tools
+      - name: Check formatting and test
+        run: |
+          set -euo pipefail
+          bash -n scripts/sync-deploy.sh
+          cargo fmt --all -- --check
+          cargo test --locked --all-targets
+      - name: Build the complete site at the triggering commit
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+          install -Dm755 target/x86_64-unknown-linux-musl/release/meter dist/meter
+          printf '%s\n' "$SOURCE_COMMIT" > dist/REVISION
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        id: artifact
+        with:
+          name: meter-${{ github.sha }}-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [ssmcp, lmm_api]
+    environment: ${{ matrix.environment }}
+    concurrency:
+      group: meter-deploy-${{ matrix.environment }}
+      cancel-in-progress: false
+    steps:
+      - name: Select the current main revision
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')
+          if [[ $current == "$SOURCE_COMMIT" ]]; then
+            printf 'deploy=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'deploy=false\n' >> "$GITHUB_OUTPUT"
+            printf 'Revision %s was superseded; deployment skipped.\n' "$SOURCE_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.current.outputs.deploy == 'true'
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        if: steps.current.outputs.deploy == 'true'
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: dist/
+      - name: Install and check this environment
+        if: steps.current.outputs.deploy == 'true'
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+          DEPLOY_SSH_TARGET: ${{ vars.DEPLOY_SSH_TARGET }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_PATH: ${{ vars.DEPLOY_PATH }}
+          DEPLOY_SERVICE: ${{ vars.DEPLOY_SERVICE }}
+          DEPLOY_HEALTH_URL: ${{ vars.DEPLOY_HEALTH_URL }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: bash scripts/sync-deploy.sh dist "$SOURCE_COMMIT"

@@ -98,3 +98,20 @@ td code { display: block; overflow-wrap: anywhere; }
     .mounts .masthead nav a { display: inline-flex; align-items: center; min-height: 2.75rem; }
     .cell-label { display: inline; margin-inline-end: .4rem; font: .72rem system-ui, sans-serif; }
 }
+
+.entry-heading { display: flex; align-items: center; gap: .65rem; }
+.entry-heading .entry-name { flex: 1; }
+.lock-control { flex: 0 0 auto; color: var(--muted); font: .75rem system-ui, sans-serif; text-decoration: none; padding: .5rem; }
+.lock-control:hover { color: var(--ink); }
+.access-details { display: grid; grid-template-columns: 5rem minmax(0,1fr); gap: .5rem 1rem; margin-block: 2rem; }
+.access-details dt { color: var(--muted); }
+.access-details dd { margin: 0; overflow-wrap: anywhere; }
+.access-form { display: grid; gap: 1rem; max-width: 36rem; margin-block: 1.5rem; }
+.access-form label { display: grid; gap: .5rem; }
+.access-form label:has(input[type="checkbox"]), .access-form label:has(input[type="radio"]) { display: flex; align-items: baseline; gap: .65rem; }
+.access-form input:not([type="checkbox"]):not([type="radio"]), .access-form select { box-sizing: border-box; width: 100%; padding: .75rem; border: 1px solid var(--line); border-radius: .3rem; background: transparent; color: inherit; font: inherit; }
+.access-form button { justify-self: start; padding: .7rem 1.1rem; font: inherit; cursor: pointer; }
+.access-form fieldset { border: 0; padding: 0; display: grid; gap: .8rem; }
+.access-actions { display: flex; flex-wrap: wrap; gap: .8rem; }
+.mounts main > section { margin-block: 2.5rem; }
+.actions { flex-wrap: wrap; }
