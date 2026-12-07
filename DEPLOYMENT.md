@@ -126,3 +126,9 @@ GitHub REST 提交字段、权限与冲突语义见 [Repository contents API](ht
 2. 使用测试文档检查匿名阅读、中文与英文页面、登录后的编辑与新增。每次显式提交后，到 `LIghtJUNction/meter` 的 `main` 分支核对 `docs/<locale>/<slug>.md`、提交 SHA 和说明中的账号，再检查另一站是否能读到更新。
 3. 同一文档打开两个编辑页面；第一份提交后，第二份以旧 SHA 提交应提示冲突并保留草稿。未登录及跨站提交应被拒绝，配置文档目录之外的路径不可提交。
 4. 确认部署和文档写入均未替换生产配置或数据库；文档凭据与缓存未写入 Git 仓库或 Actions 制品。使用测试文档完成验收，避免改动正式内容。
+
+## 配置站点的 SKILLS.md
+
+从 SSMCP 源码安装根目录的 `SKILLS.md` 作为唯一默认内容。Meter 的服务环境变量 `SSMCP_SKILLS_DEFAULT` 指向这份只读文件。网站通过 `/SKILLS.md` 提供当前 Markdown，管理员从 `/account/admin/skills` 编辑。保存后内容持久化到 Meter 的 `state_dir/SKILLS.md`，无需重启。未保存时使用默认内容。
+
+在同站的 `ssmcpd` 服务设置 `SSMCP_SKILLS_FILE`，指向同一个 `state_dir/SKILLS.md` 文件。接收端需要此文件的读取权限以及父目录的遍历权限。商业部署中，MCP 资源树的 `read /SKILLS.md` 每次请求读取该文件。文件尚不存在时，接收端使用随二进制发布的 SSMCP 默认指南。

@@ -13,10 +13,10 @@ ls /_hosts
 read /SKILLS.md
 ```
 
-Use the device name returned by the service. For a device named `light`:
+Replace `DEVICE` with a name returned by the device list.
 
 ```text
-ls /_hosts/light
+ls /_hosts/DEVICE
 ```
 
 Follow the paths and parameter schemas returned by the current tools. `/SKILLS.md` explains resource browsing, file operations, tool calls and connection recovery.

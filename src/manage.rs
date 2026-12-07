@@ -49,7 +49,7 @@ pub(super) fn message(title: &str, text: &str) -> String {
     format!("<section><h2>{title}</h2><p>{text}</p></section>")
 }
 
-fn denied(app: &App, status: StatusCode) -> Response {
+pub(super) fn denied(app: &App, status: StatusCode) -> Response {
     let message = if status == StatusCode::UNAUTHORIZED {
         format!(
             r#"请先<a href="{}">用 GitHub 登录</a>。"#,
@@ -191,8 +191,14 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let announcement = escape(directory.announcement());
+    let skills = if crate::skills::enabled() {
+        r#"<p><a href="/account/admin/skills">编辑 SKILLS.md</a></p>"#
+    } else {
+        ""
+    };
     let mut html = format!(
         r#"<h1>用户管理</h1>
+        {skills}
         <h2>服务器公告</h2><form method="post" action="/account/admin/announcement"><label>公告<br><textarea name="text" rows="5" cols="45" maxlength="2048">{announcement}</textarea></label><br><button>发布公告</button></form>
         <h2>账号</h2><div class="table-scroll"><table><thead><tr><th>用户名</th><th>GitHub ID</th><th>状态</th><th>本月剩余额度</th><th>操作</th></tr></thead><tbody>"#
     );

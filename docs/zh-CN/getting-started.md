@@ -13,10 +13,10 @@ ls /_hosts
 read /SKILLS.md
 ```
 
-使用返回的设备名称查看挂载。例如，设备名为 `light` 时：
+把 `DEVICE` 替换成设备列表返回的名称。
 
 ```text
-ls /_hosts/light
+ls /_hosts/DEVICE
 ```
 
 以当前工具返回的路径和参数为准。`/SKILLS.md` 提供资源浏览、文件操作、工具调用和恢复连接的使用说明。

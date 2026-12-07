@@ -13,6 +13,7 @@ mod oauth;
 mod oidc;
 mod portal;
 mod site;
+mod skills;
 mod traffic;
 mod user_policy;
 mod username;
@@ -932,6 +933,7 @@ fn router(app: Arc<App>) -> Router {
     let router = Router::new()
         .merge(home::routes())
         .merge(docs::routes())
+        .merge(skills::routes())
         .merge(access::routes(&app))
         .route("/site.css", get(site::stylesheet))
         .route("/account", get(account))
