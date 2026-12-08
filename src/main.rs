@@ -17,6 +17,7 @@ mod skills;
 mod traffic;
 mod user_policy;
 mod username;
+mod wag;
 
 use std::{
     collections::BTreeSet,
@@ -96,6 +97,7 @@ struct Config {
     #[serde(default)]
     oauth_issuer_path: String,
     legacy_mcp_clients_file: Option<PathBuf>,
+    wag_file: Option<PathBuf>,
     #[serde(default)]
     commerce: CommerceConfig,
     lmm_wallet: Option<core_wallet::Config>,
@@ -126,6 +128,7 @@ struct App {
     github: oauth::Github,
     publisher_frontend: Option<PublisherFrontend>,
     protocol: mcp_oauth::Flow,
+    wag: wag::Service,
     mounts_client: reqwest::Client,
     sessions: Credentials,
     receiver: Credentials,
@@ -271,6 +274,12 @@ impl App {
             settings.legacy_mcp_clients_file.as_deref(),
             &settings.public_url,
         )?;
+        let wag = wag::Service::open(
+            settings.wag_file.as_deref(),
+            &state_dir,
+            &settings.public_url,
+            &format!("{}{}", settings.public_url, settings.oauth_issuer_path),
+        )?;
         let sessions = Credentials::load(&settings.session_key_env)?;
         let receiver = Credentials::load(&settings.receiver_key_env)?;
         let key = token(&settings.metering_key_env)?;
@@ -303,6 +312,7 @@ impl App {
             github,
             publisher_frontend,
             protocol,
+            wag,
             mounts_client: mounts::client()?,
             sessions,
             receiver,
@@ -331,6 +341,11 @@ impl App {
                 .strip_prefix("github-")?
         };
         self.allowed(subject).then_some(subject)
+    }
+
+    fn workload(&self, headers: &HeaderMap) -> Option<wag::Authorization> {
+        let token = mcp_oauth::bearer_value(headers)?;
+        self.wag.authorize(token, &self.receiver)
     }
 
     fn allowed(&self, subject: &str) -> bool {
@@ -801,11 +816,17 @@ async fn reserve(
     if !app.verify_meter(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(subject) =
-        mcp_oauth::meter_subject(&app.receiver, &headers).filter(|s| app.allowed(s))
-    else {
+    let workload = app.workload(&headers);
+    let subject = workload
+        .as_ref()
+        .map(|grant| grant.owner.as_str())
+        .or_else(|| mcp_oauth::meter_subject(&app.receiver, &headers));
+    let Some(subject) = subject.filter(|subject| app.allowed(subject)) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if workload.is_some() && usage.username.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if let Some(username) = &usage.username {
         if usage.bytes != 0 {
             return StatusCode::BAD_REQUEST.into_response();
@@ -846,7 +867,14 @@ async fn reserve(
             .into_response();
     }
     if usage.bytes == 0 {
-        return StatusCode::NO_CONTENT.into_response();
+        return match workload {
+            Some(grant) => (
+                StatusCode::NO_CONTENT,
+                [("x-ssmcp-workload-client", grant.session)],
+            )
+                .into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        };
     }
     if usage.bytes > 4 * 1024 * 1024 {
         return StatusCode::BAD_REQUEST.into_response();

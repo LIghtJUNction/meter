@@ -1,0 +1,53 @@
+# Example only: .test domains, account 42, tenant/workspace values, and device
+# names below are fixtures. Replace them with your verified deployment values.
+# This registration is disabled until an administrator completes the setup.
+# Install this file as a regular, single-link file owned by the Meter service
+# user with mode 0600; set the absolute path in Meter's top-level wag_file.
+
+[[providers]]
+id = "example-docs-workspace"
+issuer = "https://identity.example.test/agents"
+# Existing Meter account subject, NOT a display name or an incoming JWT claim.
+# 42 is an example fixture account, not an instruction to use this account.
+owner = "42"
+resources = ["https://mcp.example.test/mcp"]
+
+# Configure exactly one trusted key source. No JWT-supplied key URL is used.
+jwks_uri = "https://identity.example.test/agents/jwks.json"
+# To use a local PUBLIC JWK Set instead, remove jwks_uri and uncomment:
+# jwks_file = "/etc/meter/trusted-workload-jwks.json"
+
+allowed_algorithms = ["ES256"]
+# RS256 is also supported when explicitly allowed for the trusted issuer.
+disabled = true
+denied_subjects = []
+max_assertion_lifetime_seconds = 600
+access_token_lifetime_seconds = 300
+# Access-token lifetime is capped at the assertion's remaining lifetime.
+# For a verified Claude Managed Agents issuer, its current assertion lifetime
+# is at most 45 seconds. This example is a generic WAG provider, not Claude Tag.
+
+# Optional: require the AS-side account identifier in every signed assertion.
+# This is separate from the issuer-side tenant claim below.
+# aud_tenant = "example-local-account"
+
+# Every configured claim must be present and equal this exact string.
+# Use only documented claims actually issued by your trusted provider.
+# Shared issuers need a tenant discriminator. Additional workspace matching
+# narrows which workloads receive this registration's local permissions.
+[providers.required_claims]
+tenant = "example-tenant"
+workspace = "example-workspace"
+
+[[providers.permissions]]
+# The exact named publisher belonging to owner. No device wildcard.
+device = "docs-host"
+# Publisher-local virtual path, not /_hosts/docs-host/docs/reference.
+# This grant covers the path and its descendants at segment boundaries.
+path = "/docs/reference"
+operations = ["list", "inspect", "traverse", "read"]
+
+# Further grants use another [[providers.permissions]] table.
+# Supported operations: list, inspect, traverse, read, write, create, call.
+# A call grant to a general shell/MCP endpoint authorizes that endpoint's
+# capabilities; it does not constrain the semantics of commands or tool args.

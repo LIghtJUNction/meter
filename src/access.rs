@@ -625,6 +625,21 @@ async fn internal(
     if !app.verify_meter(&headers) || headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if mcp_oauth_bearer_is_workload(&headers) {
+        let Some(grant) = app
+            .workload(&headers)
+            .filter(|grant| app.allowed(&grant.owner))
+        else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        return match tokio::task::spawn_blocking(move || process_workload(&app, &grant, query))
+            .await
+        {
+            Ok(Ok(value)) => Json(value).into_response(),
+            Ok(Err(status)) => status.into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
     let subject = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -649,6 +664,119 @@ async fn internal(
         Ok(Err(status)) => status.into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+fn mcp_oauth_bearer_is_workload(headers: &HeaderMap) -> bool {
+    crate::mcp_oauth::bearer_value(headers).is_some_and(crate::wag::Service::is_token)
+}
+
+fn process_workload(
+    app: &App,
+    grant: &crate::wag::Authorization,
+    query: AccessRequest,
+) -> std::result::Result<Value, StatusCode> {
+    let (owner, name) = owner(app, &grant.owner, query.owner.as_deref())?;
+    if owner != grant.owner {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let client = query
+        .client
+        .as_deref()
+        .filter(|value| valid_client(value))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if query.op == "resolve" {
+        return Ok(json!({"owner_key":receiver_key(&owner),"name":name,"is_owner":false}));
+    }
+    if query.op == "users" {
+        return Ok(json!({"path":"/_users","entries":[{
+            "name":name,"path":format!("/_users/{name}"),"kind":"directory","resourceType":"meta"
+        }]}));
+    }
+    // Workload credentials cannot approve changes, manage sharing or inspect human actions.
+    if !matches!(query.op.as_str(), "check" | "decorate") {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let resource = Resource {
+        owner: owner.clone(),
+        device: query.device.unwrap_or_else(|| "default".into()),
+        path: query.path.unwrap_or_else(|| "/".into()),
+    };
+    let state = app
+        .access
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if query.op == "decorate" {
+        if query.entries.len() > 4096 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut entries = Vec::new();
+        for mut entry in query.entries {
+            let Some(child) = entry["name"].as_str().filter(|name| {
+                !name.is_empty()
+                    && !matches!(*name, "." | "..")
+                    && !name.contains('/')
+                    && !name.contains('\\')
+                    && !name.chars().any(char::is_control)
+            }) else {
+                continue;
+            };
+            let target = if entry["path"] == resource.path && entry["kind"] == "file" {
+                resource.clone()
+            } else {
+                Resource {
+                    path: format!("{}/{}", resource.path.trim_end_matches('/'), child),
+                    ..resource.clone()
+                }
+            };
+            if (child.starts_with('_') && resource.path == "/")
+                || !grant.allows(&target.device, &target.path, "inspect")
+            {
+                continue;
+            }
+            let decision = state
+                .store
+                .check(&owner, client, &target, Operation::Inspect);
+            if !decision.allowed {
+                continue;
+            }
+            entry["locked"] = json!(decision.locked.is_some());
+            entry["mode"] = json!(format!("{:03o}", decision.mode));
+            entry["read_only"] = json!(
+                decision.read_only
+                    || entry["readOnly"] == true
+                    || entry["permissions"] == "read-only"
+                    || (!grant.allows(&target.device, &target.path, "write")
+                        && !grant.allows(&target.device, &target.path, "call"))
+            );
+            entry["can_manage"] = json!(false);
+            if let Some(object) = entry.as_object_mut() {
+                object.remove("access_url");
+            }
+            entries.push(entry);
+        }
+        return Ok(json!({"entries":entries}));
+    }
+    let permission_name = query.permission.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
+    let permission = operation(permission_name).ok_or(StatusCode::BAD_REQUEST)?;
+    let decision = state.store.check(&owner, client, &resource, permission);
+    let allowed =
+        decision.allowed && grant.allows(&resource.device, &resource.path, permission_name);
+    let reason = if !grant.allows(&resource.device, &resource.path, permission_name) {
+        "outside workload permissions"
+    } else {
+        decision.reason.as_str()
+    };
+    eprintln!(
+        "{}",
+        json!({"event":"wag.access","registration":grant.registration,
+        "issuer":grant.issuer,"subject":grant.subject,"principal":grant.principal,
+        "device":resource.device,"path":resource.path,"operation":permission_name,"allowed":allowed,"authorization_context":client})
+    );
+    Ok(
+        json!({"allowed":allowed,"locked":decision.locked.is_some(),"reason":reason,
+        "mode":format!("{:03o}",decision.mode),"read_only":decision.read_only,
+        "owner_key":receiver_key(&owner),"name":name,"is_owner":false}),
+    )
 }
 
 fn unlock_target(decision: &store::Decision, permission: Operation) -> Option<Resource> {

@@ -44,6 +44,12 @@ unchanged in the callback. This accommodates Gemini's longer account-linking
 state while retaining the 8192-byte authorization-query limit and rejecting
 control characters.
 
+### Workload Authorization Grant
+
+Meter can exchange a WAG -02 signed workload assertion through the existing token endpoint without registering every agent as an OAuth client. Configure the optional top-level `wag_file` using [wag.example.toml](wag.example.toml). The trust file binds a preconfigured issuer and JWKS source, required tenant claims, an existing resource owner, exact resource URLs, and device/path/operation permissions. These grants intersect the resource ACL and never confer publisher or human administration rights.
+
+Use an updated SSMCP receiver with Meter enabled. Workload grants have separate identity and session binding, persistent assertion replay protection, and live policy checks for subsequent requests. No refresh token is issued. See the [WAG deployment and validation guide](https://github.com/LIghtJUNction/ssmcp/blob/main/docs/workload-authorization.md) for the accepted draft profile, trusted keys, token renewal, revocation and file-transfer behavior.
+
 ### Share an existing GitHub callback
 
 Set `oauth.github.redirect_uri` to the HTTPS callback registered in GitHub on the configured `public_url`. Meter mounts the callback at the path in that URL. The sign-in path defaults to `/oauth/github`. Set `oauth.github.login_path` to a distinct path when the callback already uses that address.

@@ -12,6 +12,9 @@ banned_github_ids = []
 
 # Set to "/ssmcp" when the same host runs a separate root issuer.
 # oauth_issuer_path = "/ssmcp"
+# Optional WAG trust and policy file; must be absolute, service-owned and mode 0600.
+# See wag.example.toml and the workload authorization guide.
+# wag_file = "/etc/meter/wag.toml"
 # Optional read-only registry from a previous OAuth server for this exact issuer.
 # legacy_mcp_clients_file = "/var/lib/meter/legacy-oauth-clients.toml"
 

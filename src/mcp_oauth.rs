@@ -216,6 +216,8 @@ struct Code {
 #[derive(Deserialize)]
 struct Exchange {
     grant_type: String,
+    assertion: Option<String>,
+    scope: Option<String>,
     client_id: Option<String>,
     client_secret: Option<String>,
     code: Option<String>,
@@ -1095,6 +1097,52 @@ async fn exchange(
     let Ok(Form(input)) = input else {
         return failure("invalid_request");
     };
+    if input.grant_type == crate::wag::GRANT_TYPE {
+        if headers.contains_key(header::AUTHORIZATION)
+            || input.client_secret.is_some()
+            || input.code.is_some()
+            || input.refresh_token.is_some()
+        {
+            return failure("invalid_request");
+        }
+        let Some(assertion) = input.assertion.as_deref() else {
+            return failure("invalid_grant");
+        };
+        return match app
+            .wag
+            .exchange(
+                assertion,
+                input.resource.as_deref(),
+                input.scope.as_deref(),
+                &app.receiver,
+            )
+            .await
+        {
+            Ok(value) => {
+                let permitted = value["access_token"]
+                    .as_str()
+                    .and_then(|token| app.wag.authorize(token, &app.receiver))
+                    .is_some_and(|grant| app.allowed(&grant.owner));
+                if !permitted {
+                    return failure("invalid_grant");
+                }
+                (
+                    [
+                        (header::PRAGMA, "no-cache"),
+                        (header::CACHE_CONTROL, "no-store"),
+                    ],
+                    Json(value),
+                )
+                    .into_response()
+            }
+            Err("temporarily_unavailable") => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error":"temporarily_unavailable"})),
+            )
+                .into_response(),
+            Err(code) => failure(code),
+        };
+    }
     let credentials = match client_credentials(&headers, &input) {
         Ok(credentials) => credentials,
         Err("invalid_request") => return failure("invalid_request"),
@@ -1216,13 +1264,29 @@ fn authorization_metadata(
     }))
 }
 
+fn advertise_wag(app: &App, document: &mut Value) {
+    let issuer = format!(
+        "{}{}",
+        app.settings.public_url, app.settings.oauth_issuer_path
+    );
+    if app.wag.enabled() && document["issuer"] == issuer {
+        document["grant_types_supported"]
+            .as_array_mut()
+            .expect("metadata grants")
+            .push(json!(crate::wag::GRANT_TYPE));
+        document["authorization_grant_profiles_supported"] = json!([crate::wag::PROFILE]);
+    }
+}
+
 async fn metadata(State(app): State<Arc<App>>) -> Json<Value> {
-    authorization_metadata(
+    let Json(mut document) = authorization_metadata(
         &app.settings.public_url,
         &app.settings.oauth_issuer_path,
         "/oauth",
         &["mcp", "publish"],
-    )
+    );
+    advertise_wag(&app, &mut document);
+    Json(document)
 }
 
 async fn publisher_metadata(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -1234,7 +1298,10 @@ async fn publisher_metadata(State(app): State<Arc<App>>, headers: HeaderMap) -> 
     } else {
         &["publish"]
     };
-    authorization_metadata(&frontend.origin, "/ssmcp", "/ssmcp/oauth", scopes).into_response()
+    let Json(mut document) =
+        authorization_metadata(&frontend.origin, "/ssmcp", "/ssmcp/oauth", scopes);
+    advertise_wag(&app, &mut document);
+    Json(document).into_response()
 }
 
 async fn resource(
@@ -1277,6 +1344,12 @@ async fn resource(
         document["ssmcp_connection_name"] = json!({"status":status,"reason":reason});
     }
     Json(document).into_response()
+}
+
+pub(super) fn bearer_value(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (scheme, token) = values.next()?.to_str().ok()?.split_once(' ')?;
+    (values.next().is_none() && scheme.eq_ignore_ascii_case("Bearer")).then_some(token)
 }
 
 pub(super) fn meter_subject<'a>(
