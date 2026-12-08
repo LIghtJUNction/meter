@@ -326,13 +326,12 @@ async fn load(
         .await?;
         let mut value = rpc_result(response, 2).await?;
         if value["isError"] == true {
-            if value["structuredContent"]["status"] == "human_action_required" {
-                if let Some(url) = value["structuredContent"]["url"]
+            if value["structuredContent"]["status"] == "human_action_required"
+                && let Some(url) = value["structuredContent"]["url"]
                     .as_str()
                     .filter(|url| human_action_url(endpoint, url))
-                {
-                    return Err(BrowseError::HumanAction(url.to_owned()));
-                }
+            {
+                return Err(BrowseError::HumanAction(url.to_owned()));
             }
             if matches!(
                 value["structuredContent"]["status"].as_str(),

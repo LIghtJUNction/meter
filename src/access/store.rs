@@ -901,10 +901,10 @@ fn validate_policy(resource: &Resource, policy: &Policy, revision: u64) -> crate
             return Err(invalid("invalid or duplicate access grant"));
         }
     }
-    if let Some(password) = &policy.password {
-        if password.iterations != PASSWORD_ITERATIONS {
-            return Err(invalid("unsupported password derivation parameters"));
-        }
+    if let Some(password) = &policy.password
+        && password.iterations != PASSWORD_ITERATIONS
+    {
+        return Err(invalid("unsupported password derivation parameters"));
     }
     Ok(())
 }
