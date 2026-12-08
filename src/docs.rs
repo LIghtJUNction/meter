@@ -12,6 +12,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::get,
 };
+use math_core::{LatexToMathML, MathCoreConfig, MathDisplay, MaxExpansions};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -895,11 +896,145 @@ fn safe_url(value: &str, image: bool) -> bool {
     }
 }
 
+fn safe_mathml(markup: &str) -> bool {
+    if markup.len() > 64 * 1024 || markup.contains("<!") || markup.contains("<?") {
+        return false;
+    }
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: false,
+        nodes_limit: 4096,
+        entity_resolver: None,
+    };
+    let Ok(document) = roxmltree::Document::parse_with_options(markup, options) else {
+        return false;
+    };
+    if document.root_element().tag_name().name() != "math" {
+        return false;
+    }
+    document.descendants().all(|node| {
+        if node.is_root() || node.is_text() {
+            return true;
+        }
+        let tag = node.tag_name();
+        node.is_element()
+            && tag
+                .namespace()
+                .is_none_or(|ns| ns == "http://www.w3.org/1998/Math/MathML")
+            && [
+                "math",
+                "mrow",
+                "mi",
+                "mn",
+                "mo",
+                "mtext",
+                "ms",
+                "mspace",
+                "msup",
+                "msub",
+                "msubsup",
+                "munder",
+                "mover",
+                "munderover",
+                "mfrac",
+                "msqrt",
+                "mroot",
+                "mtable",
+                "mtr",
+                "mtd",
+                "mstyle",
+                "mpadded",
+                "mphantom",
+                "menclose",
+            ]
+            .contains(&tag.name())
+            && node.attributes().all(|attribute| {
+                attribute.namespace().is_none()
+                    && [
+                        "display",
+                        "mathvariant",
+                        "displaystyle",
+                        "scriptlevel",
+                        "lspace",
+                        "rspace",
+                        "stretchy",
+                        "fence",
+                        "separator",
+                        "accent",
+                        "accentunder",
+                        "movablelimits",
+                        "symmetric",
+                        "maxsize",
+                        "minsize",
+                        "largeop",
+                        "form",
+                        "width",
+                        "height",
+                        "depth",
+                        "rowspan",
+                        "columnspan",
+                        "align",
+                        "columnalign",
+                        "rowalign",
+                        "rowspacing",
+                        "columnspacing",
+                        "columnwidth",
+                        "notation",
+                        "voffset",
+                        "linethickness",
+                        "bevelled",
+                    ]
+                    .contains(&attribute.name())
+            })
+    })
+}
+
+fn render_math(converter: &LatexToMathML, source: &str, display: MathDisplay) -> String {
+    let (class, delimiter) = match display {
+        MathDisplay::Inline => ("math-inline", "$"),
+        MathDisplay::Block => ("math-display", "$$"),
+    };
+    // Bound recursive parsing before accepting any output as HTML.
+    if source.len() <= 8 * 1024
+        && source
+            .chars()
+            .filter(|ch| !ch.is_ascii_alphanumeric() && !ch.is_whitespace())
+            .count()
+            <= 128
+        && let Ok(rendered) = converter.convert_with_local_state(source, display)
+    {
+        let mathml = rendered
+            .mathml
+            .replace("&ApplyFunction;", "&#x2061;")
+            .replace("&InvisibleTimes;", "&#x2062;");
+        if safe_mathml(&mathml) {
+            return format!("<span class=\"{class}\">{mathml}</span>");
+        }
+    }
+    format!(
+        "<code class=\"{class} math-error\">{delimiter}{}{delimiter}</code>",
+        escape(source),
+    )
+}
+
 fn render_markdown(markdown: &str) -> String {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH;
+    let config = MathCoreConfig {
+        max_expansions: MaxExpansions(0),
+        ..MathCoreConfig::default()
+    };
+    let math = LatexToMathML::new(config, vec![])
+        .expect("the default math configuration has no custom commands");
     let events = Parser::new_ext(markdown, options).map(|event| match event {
         Event::Html(raw) | Event::InlineHtml(raw) => Event::Text(raw),
+        Event::InlineMath(source) => {
+            Event::InlineHtml(render_math(&math, &source, MathDisplay::Inline).into())
+        }
+        Event::DisplayMath(source) => {
+            Event::Html(render_math(&math, &source, MathDisplay::Block).into())
+        }
         Event::Start(Tag::Link {
             link_type,
             dest_url,
@@ -1020,6 +1155,123 @@ mod tests {
         }
         assert!(safe_url("https://example.com/docs", true));
         assert!(safe_url("getting-started.md#install", false));
+    }
+
+    #[test]
+    fn markdown_renders_inline_and_display_formulas_as_mathml() {
+        let html = render_markdown(
+            r"Inline: $E = mc^2$
+
+Display: $$ \sum_{i=1}^{n} i = \frac{n(n+1)}{2} $$
+",
+        );
+        assert_eq!(html.matches("<math").count(), 2, "{html}");
+        for expected in [
+            "class=\"math-inline\"",
+            "class=\"math-display\"",
+            "display=\"block\"",
+            "<msup>",
+            "<munderover>",
+            "<mfrac>",
+        ] {
+            assert!(html.contains(expected), "missing {expected}: {html}");
+        }
+        assert!(!html.contains("$E"));
+        assert!(!html.contains("\\frac"));
+    }
+
+    #[test]
+    fn markdown_preserves_code_and_escaped_dollar_signs() {
+        let html = render_markdown(
+            r"Prices: \$5 and \$10.
+
+`$E = mc^2$`
+
+```tex
+$$ \frac{1}{2} $$
+```
+",
+        );
+        assert!(!html.contains("<math"), "{html}");
+        assert!(html.contains("Prices: $5 and $10."));
+        assert!(html.contains("<code>$E = mc^2$</code>"));
+        assert!(html.contains("$$ \\frac{1}{2} $$"));
+    }
+
+    #[test]
+    fn markdown_keeps_invalid_formulas_readable_and_escaped() {
+        let html = render_markdown(r"Before $\frac{1}$ after.");
+        assert!(html.contains("math-error"), "{html}");
+        assert!(html.contains("$\\frac{1}$"), "{html}");
+        assert!(html.contains("Before ") && html.contains(" after."));
+        let escaped = render_markdown("$$\n\\frac{1}{<img src=x onerror=alert(1)>\n$$");
+        assert!(escaped.contains("&lt;img"), "{escaped}");
+        assert!(!escaped.contains("<img"));
+    }
+
+    #[test]
+    fn markdown_math_does_not_introduce_active_html() {
+        let html = render_markdown(
+            r"$\text{<script>alert(1)</script>}$
+
+$\href{javascript:alert(1)}{<img src=x onerror=alert(1)>}$
+
+$\operatorname{<img src='x' onerror='alert(1)'/>}$
+
+$$
+\sqrt\operatorname{<script>probe</script>}
+$$
+",
+        );
+        assert!(html.contains("&lt;script&gt;"), "{html}");
+        assert!(html.contains("math-error"), "{html}");
+        for active in ["<script", "<img", "href=\"javascript:", "<a "] {
+            assert!(!html.contains(active), "{active}: {html}");
+        }
+    }
+
+    #[test]
+    fn markdown_math_renders_functions_without_html_entity_resolution() {
+        let html = render_markdown(r"$\sin x + \log x$ and $\sqrt{x} < 2$");
+        assert_eq!(html.matches("<math").count(), 2, "{html}");
+        assert!(!html.contains("math-error"), "{html}");
+        assert!(html.contains("&#x2061;"), "{html}");
+    }
+
+    #[test]
+    fn mathml_accepts_only_passive_math_elements() {
+        assert!(safe_mathml(
+            "<math><mfrac><mn>1</mn><mn>2</mn></mfrac></math>"
+        ));
+        for markup in [
+            "<math><mtext><script>alert(1)</script></mtext></math>",
+            "<math><mi onclick='alert(1)'>x</mi></math>",
+            "<math><mi style='position:fixed'>x</mi></math>",
+            "<math><mi href='javascript:alert(1)'>x</mi></math>",
+            "<math><mi xmlns='http://www.w3.org/1999/xhtml'>x</mi></math>",
+            "<math><annotation-xml encoding='text/html'><img/></annotation-xml></math>",
+            "<!DOCTYPE math [<!ENTITY x 'bad'>]><math><mi>&x;</mi></math>",
+            "<?test bad?><math><mi>x</mi></math>",
+        ] {
+            assert!(!safe_mathml(markup), "{markup}");
+        }
+    }
+
+    #[test]
+    fn markdown_math_bounds_recursive_input_and_disables_macros() {
+        let nested = format!("${}x$", "\\sqrt ".repeat(129));
+        let oversized = format!("${}$", "x".repeat(8193));
+        let parentheses = format!("${}x{}$", "(".repeat(129), ")".repeat(129));
+        for source in [
+            nested.as_str(),
+            oversized.as_str(),
+            parentheses.as_str(),
+            r"$\def\a{x}\a$",
+        ] {
+            let html = render_markdown(source);
+            assert!(html.contains("math-error"), "{html}");
+            assert!(!html.contains("<math"));
+        }
     }
 
     #[test]

@@ -171,3 +171,18 @@ summary { cursor: pointer; }
 .documentation .docs-list li { margin-block: 1rem; }
 .documentation textarea { font-family: var(--mono); line-height: 1.6; }
 .documentation [role="alert"] { padding-block: 1rem; }
+.documentation .math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+.documentation .math-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  padding-block: .75rem;
+}
+.documentation math { font-family: math; }
+.documentation .math-error { white-space: pre-wrap; overflow-wrap: anywhere; }
