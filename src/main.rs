@@ -573,9 +573,18 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Response {
     let callback = req.uri().path() == app.github.callback_path();
     let resume = callback && app.protocol.pending_browser(req.headers());
+    let device_resume = callback
+        && app
+            .protocol
+            .pending_device(req.headers(), &app.settings.public_url);
     let login_headers = req.headers().clone();
     let mut response = app.github.route(&app.sessions, req).await;
-    if resume && response.status() == StatusCode::SEE_OTHER {
+    if device_resume && response.status() == StatusCode::SEE_OTHER {
+        response.headers_mut().insert(
+            header::LOCATION,
+            axum::http::HeaderValue::from_static("/oauth/device"),
+        );
+    } else if resume && response.status() == StatusCode::SEE_OTHER {
         response.headers_mut().insert(
             header::LOCATION,
             axum::http::HeaderValue::from_static("/oauth/consent"),

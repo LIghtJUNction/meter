@@ -22,11 +22,21 @@ The `[docs]` configuration selects the repository, branch and content directory.
 
 The `main` workflow tests and builds the complete site, then deploys through the `ssmcp` and `lmm_api` Environments. CI deployment keys are separate from the website's documentation keys. Configure the environments and verify the server paths before enabling deployment. See [DEPLOYMENT.md](DEPLOYMENT.md) and [deploy/docs.example.toml](deploy/docs.example.toml) for both backends, the shared `LIghtJUNction/meter` / `main` / `docs` layout, and acceptance steps.
 
+## Device-code login
+
+Updated SSMCP publishers use the advertised RFC 8628 device authorization endpoint. A new device displays a short code; a browser already signed in to this instance confirms it and the device receives separate, rotating credentials. No local callback listener is needed. Use `ssmcp --device-code user@host` to require this flow, or `ssmcp --browser user@host` for the existing browser callback.
+
+Standalone routes are `POST /oauth/device/code`, `GET/POST /oauth/device` and the existing `POST /oauth/token`. Hosted account routes use `/ssmcp/oauth/`. Forward the corresponding prefix to the same Meter process. Device-only registrations request `urn:ietf:params:oauth:grant-type:device_code`, `refresh_token`, an empty callback list and explicit public client authentication.
+
+Approval requires the existing account session, a host-only browser nonce and a same-origin POST. The requested client, publishing resource and deployment remain fixed. The hosted entry also verifies the account handle. Anonymous code lookup limits are separate from each signed-in account's limit. Pending requests expire after ten minutes and are cleared by a process restart; saved refresh grants retain their existing persistence and rotation.
+
+Run `python3 tests/device_login.py --meter /path/to/meter --ssmcp /path/to/ssmcp` after building both projects. It uses isolated state, synthetic accounts and a local TLS provider to test standalone approval, hosted OIDC continuation, reuse of an existing browser session, rejected cross-account approval, single-use exchange, refresh rotation and real publisher reconnection. Protocol: [RFC 8628](https://www.rfc-editor.org/rfc/rfc8628).
+
 ## OAuth connections
 
-Set `[meter].public_url` on the receiving daemon to match Meter’s `public_url`. On the device publishing local services, run `ssmcp login <alias-or-user@host>`. A remote MCP client discovers OAuth when it connects to `/mcp` or a specific mount. Both flows use the same GitHub account and issue separate credentials for their requested endpoints. Keep the Meter state directory writable so it can persist rotating refresh grants.
+Set `[meter].public_url` on the receiving daemon to match Meter’s `public_url`. On the device publishing local services, run `ssmcp <alias-or-user@host>`. A remote MCP client discovers OAuth when it connects to `/mcp` or a specific mount. Both flows use the same GitHub account and issue separate credentials for their requested endpoints. Keep the Meter state directory writable so it can persist rotating refresh grants.
 
-Dynamic client registration accepts up to eight exact callback URLs and supports
+Dynamic client registration accepts up to eight exact callback URLs (or none for device-only clients) and supports
 `none`, `client_secret_basic`, and `client_secret_post`. New requests that omit
 `token_endpoint_auth_method` use Basic authentication, as specified by
 [RFC 7591](https://www.rfc-editor.org/rfc/rfc7591#section-2).

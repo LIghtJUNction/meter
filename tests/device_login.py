@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Real device authorization with isolated Meter state, synthetic accounts and TLS."""
+import argparse
+import base64
+import concurrent.futures
+import contextlib
+import hashlib
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlencode, urlsplit
+
+sys.dont_write_bytecode = True
+
+from mount_browser import Meter, Provider, account_key, run, signed_cookie
+
+GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+
+
+def request(site, path, *, fields=None, document=None, cookie=None, origin=None):
+    connection = http.client.HTTPConnection("127.0.0.1", site.port, timeout=12)
+    headers = {"Host": urlsplit(site.origin).netloc}
+    if cookie:
+        headers["Cookie"] = cookie
+    if origin is not None:
+        headers["Origin"] = origin
+    body = None
+    if document is not None:
+        body = json.dumps(document)
+        headers["Content-Type"] = "application/json"
+    elif fields is not None:
+        body = urlencode(fields)
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    try:
+        connection.request("POST" if body is not None else "GET", path, body, headers)
+        response = connection.getresponse()
+        return response.status, response.headers, response.read().decode()
+    finally:
+        connection.close()
+
+
+def register(site, prefix, name="Device integration"):
+    status, _, body = request(site, prefix + "/register", document={
+        "client_name": name, "redirect_uris": [], "token_endpoint_auth_method": "none",
+        "grant_types": [GRANT, "refresh_token"], "response_types": [],
+    })
+    assert status == 201, (status, body)
+    result = json.loads(body)
+    assert result["redirect_uris"] == [] and result["response_types"] == []
+    return result["client_id"]
+
+
+def start(site, prefix, client, name="fixture-user"):
+    status, headers, body = request(site, prefix + "/device/code", fields={
+        "client_id": client, "scope": "publish", "resource": site.origin + "/tunnel/" + name,
+        "device_name": '<new device & "test">',
+    })
+    assert status == 200, (status, body)
+    result = json.loads(body)
+    assert "no-store" in headers["Cache-Control"]
+    assert result["verification_uri"] == site.origin + prefix + "/device"
+    assert result["expires_in"] == 600 and result["interval"] == 5
+    assert re.fullmatch(r"[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}", result["user_code"])
+    assert result["device_code"] != result["user_code"]
+    return result
+
+
+def begin_browser(site, prefix, grant, session=None):
+    status, headers, _ = request(site, prefix + "/device?" + urlencode({"user_code": grant["user_code"].lower()}), cookie=session)
+    assert status == 303 and headers["Location"] == prefix + "/device"
+    cookie = headers["Set-Cookie"].split(";", 1)[0]
+    assert "Secure" in headers["Set-Cookie"] and "HttpOnly" in headers["Set-Cookie"]
+    return (session + "; " if session else "") + cookie
+
+
+def form(site, prefix, cookies):
+    status, headers, body = request(site, prefix + "/device", cookie=cookies)
+    assert status == 200, (status, body)
+    assert "device_code" not in body
+    assert '&lt;new device &amp; &quot;test&quot;&gt;' in body
+    assert headers["Referrer-Policy"] == "no-referrer"
+    return re.search(r'name=flow value="([^"]+)"', body)[1]
+
+
+def decision(site, prefix, cookies, flow, value="approve", *, origin=None):
+    return request(site, prefix + "/device", fields={"flow": flow, "decision": value},
+                   cookie=cookies, origin=site.origin if origin is None else origin)
+
+
+def token(site, prefix, client, grant, **extra):
+    fields = {"grant_type": GRANT, "client_id": client, "device_code": grant["device_code"]}
+    fields.update(extra)
+    status, headers, body = request(site, prefix + "/token", fields=fields)
+    return status, headers, json.loads(body)
+
+
+def api_checks(binary, root, provider, keys):
+    checked = []
+    with contextlib.ExitStack() as stack:
+        standalone = Meter(binary, root / "standalone", "https://standalone.test", keys)
+        stack.callback(standalone.close)
+        prefix = "/oauth"
+        metadata = json.loads(request(standalone, "/.well-known/oauth-authorization-server")[2])
+        assert metadata["device_authorization_endpoint"] == standalone.origin + prefix + "/device/code"
+        assert GRANT in metadata["grant_types_supported"]
+        client = register(standalone, prefix)
+        other = register(standalone, prefix, "Different client")
+        grant = start(standalone, prefix, client)
+        denied = start(standalone, prefix, client, "denied-device")
+        session = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-123")
+        cookies = begin_browser(standalone, prefix, grant, session)
+        flow = form(standalone, prefix, cookies)
+        assert token(standalone, prefix, other, grant)[2]["error"] == "invalid_grant"
+        assert token(standalone, prefix, client, grant, resource="https://standalone.test/tunnel/other")[2]["error"] == "invalid_grant"
+        assert token(standalone, prefix, client, dict(grant, device_code=grant["user_code"]))[2]["error"] == "invalid_grant"
+        assert decision(standalone, prefix, cookies, flow, origin="https://evil.test")[0] == 403
+        assert decision(standalone, prefix, cookies, "wrong")[0] == 400
+        assert decision(standalone, prefix, None, flow)[0] == 401
+        denied_cookies = begin_browser(standalone, prefix, denied, session)
+        assert decision(standalone, prefix, denied_cookies, form(standalone, prefix, denied_cookies), "deny")[0] == 200
+        time.sleep(5.1)
+        assert token(standalone, prefix, client, grant)[2]["error"] == "authorization_pending"
+        assert token(standalone, prefix, client, denied)[2]["error"] == "access_denied"
+        assert decision(standalone, prefix, cookies, flow)[0] == 200
+        assert decision(standalone, prefix, cookies, flow)[0] == 400
+        time.sleep(5.1)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: token(standalone, prefix, client, grant), range(2)))
+        assert sorted(row[0] for row in outcomes) == [200, 400], [(row[0], row[2].get("error")) for row in outcomes]
+        credentials = next(row[2] for row in outcomes if row[0] == 200)
+        assert credentials["scope"] == "publish" and credentials["token_type"] == "Bearer"
+        assert token(standalone, prefix, client, grant)[2]["error"] == "invalid_grant"
+        refreshed = request(standalone, prefix + "/token", fields={
+            "grant_type": "refresh_token", "client_id": client, "refresh_token": credentials["refresh_token"]})
+        assert refreshed[0] == 200
+        assert request(standalone, prefix + "/token", fields={
+            "grant_type": "refresh_token", "client_id": client, "refresh_token": credentials["refresh_token"]})[0] == 400
+        checked += ["standalone existing browser session", "GET never grants authorization",
+                    "CSRF / origin / unauthenticated approval rejected", "client / resource / code binding",
+                    "denial, concurrent single-use exchange and refresh rotation"]
+
+        wrong_account = start(standalone, prefix, client)
+        stranger = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-456")
+        stranger_cookies = begin_browser(standalone, prefix, wrong_account, stranger)
+        status, _, body = decision(standalone, prefix, stranger_cookies, form(standalone, prefix, stranger_cookies))
+        assert status == 400 and json.loads(body)["error"] == "connection_name_taken"
+        checked.append("another account cannot claim an existing connection name")
+
+        # A no-session browser is routed to login, preserving only its browser nonce.
+        logged_out = start(standalone, prefix, client)
+        logged_out_cookies = begin_browser(standalone, prefix, logged_out)
+        status, headers, _ = request(standalone, prefix + "/device", cookie=logged_out_cookies)
+        assert status == 303 and headers["Location"] == "/oauth/github"
+        assert request(standalone, "/ssmcp/oauth/device")[0] == 404
+        checked.append("standalone login continuation and deployment routing")
+        for _ in range(121):
+            request(standalone, "/oauth/device?user_code=WRONG")
+        assert request(standalone, "/oauth/device?user_code=WRONG")[0] == 429
+        authenticated = begin_browser(standalone, "/oauth", logged_out, session)
+        form(standalone, "/oauth", authenticated)
+        checked.append("anonymous lookup limit cannot exhaust a signed-in account's budget")
+
+
+        hosted = Meter(binary, root / "hosted", provider.issuer, keys, provider)
+        stack.callback(hosted.close)
+        prefix = "/ssmcp/oauth"
+        hosted_client = register(hosted, prefix)
+        hosted_grant = start(hosted, prefix, hosted_client)
+        cookies = begin_browser(hosted, prefix, hosted_grant)
+        status, headers, _ = request(hosted, prefix + "/device", cookie=cookies)
+        assert status == 303 and headers["Location"] == prefix + "/identity"
+        status, headers, _ = request(hosted, headers["Location"], cookie=cookies)
+        assert status == 303
+        oidc_cookie = headers["Set-Cookie"].split(";", 1)[0]
+        callback = urlsplit(provider.authorize(headers["Location"]))
+        status, headers, _ = request(hosted, callback.path + "?" + callback.query, cookie=cookies + "; " + oidc_cookie)
+        assert status == 303 and headers["Location"] == prefix + "/device"
+        hosted_session = next(value.split(";", 1)[0] for value in headers.get_all("Set-Cookie")
+                              if value.startswith("__Host-meter="))
+        cookies = hosted_session + "; " + cookies
+        assert decision(hosted, prefix, cookies, form(hosted, prefix, cookies))[0] == 200
+        time.sleep(5.1)
+        assert token(hosted, "/oauth", hosted_client, hosted_grant)[2]["error"] == "invalid_grant"
+        assert token(hosted, prefix, hosted_client, hosted_grant)[0] == 200
+        provider_count = len(provider.events)
+        second = start(hosted, prefix, hosted_client)
+        second_cookies = begin_browser(hosted, prefix, second, hosted_session)
+        assert decision(hosted, prefix, second_cookies, form(hosted, prefix, second_cookies))[0] == 200
+        assert len(provider.events) == provider_count, "existing account must not repeat upstream OAuth"
+        mismatch = start(hosted, prefix, hosted_client, "someone-else")
+        mismatch_cookies = begin_browser(hosted, prefix, mismatch, hosted_session)
+        result = decision(hosted, prefix, mismatch_cookies, form(hosted, prefix, mismatch_cookies))
+        assert result[0] == 400 and json.loads(result[2])["error"] == "account_handle_mismatch"
+        checked += ["hosted real OIDC callback returns to device confirmation",
+                    "hosted existing session skips upstream OAuth",
+                    "hosted account handle and token route isolation"]
+    return checked
+
+
+class TLSProxy:
+    def __init__(self, root, provider):
+        self.site = None
+        self.paths = []
+        self.grants = []
+        self.publishing = threading.Event()
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def exchange(self):
+                proxy.paths.append(self.path)
+                if self.path.startswith("/tunnel/"):
+                    if self.headers.get("Authorization", "").startswith("Bearer "):
+                        proxy.publishing.set()
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                connection = http.client.HTTPConnection("127.0.0.1", proxy.site.port, timeout=10)
+                body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                headers = {name: value for name, value in self.headers.items()
+                           if name.lower() not in ("connection", "content-length")}
+                try:
+                    connection.request(self.command, self.path, body=body, headers=headers)
+                    response = connection.getresponse()
+                    data = response.read()
+                    if self.path.endswith("/device/code") and response.status == 200:
+                        proxy.grants.append(json.loads(data))
+                    self.send_response(response.status)
+                    for name, value in response.headers.items():
+                        if name.lower() not in ("content-length", "transfer-encoding", "connection"):
+                            self.send_header(name, value)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                finally:
+                    connection.close()
+
+            do_GET = exchange
+            do_POST = exchange
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(root / "leaf.pem", provider.private_key)
+        self.server.socket = tls.wrap_socket(self.server.socket, server_side=True)
+        self.origin = f"https://localhost:{self.server.server_port}"
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+def cli_checks(binary, client, root, provider, keys):
+    with contextlib.ExitStack() as stack:
+        proxy = TLSProxy(root, provider)
+        stack.callback(proxy.close)
+        site = Meter(binary, root / "cli-site", proxy.origin, keys)
+        stack.callback(site.close)
+        proxy.site = site
+        state = root / "client-state"
+        env = dict(os.environ, XDG_STATE_HOME=str(state))
+        config = root / "publisher.toml"
+        config.write_text(f'[hosts."fixture-user@localhost"]\nserver_port = {proxy.server.server_port}\npublisher_name = "device-login-cli"\nca_file = {json.dumps(str(provider.ca_cert))}\n')
+        pem = run("openssl", "x509", "-in", str(root / "leaf.pem"), "-pubkey", "-noout")
+        der = run("openssl", "pkey", "-pubin", "-outform", "DER", data=pem)
+        fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+        subprocess.run([str(client), "trust", "add", f"localhost:{proxy.server.server_port}", fingerprint],
+                       env=env, check=True, capture_output=True, timeout=5)
+        diagnostic = tempfile.TemporaryFile()
+        stack.callback(diagnostic.close)
+        process = subprocess.Popen([str(client), "-F", str(config), "--device-code", "fixture-user@localhost"],
+                                   env=env, stdin=subprocess.DEVNULL, stdout=diagnostic, stderr=diagnostic)
+        def stop():
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+        stack.callback(stop)
+        deadline = time.monotonic() + 10
+        while not proxy.grants and time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.05)
+        if not proxy.grants:
+            diagnostic.seek(0)
+            raise AssertionError("CLI did not request a device code: " + diagnostic.read().decode())
+        grant = proxy.grants[0]
+        session = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-123")
+        cookies = begin_browser(site, "/oauth", grant, session)
+        status, _, body = request(site, "/oauth/device", cookie=cookies)
+        assert status == 200 and "device-login-cli" in body
+        flow = re.search(r'name=flow value="([^"]+)"', body)[1]
+        assert decision(site, "/oauth", cookies, flow)[0] == 200
+        assert proxy.publishing.wait(15), "CLI did not use the granted credential for publishing"
+        stop()
+        credentials = list((state / "ssmcp/oauth").glob("*.json"))
+        assert len(credentials) == 1
+        saved = json.loads(credentials[0].read_text())
+        assert all(saved.get(key) for key in ("access_token", "refresh_token", "client_id", "expires"))
+        assert credentials[0].stat().st_mode & 0o077 == 0
+        diagnostic.seek(0)
+        output = diagnostic.read().decode()
+        assert grant["user_code"] in output and grant["verification_uri"] in output
+        assert grant["device_code"] not in output and saved["access_token"] not in output
+        assert not any("/authorize" in path for path in proxy.paths)
+        before = len(proxy.grants)
+        proxy.publishing.clear()
+        process = subprocess.Popen([str(client), "-F", str(config), "--background", "fixture-user@localhost"],
+                                   env=env, stdin=subprocess.DEVNULL, stdout=diagnostic, stderr=diagnostic)
+        assert proxy.publishing.wait(10)
+        stop()
+        assert len(proxy.grants) == before, "background reconnect requested another login"
+        return ["real SSMCP CLI over verified TLS with no callback listener",
+                "private credentials saved without logging secrets",
+                "background reconnect reuses saved device authorization"]
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--meter", required=True, type=Path)
+    parser.add_argument("--ssmcp", required=True, type=Path)
+    args = parser.parse_args()
+    fixtures = Path(__file__).resolve().parents[1] / "src/commerce/pancake/fixtures"
+    with tempfile.TemporaryDirectory(prefix="ssmcp-device-login-") as temporary, contextlib.ExitStack() as stack:
+        root = Path(temporary)
+        provider = Provider(root, fixtures)
+        stack.callback(provider.close)
+        keys = {name: os.urandom(32).hex() for name in
+                ("MOUNT_TEST_SESSION", "MOUNT_TEST_RECEIVER", "MOUNT_TEST_INTERNAL", "MOUNT_TEST_GITHUB")}
+        checked = api_checks(args.meter.resolve(), root, provider, keys)
+        checked += cli_checks(args.meter.resolve(), args.ssmcp.resolve(), root, provider, keys)
+        print(json.dumps({"passed": len(checked), "checks": checked}, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

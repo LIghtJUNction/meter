@@ -1,4 +1,5 @@
 //! Meter authorization server for SSMCP publishers and MCP clients.
+mod device;
 use crate::{App, Result, auth, manage::escape, portal, private_file};
 use axum::{
     Form, Json, Router,
@@ -89,6 +90,8 @@ struct Client {
     token_endpoint_auth_method: ClientAuth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secret_hash: Option<String>,
+    #[serde(default)]
+    device_flow: bool,
 }
 
 impl Client {
@@ -164,7 +167,10 @@ impl LegacyRegistry {
 #[derive(Deserialize)]
 struct Registration {
     client_name: Option<String>,
+    #[serde(default)]
     redirect_uris: Vec<String>,
+    #[serde(default)]
+    grant_types: Option<Vec<String>>,
     #[serde(default)]
     token_endpoint_auth_method: Option<String>,
 }
@@ -213,9 +219,10 @@ struct Code {
     expires: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Exchange {
     grant_type: String,
+    device_code: Option<String>,
     assertion: Option<String>,
     scope: Option<String>,
     client_id: Option<String>,
@@ -369,6 +376,7 @@ fn basic_client_credentials_decode_form_components_and_reject_ambiguity() {
 }
 
 pub(super) struct Flow {
+    devices: Mutex<device::Devices>,
     pending: Mutex<BTreeMap<String, Pending>>,
     codes: Mutex<BTreeMap<String, Code>>,
     refresh: Mutex<BTreeMap<String, Grant>>,
@@ -576,6 +584,7 @@ impl Flow {
             Err(error) => return Err(error.into()),
         };
         Ok(Self {
+            devices: Mutex::default(),
             pending: Mutex::default(),
             codes: Mutex::default(),
             refresh: Mutex::new(refresh),
@@ -585,6 +594,10 @@ impl Flow {
                 .transpose()?
                 .unwrap_or_default(),
         })
+    }
+
+    pub(super) fn pending_device(&self, headers: &HeaderMap, origin: &str) -> bool {
+        device::browser_key(self, headers, origin, "/oauth").is_some()
     }
 
     pub(super) fn pending_browser(&self, headers: &HeaderMap) -> bool {
@@ -664,6 +677,7 @@ fn legacy_client(app: &App, id: &str) -> Option<Client> {
         redirect_uris: row.redirects.clone(),
         token_endpoint_auth_method: ClientAuth::None,
         secret_hash: None,
+        device_flow: false,
     })
 }
 
@@ -687,7 +701,23 @@ async fn registration(
         return failure("invalid_client_metadata");
     };
     let client_name = input.client_name.unwrap_or_else(|| "MCP client".into());
-    if !bounded(&client_name, 1, 100) || !(1..=MAX_REDIRECTS).contains(&input.redirect_uris.len()) {
+    let grants = input
+        .grant_types
+        .unwrap_or_else(|| vec!["authorization_code".into(), "refresh_token".into()]);
+    let device_flow = grants.iter().any(|grant| grant == device::GRANT_TYPE);
+    if !bounded(&client_name, 1, 100)
+        || input.redirect_uris.len() > MAX_REDIRECTS
+        || (input.redirect_uris.is_empty() && !device_flow)
+        || grants.is_empty()
+        || grants.iter().any(|grant| {
+            !matches!(
+                grant.as_str(),
+                "authorization_code" | "refresh_token" | device::GRANT_TYPE
+            )
+        })
+        || (input.redirect_uris.is_empty()
+            && grants.iter().any(|grant| grant == "authorization_code"))
+    {
         return failure("invalid_client_metadata");
     }
     if !input.redirect_uris.iter().all(|uri| redirect(uri)) {
@@ -716,6 +746,7 @@ async fn registration(
         redirect_uris: input.redirect_uris,
         token_endpoint_auth_method: method,
         secret_hash: secret.as_deref().map(hash),
+        device_flow,
     };
     let issued_at = crate::commerce::now();
     let id = serde_json::to_vec(&record).ok().and_then(|bytes| {
@@ -733,7 +764,7 @@ async fn registration(
             let mut response = json!({"client_id":id,"client_id_issued_at":issued_at,
                 "client_name":record.client_name,"redirect_uris":record.redirect_uris,
                 "token_endpoint_auth_method":method,
-                "grant_types":["authorization_code","refresh_token"],"response_types":["code"]});
+                "grant_types":grants,"response_types":if record.redirect_uris.is_empty() { vec![] } else { vec!["code"] }});
             if let Some(secret) = secret {
                 response["client_secret"] = json!(secret);
                 response["client_secret_expires_at"] = json!(issued_at + CLIENT_LIFETIME.as_secs());
@@ -965,6 +996,19 @@ struct Approval {
     flow: String,
 }
 
+fn same_origin_form(headers: &HeaderMap, browser_origin: &str) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next();
+    let mut fetch_site = headers.get_all("sec-fetch-site").iter();
+    let fetch_site_origin = fetch_site
+        .next()
+        .is_some_and(|value| value == "same-origin")
+        && fetch_site.next().is_none();
+    origins.next().is_none()
+        && (origin.is_some_and(|value| value.as_bytes() == browser_origin.as_bytes())
+            || (origin.is_none_or(|value| value == "null") && fetch_site_origin))
+}
+
 async fn approve(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -980,17 +1024,7 @@ async fn approve(
     // Some browser POSTs omit Origin or report null. Fetch Metadata still
     // identifies a same-origin form submission, and the form nonce must match
     // the host-only OAuth flow cookie before any name is registered.
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let origin = origins.next();
-    let mut fetch_site = headers.get_all("sec-fetch-site").iter();
-    let fetch_site_origin = fetch_site
-        .next()
-        .is_some_and(|value| value == "same-origin")
-        && fetch_site.next().is_none();
-    let allowed_origin = origins.next().is_none()
-        && (origin.is_some_and(|value| value.as_bytes() == browser_origin.as_bytes())
-            || (origin.is_none_or(|value| value == "null") && fetch_site_origin));
-    if !allowed_origin {
+    if !same_origin_form(&headers, browser_origin) {
         return (
             StatusCode::FORBIDDEN,
             "请从 SSMCP 授权页面提交，或返回终端重新发起连接。",
@@ -1101,6 +1135,7 @@ async fn exchange(
         if headers.contains_key(header::AUTHORIZATION)
             || input.client_secret.is_some()
             || input.code.is_some()
+            || input.device_code.is_some()
             || input.refresh_token.is_some()
         {
             return failure("invalid_request");
@@ -1165,6 +1200,11 @@ async fn exchange(
     }
     let client_id = hash(&credentials.client_id);
     let initial = match input.grant_type.as_str() {
+        device::GRANT_TYPE => match device::redeem(&app, &headers, &uri, &input, &client_id) {
+            Ok(grant) if app.allowed(&grant.subject) => Some(grant),
+            Ok(_) => return failure("invalid_grant"),
+            Err(response) => return response,
+        },
         "authorization_code" => {
             let (Some(code), Some(check), Some(uri)) = (
                 input.code.as_deref(),
@@ -1258,8 +1298,9 @@ fn authorization_metadata(
         "authorization_endpoint":format!("{origin}{prefix}/authorize"),
         "token_endpoint":format!("{origin}{prefix}/token"),
         "registration_endpoint":format!("{origin}{prefix}/register"),
+        "device_authorization_endpoint":format!("{origin}{prefix}/device/code"),
         "token_endpoint_auth_methods_supported":["none","client_secret_basic","client_secret_post"],"response_types_supported":["code"],
-        "grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],
+        "grant_types_supported":["authorization_code","refresh_token",device::GRANT_TYPE],"code_challenge_methods_supported":["S256"],
         "scopes_supported":scopes
     }))
 }
@@ -1390,6 +1431,8 @@ pub(super) fn routes(issuer_path: &str, hosted: bool) -> Router<Arc<App>> {
         .route("/oauth/authorize", get(authorization))
         .route("/oauth/consent", get(consent).post(approve))
         .route("/oauth/token", post(exchange))
+        .route("/oauth/device/code", post(device::start))
+        .route("/oauth/device", get(device::verify).post(device::approve))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
 }
 
@@ -1406,10 +1449,12 @@ async fn identity_start(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     let Some(frontend) = app.publisher_frontend(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Some(flow) = browser_flow(&app, &headers, &frontend.origin) else {
+    let flow = device::browser_key(&app.protocol, &headers, &frontend.origin, "/ssmcp/oauth")
+        .or_else(|| browser_flow(&app, &headers, &frontend.origin).map(str::to_owned));
+    let Some(flow) = flow else {
         return failure("invalid_request");
     };
-    identity_redirect(&app, frontend, flow)
+    identity_redirect(&app, frontend, &flow)
 }
 
 pub(super) async fn mounts_login(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -1467,6 +1512,12 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     let Some(frontend) = app.publisher_frontend(&headers) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if let Some(flow) =
+        device::browser_key(&app.protocol, &headers, &frontend.origin, "/ssmcp/oauth")
+            .filter(|flow| crate::oidc::is_flow(&app.sessions, &headers, flow))
+    {
+        return device::finish_identity(app, headers, uri, flow).await;
+    }
     let mounts = frontend.hosts_mcp(&app)
         && crate::oidc::is_flow(&app.sessions, &headers, crate::mounts::IDENTITY_FLOW);
     let docs = app.docs.is_some()
@@ -1634,6 +1685,11 @@ pub(super) fn publisher_routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/ssmcp/oauth/authorize", get(authorization))
         .route("/ssmcp/oauth/consent", get(consent).post(approve))
         .route("/ssmcp/oauth/token", post(exchange))
+        .route("/ssmcp/oauth/device/code", post(device::start))
+        .route(
+            "/ssmcp/oauth/device",
+            get(device::verify).post(device::approve),
+        )
         .route("/ssmcp/oauth/style.css", get(crate::site::stylesheet))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .route_layer(middleware::from_fn_with_state(app, frontend_host))

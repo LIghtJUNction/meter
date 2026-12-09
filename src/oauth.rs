@@ -39,7 +39,14 @@ fn github_oauth_path(path: &str) -> bool {
     path.len() <= 255
         && !matches!(
             path,
-            "/oauth/authorize" | "/oauth/consent" | "/oauth/register" | "/oauth/token"
+            "/oauth/authorize"
+                | "/oauth/consent"
+                | "/oauth/register"
+                | "/oauth/token"
+                | "/oauth/device"
+                | "/oauth/device/code"
+                | "/ssmcp/oauth/device"
+                | "/ssmcp/oauth/device/code"
         )
         && tail.split('/').all(|segment| {
             !segment.is_empty()
