@@ -175,17 +175,21 @@ def api_checks(binary, root, provider, keys):
         prefix = "/ssmcp/oauth"
         hosted_client = register(hosted, prefix)
         hosted_grant = start(hosted, prefix, hosted_client)
-        cookies = begin_browser(hosted, prefix, hosted_grant)
-        status, headers, _ = request(hosted, prefix + "/device", cookie=cookies)
-        assert status == 303 and headers["Location"] == prefix + "/identity"
-        status, headers, _ = request(hosted, headers["Location"], cookie=cookies)
-        assert status == 303
-        oidc_cookie = headers["Set-Cookie"].split(";", 1)[0]
+        status, headers, _ = request(hosted, prefix + "/device?" + urlencode({"user_code": hosted_grant["user_code"]}))
+        assert status == 303 and headers["Location"].startswith(provider.issuer)
+        assert headers["Referrer-Policy"] == "no-referrer"
+        assert hosted_grant["user_code"] not in headers["Location"]
+        jar = [v.split(";", 1)[0] for v in headers.get_all("Set-Cookie")]
+        cookies = next(v for v in jar if v.startswith("__Host-meter-device-flow="))
+        oidc_cookie = next(v for v in jar if v != cookies)
         callback = urlsplit(provider.authorize(headers["Location"]))
         status, headers, _ = request(hosted, callback.path + "?" + callback.query, cookie=cookies + "; " + oidc_cookie)
         assert status == 303 and headers["Location"] == prefix + "/device"
         hosted_session = next(value.split(";", 1)[0] for value in headers.get_all("Set-Cookie")
                               if value.startswith("__Host-meter="))
+        status, headers, body = request(hosted, prefix + "/device", cookie=cookies)
+        assert status == 200 and "重新登录" in body and "Location" not in headers
+        checked.append("direct hosted login, lost session stops at an explicit retry")
         cookies = hosted_session + "; " + cookies
         assert decision(hosted, prefix, cookies, form(hosted, prefix, cookies))[0] == 200
         time.sleep(5.1)
@@ -311,7 +315,7 @@ def cli_checks(binary, client, root, provider, keys):
         assert credentials[0].stat().st_mode & 0o077 == 0
         diagnostic.seek(0)
         output = diagnostic.read().decode()
-        assert grant["user_code"] in output and grant["verification_uri"] in output
+        assert grant["user_code"] in output and grant["verification_uri_complete"] in output
         assert grant["device_code"] not in output and saved["access_token"] not in output
         assert not any("/authorize" in path for path in proxy.paths)
         before = len(proxy.grants)

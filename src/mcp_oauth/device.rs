@@ -51,6 +51,7 @@ struct BrowserFlow {
     device: String,
     expires: u64,
     verified: Option<VerifiedAccount>,
+    identity_returned: bool,
 }
 
 #[derive(Default)]
@@ -385,26 +386,37 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
                 device,
                 expires,
                 verified: None,
+                identity_returned: false,
             },
         );
-        let mut response = Redirect::to(&format!("{prefix}/device")).into_response();
-        response.headers_mut().insert(
+        drop(devices);
+        // Start OIDC directly from the validated short link. Set both cookies
+        // on the same response so the callback resumes this exact request.
+        let mut response = if prefix == "/ssmcp/oauth"
+            && app.subject(&headers).is_none()
+            && let Some(frontend) = app.publisher_frontend(&headers)
+        {
+            identity_redirect(&app, frontend, &key)
+        } else {
+            Redirect::to(&format!("{prefix}/device")).into_response()
+        };
+        response.headers_mut().append(
             header::SET_COOKIE,
             cookie(&key, expires.saturating_sub(now)),
         );
+        response.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return response;
     }
     let Some(key) = browser_key(&app.protocol, &headers, origin, prefix) else {
         return entry(prefix, false);
     };
-    let Some(subject) = app.subject(&headers) else {
-        let destination = if prefix == "/ssmcp/oauth" {
-            format!("{prefix}/identity")
-        } else {
-            app.github.login_path().to_owned()
-        };
-        return Redirect::to(&destination).into_response();
-    };
+    let subject = app.subject(&headers);
     let Ok(devices) = app.protocol.devices.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -413,6 +425,22 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     };
     let Some(request) = devices.requests.get(&browser.device) else {
         return entry(prefix, true);
+    };
+    let Some(subject) = subject else {
+        if prefix == "/ssmcp/oauth" {
+            if browser.identity_returned {
+                return page(
+                    prefix,
+                    "请重新登录",
+                    "<h1>浏览器没有保留登录状态</h1><p>请允许此站点使用 Cookie，在同一浏览器中重试。</p><a href=/ssmcp/oauth/identity>重新登录 LMM API</a>",
+                );
+            }
+            if let Some(frontend) = app.publisher_frontend(&headers) {
+                return identity_redirect(&app, frontend, &key);
+            }
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return Redirect::to(app.github.login_path()).into_response();
     };
     let Ok(directory) = app.directory.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -425,7 +453,10 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         && account.handle.is_none()
         && browser.verified.is_none()
     {
-        return Redirect::to(&format!("{prefix}/identity")).into_response();
+        if let Some(frontend) = app.publisher_frontend(&headers) {
+            return identity_redirect(&app, frontend, &key);
+        }
+        return StatusCode::NOT_FOUND.into_response();
     }
     let account_name = browser
         .verified
@@ -613,7 +644,7 @@ pub(super) async fn finish_identity(
     if !app.allowed(&identity.subject) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if frontend.identity.profile_handles() {
+    let verified = if frontend.identity.profile_handles() {
         let Some(handle) = identity
             .handle
             .as_deref()
@@ -634,6 +665,15 @@ pub(super) async fn finish_identity(
         } else {
             None
         };
+        Some(VerifiedAccount {
+            subject: identity.subject.clone(),
+            handle,
+            lmm_user,
+        })
+    } else {
+        None
+    };
+    {
         let Ok(mut devices) = app.protocol.devices.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -644,11 +684,8 @@ pub(super) async fn finish_identity(
         else {
             return failure("invalid_request");
         };
-        browser.verified = Some(VerifiedAccount {
-            subject: identity.subject.clone(),
-            handle,
-            lmm_user,
-        });
+        browser.verified = verified;
+        browser.identity_returned = true;
     }
     let Ok(session) = app
         .sessions
