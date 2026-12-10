@@ -885,6 +885,10 @@ async fn reserve(
             None => StatusCode::NO_CONTENT.into_response(),
         };
     }
+    reserve_account(app.clone(), subject, usage).await
+}
+
+async fn reserve_account(app: Arc<App>, subject: &str, usage: Usage) -> Response {
     if usage.bytes > 4 * 1024 * 1024 {
         return StatusCode::BAD_REQUEST.into_response();
     }

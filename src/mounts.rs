@@ -139,7 +139,22 @@ fn valid_segment(value: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
 }
 
+fn shared_peer(name: &str) -> bool {
+    name.len() <= 260
+        && name
+            .parse::<axum::http::uri::Authority>()
+            .is_ok_and(|peer| {
+                peer.as_str() == name && !name.contains('@') && !peer.host().is_empty()
+            })
+}
+
 fn valid_path(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix("/_shared/") {
+        let mut parts = rest.split('/');
+        return path.len() <= 4096
+            && parts.next().is_some_and(shared_peer)
+            && parts.all(valid_segment);
+    }
     path.len() <= 4096
         && (path == "/"
             || path
@@ -384,10 +399,10 @@ async fn load(
         let mut listing: Listing =
             serde_json::from_value(structured).map_err(|_| BrowseError::InvalidReply)?;
         if listing.path != path
-            || !listing
-                .entries
-                .iter()
-                .all(|entry| valid_segment(&entry.name) && valid_mode(&entry.mode))
+            || !listing.entries.iter().all(|entry| {
+                (valid_segment(&entry.name) || (path == "/_shared" && shared_peer(&entry.name)))
+                    && valid_mode(&entry.mode)
+            })
         {
             return Err(BrowseError::InvalidReply);
         }
@@ -531,7 +546,7 @@ fn render(
     };
     let _ = write!(
         html,
-        r#"<a href="{}">用户</a><a href="{page}?path=%2F_teams">团队</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
+        r#"<a href="{}">用户</a><a href="{page}?path=%2F_teams">团队</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/shares">分享</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
         link(page, "/_users")
     );
 
@@ -566,7 +581,16 @@ fn render(
             html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#);
             for entry in listing.entries {
                 let target = child(path, &entry.name);
-                let name = escape(&entry.name);
+                let name = escape(
+                    if path.starts_with("/_shared/") && path.matches('/').count() == 2 {
+                        entry
+                            .name
+                            .rsplit_once('~')
+                            .map_or(entry.name.as_str(), |(label, _)| label)
+                    } else {
+                        &entry.name
+                    },
+                );
                 let label = if path == DEVICES {
                     "设备"
                 } else {

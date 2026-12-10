@@ -2,6 +2,8 @@
 
 mod collaboration;
 mod demo;
+mod peer;
+mod sharing;
 mod store;
 mod teams;
 
@@ -67,6 +69,11 @@ enum Outcome {
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActionSpec {
+    visibility: Option<String>,
+    share_id: Option<String>,
+    directory: Option<bool>,
+    #[serde(skip)]
+    remote_id: Option<String>,
     #[serde(skip)]
     plan: Option<collaboration::Plan>,
     kind: String,
@@ -186,6 +193,7 @@ fn failure(app: &App, status: StatusCode, message: &str) -> Response {
 pub(super) fn routes(app: &App) -> Router<Arc<App>> {
     let base = prefix(app);
     let human = Router::new()
+        .route(&format!("{base}/shares"), get(sharing::manage))
         .route(
             &format!("{base}/actions/{{id}}"),
             get(show_action).post(submit_action),
@@ -203,7 +211,9 @@ pub(super) fn routes(app: &App) -> Router<Arc<App>> {
             get(collaboration::page).post(collaboration::submit),
         )
         .layer(DefaultBodyLimit::max(16 * 1024));
-    human.route("/internal/access", post(internal))
+    human
+        .route("/internal/access", post(internal))
+        .route("/internal/shares", post(sharing::internal))
 }
 
 fn hash(value: &[u8]) -> String {
@@ -253,9 +263,15 @@ pub(super) fn browser_token(app: &App, subject: &str, headers: &HeaderMap) -> Re
 fn safe_return(app: &App, path: &str) -> bool {
     path.len() <= 4096
         && !path.chars().any(char::is_control)
-        && ["/actions/", "/resource?", "/profile", "/collaboration"]
-            .iter()
-            .any(|suffix| path.starts_with(&format!("{}{suffix}", prefix(app))))
+        && [
+            "/actions/",
+            "/resource?",
+            "/profile",
+            "/collaboration",
+            "/shares",
+        ]
+        .iter()
+        .any(|suffix| path.starts_with(&format!("{}{suffix}", prefix(app))))
         && !path.contains('\\')
 }
 
@@ -500,6 +516,12 @@ fn summary(action: &Action) -> String {
             "隐藏连接名"
         }
         .into(),
+        "publish" => format!("{} · {resource}", sharing::describe(&action.spec)),
+        "revoke_link" => format!(
+            "撤销 {resource} 的分享 · {} · {}",
+            sharing::describe(&action.spec),
+            action.spec.share_id.as_deref().unwrap_or("")
+        ),
         "permissions" => format!("修改 {resource} 的访问权限"),
         "grant" => format!(
             "将 {resource} 授权给 {}（{}）",
@@ -531,7 +553,7 @@ fn new_action(
     client: &str,
     resource: Resource,
     owner_name: String,
-    spec: ActionSpec,
+    mut spec: ActionSpec,
 ) -> Result<Value> {
     if !valid_client(client) {
         return Err("client identity is required".into());
@@ -549,9 +571,14 @@ fn new_action(
     if spec.kind == "unlock" && actor != resource.owner && decision.reason == "name_only" {
         return Err("resource access denied".into());
     }
+    if matches!(spec.kind.as_str(), "publish" | "revoke_link") {
+        sharing::pending(state, &resource, &mut spec)?;
+    }
     if !matches!(
         spec.kind.as_str(),
         "visibility"
+            | "publish"
+            | "revoke_link"
             | "permissions"
             | "grant"
             | "revoke"
@@ -734,6 +761,27 @@ async fn internal(
     let Some(subject) = subject else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    if query.op == "federate" {
+        return match peer::outbound(&app, &subject, query.action.unwrap_or_default()).await {
+            Ok(result) => Json(result).into_response(),
+            Err(status) => status.into_response(),
+        };
+    }
+    if query.op == "action"
+        && let Some(raw) = query.action.as_ref()
+    {
+        if raw["kind"] == "publish" {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        if let Ok(spec) = serde_json::from_value::<ActionSpec>(raw.clone())
+            && sharing::external(&spec)
+        {
+            return match sharing::action(&app, &subject, &query, spec).await {
+                Ok(value) => Json(value).into_response(),
+                Err(status) => status.into_response(),
+            };
+        }
+    }
     let result = tokio::task::spawn_blocking(move || process(&app, &subject, query)).await;
     match result {
         Ok(Ok(value)) => Json(value).into_response(),
@@ -918,7 +966,7 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
             .and_then(|id| state.actions.get(id))
             .filter(|action| action.requester == actor)
             .ok_or(StatusCode::NOT_FOUND)?;
-        return Ok(status_reply(action));
+        return Ok(sharing::result(app, action, status_reply(action)));
     }
     let (owner, name) = owner(app, actor, query.owner.as_deref())?;
     let mut state = app
@@ -1134,23 +1182,26 @@ fn render_form(
         } else {
             "此操作已完成。可以返回 agent 继续。"
         };
-        let shared = if let Some(paths) = status_reply(action)["paths"].as_array() {
-            let mut links = String::new();
-            for path in paths.iter().filter_map(Value::as_str) {
-                let _ = write!(links, "<p><code>{}</code></p>", escape(path));
-            }
-            links
-        } else if action.spec.kind == "grant" && matches!(action.status, Outcome::Approved(_)) {
-            format!(
-                "<p>共享路径：<code>{}</code></p>",
-                escape(&format!(
-                    "/_users/{}/~{}{}",
-                    action.owner_name, action.resource.device, action.resource.path
-                ))
-            )
-        } else {
-            String::new()
-        };
+        let shared =
+            if action.spec.kind == "publish" && matches!(action.status, Outcome::Approved(_)) {
+                sharing::confirmation(app, action)
+            } else if let Some(paths) = status_reply(action)["paths"].as_array() {
+                let mut links = String::new();
+                for path in paths.iter().filter_map(Value::as_str) {
+                    let _ = write!(links, "<p><code>{}</code></p>", escape(path));
+                }
+                links
+            } else if action.spec.kind == "grant" && matches!(action.status, Outcome::Approved(_)) {
+                format!(
+                    "<p>共享路径：<code>{}</code></p>",
+                    escape(&format!(
+                        "/_users/{}/~{}{}",
+                        action.owner_name, action.resource.device, action.resource.path
+                    ))
+                )
+            } else {
+                String::new()
+            };
         return document(
             app,
             "操作结果",
@@ -1189,6 +1240,7 @@ fn render_form(
             escape(&action.resource.path)
         );
     }
+    body.push_str(&sharing::confirmation(app, action));
     if action.spec.kind == "permissions" {
         if let Some(mode) = &action.spec.mode {
             let _ = write!(
@@ -1294,6 +1346,7 @@ fn apply(state: &mut State, action: &Action, submission: &Submission) -> Result<
     let resource = &action.resource;
     let expected = action.revision;
     match action.spec.kind.as_str() {
+        "publish" | "revoke_link" => sharing::apply(state, action)?,
         "visibility" => {
             state.store.set_visibility(
                 owner,
@@ -1684,6 +1737,7 @@ async fn resource_page(
         );
     }
     if actor == resource.owner {
+        sharing::controls(&app, &resource, &form_start, &mut body);
         body.push_str("<section><h2>口令</h2>");
         body.push_str(&form_start);
         if view.locked {
@@ -1714,7 +1768,7 @@ async fn resource_page(
         );
         let _ = write!(
             body,
-            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人的连接名<input name=\"user\" required maxlength=\"64\"></label><label>权限<select name=\"permissions\"><option value=\"r--\">读取文件</option><option value=\"r-x\">读取、执行与目录访问</option><option value=\"rwx\">读取、写入与执行</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>"
+            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人（本站连接名或 用户@中继域名）<input name=\"user\" required maxlength=\"320\"></label><label>权限<select name=\"permissions\"><option value=\"r--\">读取文件</option><option value=\"r-x\">本站读取与执行，跨站仅浏览目录</option><option value=\"rwx\">读取、写入与执行</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>"
         );
         if !view.grants.is_empty() {
             body.push_str("<h3>已有授权</h3><ul>");
@@ -1747,6 +1801,9 @@ async fn resource_page(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResourceForm {
+    visibility: Option<String>,
+    share_id: Option<String>,
+    directory: Option<bool>,
     csrf: String,
     owner: Option<String>,
     device: Option<String>,
@@ -1789,6 +1846,14 @@ async fn resource_action(
     let client = client_key(&token);
     let spec = ActionSpec {
         kind: form.kind.clone(),
+        visibility: form.visibility,
+        share_id: form.share_id,
+        directory: form.directory.or_else(|| {
+            form.user
+                .as_deref()
+                .filter(|name| name.contains('@'))
+                .map(|_| form.permissions.as_deref() == Some("r-x"))
+        }),
         mode: form.mode,
         group: form.group.map(|value| {
             value
@@ -1802,6 +1867,26 @@ async fn resource_action(
         permissions: form.permissions,
         expires_in: form.expires_in,
         ..Default::default()
+    };
+    if spec.kind == "publish" {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let spec = if sharing::external(&spec) {
+        if resource.owner != actor {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        match sharing::prepare(&app, &actor, spec).await {
+            Ok(spec) => spec,
+            Err(_) => {
+                return failure(
+                    &app,
+                    StatusCode::BAD_REQUEST,
+                    "检查中继信任、接收账号的可见性和只读权限。",
+                );
+            }
+        }
+    } else {
+        spec
     };
     let task_app = app.clone();
     let result = tokio::task::spawn_blocking(move || {

@@ -4,6 +4,7 @@
 //! confirmation and authenticated identities are checked by the HTTP layer;
 //! mutations also check resource ownership and the expected store revision here.
 
+use super::sharing::Export;
 use ring::pbkdf2;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -147,6 +148,7 @@ struct State {
     revision: u64,
     visible: BTreeSet<String>,
     rules: BTreeMap<Resource, Policy>,
+    exports: BTreeMap<String, Export>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -156,6 +158,8 @@ struct DiskState {
     revision: u64,
     visible: BTreeSet<String>,
     rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    exports: BTreeMap<String, Export>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -308,7 +312,15 @@ impl Store {
                 {
                     return Err(invalid("unsupported or oversized access store"));
                 }
+                if disk.exports.len() > MAX_RULES
+                    || disk.exports.iter().any(|(id, link)| {
+                        !super::valid_id(id) || !valid_resource(&link.root) || !link.valid()
+                    })
+                {
+                    return Err(invalid("invalid file share"));
+                }
                 let mut state = State {
+                    exports: disk.exports,
                     revision: disk.revision,
                     visible: disk.visible,
                     rules: BTreeMap::new(),
@@ -334,6 +346,94 @@ impl Store {
             attempts: BTreeMap::new(),
             failed: false,
         })
+    }
+
+    pub(super) fn exports(&self) -> &BTreeMap<String, Export> {
+        &self.state.exports
+    }
+
+    pub(super) fn change_export(
+        &mut self,
+        actor: &str,
+        root: &Resource,
+        revision: u64,
+        id: &str,
+        link: Option<Export>,
+    ) -> crate::Result<()> {
+        self.owned(actor, root, revision)?;
+        let mut next = self.state.clone();
+        next.revision = revision.checked_add(1).ok_or("access revision exhausted")?;
+        if let Some(link) = link {
+            if &link.root != root
+                || !super::valid_id(id)
+                || !link.valid()
+                || !self.export_allowed(&link, root, link.directory)
+            {
+                return Err(invalid("resource unavailable for sharing"));
+            }
+            next.exports.retain(|_, x| {
+                x.active()
+                    && !(x.root == *root && link.subject.is_some() && x.subject == link.subject)
+            });
+            if next.exports.len() >= MAX_RULES
+                || next
+                    .exports
+                    .values()
+                    .filter(|x| x.root.owner == actor)
+                    .count()
+                    >= MAX_MEMBERS
+                || next.exports.insert(id.to_owned(), link).is_some()
+            {
+                return Err(invalid("share limit reached"));
+            }
+        } else if next.exports.remove(id).is_none_or(|x| x.root != *root) {
+            return Err(invalid("no matching share"));
+        }
+        self.commit(next)?;
+        Ok(())
+    }
+
+    pub(super) fn export_allowed(&self, link: &Export, target: &Resource, directory: bool) -> bool {
+        if !link.active()
+            || !same_namespace(&link.root, target)
+            || !contains_path(&link.root.path, &target.path)
+            || (link.root == *target && directory != link.directory)
+            || (!link.directory && target != &link.root)
+        {
+            return false;
+        }
+        let decision = self.check(
+            &target.owner,
+            "external-share",
+            target,
+            if directory {
+                Operation::List
+            } else {
+                Operation::Read
+            },
+        );
+        if !decision.allowed
+            || decision.locked.is_some()
+            || decision.permissions & 4 == 0
+            || (directory && decision.permissions & 1 == 0)
+        {
+            return false;
+        }
+        // A separately restricted descendant must never inherit a broader directory export.
+        ancestors(target)
+            .iter()
+            .filter(|r| r.path != link.root.path && contains_path(&link.root.path, &r.path))
+            .all(|r| {
+                let required = if r == target && !directory {
+                    READ
+                } else {
+                    READ | EXECUTE
+                };
+                self.state
+                    .rules
+                    .get(r)
+                    .is_none_or(|p| p.grant_mask & required == required)
+            })
     }
 
     pub fn revision(&self) -> u64 {
@@ -913,6 +1013,7 @@ impl Store {
         let disk = DiskState {
             schema: 2,
             revision: next.revision,
+            exports: next.exports.clone(),
             visible: next.visible.clone(),
             rules: next
                 .rules
