@@ -44,6 +44,9 @@ jobs:
           bash -n scripts/sync-deploy.sh
           cargo fmt --all -- --check
           cargo test --locked --all-targets
+          cargo build --locked
+          python3 tests/relay_policy.py target/debug/meter
+          python3 tests/cloud_context.py target/debug/meter
       - name: Build the complete site at the triggering commit
         env:
           SOURCE_COMMIT: ${{ github.sha }}
@@ -61,21 +64,18 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  deploy:
+  ssmcp:
     needs: build
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        environment: [ssmcp, lmm_api]
-    environment: ${{ matrix.environment }}
+    environment: ssmcp
+    outputs:
+      deployed: ${{ steps.current.outputs.deploy }}
     concurrency:
-      group: meter-deploy-${{ matrix.environment }}
+      group: meter-deploy-ssmcp
       cancel-in-progress: false
-    steps:
+    steps: &deploy_steps
       - name: Select the current main revision
         id: current
         env:
@@ -113,3 +113,14 @@ jobs:
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: bash scripts/sync-deploy.sh dist "$SOURCE_COMMIT"
+
+  lmm_api:
+    needs: [build, ssmcp]
+    if: needs.ssmcp.outputs.deployed == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: lmm_api
+    concurrency:
+      group: meter-deploy-lmm_api
+      cancel-in-progress: false
+    steps: *deploy_steps

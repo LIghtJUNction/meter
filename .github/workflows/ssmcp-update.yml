@@ -1,9 +1,19 @@
 name: Update SSMCP receivers
+run-name: 'SSMCP update ${{ inputs.rollout_id || github.run_id }}'
 
 on:
   schedule:
     - cron: '17,47 * * * *'
   workflow_dispatch:
+    inputs:
+      rollout_id:
+        description: Optional tracking ID (16 lowercase hexadecimal characters)
+        type: string
+        required: false
+      expected_tag:
+        description: Optional expected latest stable tag (vMAJOR.MINOR.PATCH)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -26,30 +36,62 @@ jobs:
           set -euo pipefail
           bash -n scripts/update-ssmcp-remote.sh
           python3 -I scripts/test-ssmcp-update.py
+          python3 -I scripts/test-update-relays.py
 
-  update:
+  release:
     needs: offline-checks
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        environment: [ssmcp, lmm_api]
-    environment: ${{ matrix.environment }}
-    concurrency:
-      group: meter-deploy-${{ matrix.environment }}
-      cancel-in-progress: false
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.pin.outputs.tag }}
+      source_sha: ${{ steps.pin.outputs.source_sha }}
+      archive_sha256: ${{ steps.pin.outputs.archive_sha256 }}
+      manifest_sha256: ${{ steps.pin.outputs.manifest_sha256 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Update this independent receiver and publisher
+      - name: Pin the verified release for both sites
+        id: pin
         env:
+          ROLLOUT_ID: ${{ inputs.rollout_id }}
+          EXPECTED_TAG: ${{ inputs.expected_tag }}
+        run: python3 -I scripts/ssmcp-rollout.py pin >> "$GITHUB_OUTPUT"
+
+  ssmcp:
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ssmcp
+    concurrency:
+      group: meter-deploy-ssmcp
+      cancel-in-progress: false
+    env:
+      SSMCP_SITE: ssmcp
+    steps: &update_steps
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Update and verify this receiver and publisher
+        env:
+          SSMCP_MANIFEST_SHA256: ${{ needs.release.outputs.manifest_sha256 }}
           DEPLOY_SSH_TARGET: ${{ vars.DEPLOY_SSH_TARGET }}
           DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: bash scripts/update-ssmcp-remote.sh
+
+  lmm_api:
+    needs: [release, ssmcp]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: lmm_api
+    concurrency:
+      group: meter-deploy-lmm_api
+      cancel-in-progress: false
+    env:
+      SSMCP_SITE: lmm_api
+    steps: *update_steps

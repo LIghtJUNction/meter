@@ -20,6 +20,9 @@ sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location("ssmcp_update", Path(__file__).with_name("meter-ssmcp-update.py"))
 updater = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(updater)
+ROLLOUT = importlib.util.spec_from_file_location("rollout", Path(__file__).with_name("ssmcp-rollout.py"))
+rollout = importlib.util.module_from_spec(ROLLOUT)
+ROLLOUT.loader.exec_module(rollout)
 
 
 def encoded(value):
@@ -149,6 +152,72 @@ class UpdaterTests(unittest.TestCase):
         if failed:
             expected.add("FAILED-RELEASE.json")
         self.assertEqual(set(path.name for path in self.directory.iterdir()), expected)
+
+    def test_optional_dispatch_constraints(self):
+        runner, _, _, _ = self.prepared()
+        for identifier, tag in (("A" * 16, ""), ("a" * 15, ""), ("a" * 16 + "\n", ""),
+                                ("", "main"), ("", "v01.2.3"), ("", "v1.2.3\n")):
+            with self.subTest(identifier=identifier, tag=tag), self.assertRaises(rollout.updater.UpdateError):
+                rollout.resolve(runner.http, identifier, tag)
+        self.assertEqual(runner.http.calls, [])
+        with self.assertRaisesRegex(rollout.updater.UpdateError, "expected tag"):
+            rollout.resolve(runner.http, expected_tag="v0.14.1")
+        pin = rollout.resolve(runner.http, "0123456789abcdef", "v0.15.0")
+        self.assertEqual(pin, rollout.resolve(runner.http))
+        self.assertEqual(pin["tag"], "v0.15.0")
+        self.assertEqual(pin["source_sha"], "a" * 40)
+        self.assertEqual(set(pin), {"tag", "source_sha", "archive_sha256", "manifest_sha256"})
+        self.assert_original()
+
+    def test_manifest_stdin_accepts_only_optional_digest(self):
+        self.assertIsNone(updater.manifest_constraint(io.BytesIO()))
+        terminal = io.BytesIO(b"ignored")
+        terminal.isatty = lambda: True
+        self.assertIsNone(updater.manifest_constraint(terminal))
+        for value in [b"a" * 64, b"b" * 64 + b"\n"]:
+            self.assertEqual(updater.manifest_constraint(io.BytesIO(value)), value.decode().strip())
+        for value in [b"\n", b"A" * 64, b"a" * 63, b"f" * 64 + b"\nX", b"https://example.com"]:
+            with self.subTest(value=value), self.assertRaises(updater.UpdateError):
+                updater.manifest_constraint(io.BytesIO(value))
+
+    def test_rollout_rejects_drift_before_archive_download(self):
+        runner, _, release, _ = self.prepared()
+        digest = rollout.resolve(runner.http)["manifest_sha256"]
+        # Even a fresh, self-consistent release manifest under the same tag is a different pin.
+        asset = release["assets"][0]
+        replacement = runner.http.responses[asset["browser_download_url"]] + b" "
+        runner.http.responses[asset["browser_download_url"]] = replacement
+        asset.update(size=len(replacement), digest="sha256:" + updater.sha256(replacement))
+        runner.http.responses[updater.API] = encoded(release)
+        for changed in [runner, self.prepared("0.15.1")[0]]:
+            with self.assertRaisesRegex(rollout.updater.UpdateError, "changed during rollout"):
+                rollout.resolve(changed.http, expected_digest=digest)
+            with self.assertRaisesRegex(updater.UpdateError, "changed during rollout"):
+                changed.run(apply=True, expected_digest=digest)
+            self.assertFalse(any(url.endswith(".tar.gz") for url in changed.http.calls))
+            self.assertEqual(changed.system.actions, [])
+        self.assert_original()
+
+    def test_pinned_update_and_legacy_receipt(self):
+        runner, _, _, _ = self.prepared()
+        pin = rollout.resolve(runner.http)
+        for status in ["updated", "up_to_date"]:
+            report = runner.run(apply=True, expected_digest=pin["manifest_sha256"])
+            report["resource"] = rollout.RESOURCES["ssmcp"]
+            self.assertEqual(report["status"], status)
+            self.assertEqual(rollout.verify_result(report, "ssmcp", pin), "pinned")
+            del report["pinned"], report["manifest_sha256"]
+            self.assertEqual(rollout.verify_result(report, "ssmcp", pin), "legacy")
+            for changed in [dict(status="blocked_failed_release"), dict(candidate_version="0.15.1"),
+                            dict(resource=rollout.RESOURCES["lmm_api"]), dict(services=[]),
+                            dict(manifest_sha256="0" * 64, pinned=True),
+                            dict(manifest_sha256=pin["manifest_sha256"], pinned=False)]:
+                with self.subTest(changed=changed), self.assertRaises(rollout.updater.UpdateError):
+                    rollout.verify_result({**report, **changed}, "ssmcp", pin)
+            report["services"][0]["executable_hash_ok"] = False
+            with self.assertRaises(rollout.updater.UpdateError):
+                rollout.verify_result(report, "ssmcp", pin)
+        self.assertEqual(len(runner.system.actions), 1)
 
     def test_check_reports_candidate_without_write_or_restart(self):
         runner, _, _, _ = self.prepared()

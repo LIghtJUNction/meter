@@ -1,12 +1,28 @@
-# 两个独立实例的 SSMCP 自动更新
+# 三站更新与验收
 
-Meter 的网站部署与 SSMCP 的接收端更新分别执行。网站仍按现有 main 工作流发布；[SSMCP 更新工作流](.github/workflows/ssmcp-update.yml)每 30 分钟检查一次正式版本，也支持从 Actions 手动运行。它依次处理已有的 ssmcp、lmm_api 两个 Environment，复用各自的 SSH 目标、主机公钥和部署密钥。一个实例失败时，另一个仍会执行自己的检查。
+Meter 的网站部署与 SSMCP 的接收端更新分别执行。网站仍按现有 main 工作流发布；[SSMCP 更新工作流](.github/workflows/ssmcp-update.yml)每 30 分钟检查一次正式版本，也支持从 Actions 手动运行。它依次处理已有的 ssmcp、lmm_api 两个 Environment，复用各自的 SSH 目标、主机公钥和部署密钥。工作流先固定正式版清单，再验收独立站。独立站成功后才更新 LMM API。站点程序也按相同顺序发布。
+
+## 从开发机更新三站
+
+在相邻的 `meter` 和 `ssmcp-worker` 主分支中使用同一套发布入口。先完成 Meter 网站发布和 SSMCP 正式版发布。开发机需具备已配置的 GitHub CLI、Worker 项目依赖、Rust Wasm 构建环境和 Wrangler 部署权限。
+
+```sh
+cd ~/Documents/GITHUB/meter
+python3 -I scripts/update-relays.py
+python3 -I scripts/update-relays.py --apply
+```
+
+第一条 Python 命令只核对正式版、站点身份及 Worker 健康状态。第二条检查两个仓库均为干净且已同步的 main，跟踪本次 GitHub Actions 运行和触发提交。两个 Linux 实例验收通过后，再执行 Worker 测试和部署，保留云端配置。最后复查三站的能力接口和 Worker 使用的 Rust 源码提交。Worker 将指定源码编译为 Wasm，因此它有自己的版本记录。定时任务只覆盖两个 Linux 实例。
+
+任一步失败会停止后续操作。已经成功的站点保留本轮结果。Worker 验收失败后需检查该次部署，脚本不自动回退 Cloudflare 版本。
+
+新版服务器 helper 通过标准输入接收固定清单的 SHA-256，安装前核对。旧版 helper 忽略标准输入，工作流会在更新前后复查清单和回执中的版本，并标注 legacy。只有按下文更新各站 root helper 后，服务器才能在安装前强制核对同一份清单。
 
 正常调度下，新正式版在下一轮、即最长 30 分钟的检查间隔内被发现。GitHub Actions 的排队、调度延迟或服务不可用可能推迟实际执行，因此这个周期不是零延迟或严格 30 分钟的可用性承诺。需要立即更新时，在 main 手动运行工作流，并分别检查两个 job 的结果。
 
 ## 服务器上固定的更新入口
 
-CI 只发送以下固定命令，不上传程序，也不传入任意版本、下载地址、安装路径或服务名：
+CI 固定执行以下命令。标准输入只提供清单摘要，下载位置、安装路径和服务名由服务器控制。
 
     sudo -n /usr/bin/python3 -I /usr/local/libexec/meter-ssmcp-update.py --apply
 

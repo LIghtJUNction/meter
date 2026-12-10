@@ -31,9 +31,11 @@ fi
 ssh-keygen -F "$host_pattern" -f "$deploy_tmp/known_hosts" >/dev/null ||
     fail "DEPLOY_KNOWN_HOSTS has no pinned key for the target"
 
-ssh -F /dev/null -i "$deploy_tmp/key" \
+python3 -I scripts/ssmcp-rollout.py before
+ssh -T -F /dev/null -i "$deploy_tmp/key" \
     -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
     -o "UserKnownHostsFile=$deploy_tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null \
     -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
     -p "$deploy_port" "$DEPLOY_SSH_TARGET" \
-    'sudo -n /usr/bin/python3 -I /usr/local/libexec/meter-ssmcp-update.py --apply'
+    'sudo -n /usr/bin/python3 -I /usr/local/libexec/meter-ssmcp-update.py --apply' \
+    <<< "$SSMCP_MANIFEST_SHA256" | python3 -I scripts/ssmcp-rollout.py after

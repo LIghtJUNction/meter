@@ -236,7 +236,19 @@ def discover(http):
             "native build identity disagrees with manifest")
     for name in BINARIES:
         manifest_asset(manifest, name, BINARY_LIMIT)
-    return manifest, archive
+    return manifest, archive, entry["sha256"]
+
+
+def manifest_constraint(stream):
+    # Old manual and unattended invocations have a terminal or empty stdin.
+    # A CI pin can only reject a release, never select a URL, path or older version.
+    if stream.isatty():
+        return None
+    value = stream.read(66)
+    if not value:
+        return None
+    require(re.fullmatch(rb"[0-9a-f]{64}\n?", value), "invalid manifest constraint")
+    return value.rstrip(b"\n").decode("ascii")
 
 
 class BoundedReader:
@@ -383,7 +395,7 @@ class Updater:
                     raise
                 time.sleep(2)
 
-    def run(self, apply=False):
+    def run(self, apply=False, expected_digest=None):
         directory = self.config.install_dir
         current_versions, old_hashes = {}, {}
         for name in BINARIES:
@@ -394,7 +406,8 @@ class Updater:
             old_hashes[name] = file_hash(path)
         require(len(set(current_versions.values())) == 1, "installed binary versions differ")
         current = current_versions["ssmcp"]
-        manifest, archive = discover(self.http)
+        manifest, archive, digest = discover(self.http)
+        require(expected_digest is None or expected_digest == digest, "latest release changed during rollout")
         candidate = manifest["version"]
         require(version_tuple("v" + candidate) >= version_tuple("v" + current), "release downgrade refused")
         record_path = directory / "RELEASE.json"
@@ -420,7 +433,8 @@ class Updater:
                               "archive_sha256": archive["sha256"]}
         statuses = self.health(old_hashes)
         report = {"status": "update_available", "current_version": current, "candidate_version": candidate,
-                  "resource": self.config.resource, "services": statuses}
+                  "resource": self.config.resource, "services": statuses,
+                  "manifest_sha256": digest, "pinned": expected_digest is not None}
         expected = {name: manifest["assets"][name]["sha256"] for name in BINARIES}
         if current == candidate:
             require(old_hashes == expected, "installed binaries differ from the same official version")
@@ -542,8 +556,9 @@ def main():
             raise UpdateError("update interrupted")
         for signum in HANDLED_SIGNALS:
             signal.signal(signum, interrupted)
+        constraint = manifest_constraint(sys.stdin.buffer) if args.apply else None
         with operation_lock() if args.apply else contextlib.nullcontext():
-            report = Updater(config).run(apply=args.apply)
+            report = Updater(config).run(apply=args.apply, expected_digest=constraint)
         print(json.dumps(report, sort_keys=True))
         return 0
     except (UpdateError, OSError, ValueError, TypeError, tarfile.TarError) as error:
