@@ -48,6 +48,6 @@ path = "/docs/reference"
 operations = ["list", "inspect", "traverse", "read"]
 
 # Further grants use another [[providers.permissions]] table.
-# Supported operations: list, inspect, traverse, read, write, create, call.
-# A call grant to a general shell/MCP endpoint authorizes that endpoint's
-# capabilities; it does not constrain the semantics of commands or tool args.
+# Supported operations: list, inspect, traverse, read, write, create, exec.
+# An exec grant authorizes the exact executable file and permitted descendants.
+# Program arguments remain the responsibility of the executable's publisher.

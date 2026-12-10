@@ -65,7 +65,6 @@ struct ActionSpec {
     visible: Option<bool>,
     mode: Option<String>,
     group: Option<Vec<String>>,
-    read_only: Option<bool>,
     user: Option<String>,
     permissions: Option<String>,
     expires_in: Option<u64>,
@@ -348,7 +347,7 @@ fn operation(name: &str) -> Option<Operation> {
         "traverse" => Operation::Traverse,
         "write" => Operation::Write,
         "create" => Operation::Create,
-        "call" => Operation::Call,
+        "exec" => Operation::Exec,
         "inspect" => Operation::Inspect,
         _ => return None,
     })
@@ -358,9 +357,73 @@ fn mode(value: &str) -> Result<u16> {
     if !(value.len() == 3 || (value.len() == 4 && value.starts_with('0')))
         || !value.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
     {
-        return Err("mode must contain three octal digits".into());
+        return Err("mode must contain three octal digits, optionally prefixed with 0".into());
     }
     Ok(u16::from_str_radix(value, 8)?)
+}
+
+/// Project the current caller's rights without inventing rights absent on the
+/// publisher. The actor is the local owner of a mounted remote filesystem.
+fn decorate_mode(
+    entry: &mut Value,
+    decision: &store::Decision,
+    workload: Option<&crate::wag::Authorization>,
+    resource: &Resource,
+) -> bool {
+    let directory = match entry["kind"].as_str() {
+        Some("file") => false,
+        Some("directory") => true,
+        _ => return false,
+    };
+    let published = entry["mode"]
+        .as_str()
+        .filter(|value| {
+            value.len() == 4
+                && value.starts_with('0')
+                && value.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
+        })
+        .and_then(|value| u16::from_str_radix(value, 8).ok())
+        .unwrap_or(0);
+    let mut bits = if directory && decision.reason == "shared path scaffold" {
+        store::READ | store::EXECUTE
+    } else {
+        decision.permissions
+    };
+    if !directory {
+        bits &= !store::EXECUTE;
+        if decision.exec_allowed {
+            bits |= store::EXECUTE;
+        }
+    }
+    if let Some(grant) = workload {
+        for (bit, operation) in [
+            (store::READ, if directory { "list" } else { "read" }),
+            (store::WRITE, if directory { "create" } else { "write" }),
+            (store::EXECUTE, if directory { "traverse" } else { "exec" }),
+        ] {
+            if !grant.allows(&resource.device, &resource.path, operation) {
+                bits &= !bit;
+            }
+        }
+    }
+    let bits = u16::from(bits);
+    entry["mode"] = json!(format!(
+        "{:04o}",
+        published & ((bits << 6) | (bits << 3) | bits)
+    ));
+    entry["locked"] = json!(decision.locked.is_some());
+    if let Some(object) = entry.as_object_mut() {
+        for field in [
+            "resourceType",
+            "permissions",
+            "nativePermissions",
+            "readOnly",
+            "read_only",
+        ] {
+            object.remove(field);
+        }
+    }
+    true
 }
 
 fn permissions(value: &str) -> Result<u8> {
@@ -491,12 +554,8 @@ fn new_action(
     if spec.kind == "visibility" && spec.visible.is_none() {
         return Err("visible is required".into());
     }
-    if spec.kind == "permissions"
-        && spec.mode.is_none()
-        && spec.group.is_none()
-        && spec.read_only.is_none()
-    {
-        return Err("provide mode, group, or read_only".into());
+    if spec.kind == "permissions" && spec.mode.is_none() && spec.group.is_none() {
+        return Err("provide mode or group".into());
     }
     if spec
         .expires_in
@@ -689,7 +748,7 @@ fn process_workload(
     }
     if query.op == "users" {
         return Ok(json!({"path":"/_users","entries":[{
-            "name":name,"path":format!("/_users/{name}"),"kind":"directory","resourceType":"meta"
+            "name":name,"path":format!("/_users/{name}"),"kind":"directory","mode":"0555"
         }]}));
     }
     // Workload credentials cannot approve changes, manage sharing or inspect human actions.
@@ -720,7 +779,7 @@ fn process_workload(
             }) else {
                 continue;
             };
-            let target = if entry["path"] == resource.path && entry["kind"] == "file" {
+            let target = if entry["path"] == resource.path {
                 resource.clone()
             } else {
                 Resource {
@@ -739,15 +798,9 @@ fn process_workload(
             if !decision.allowed {
                 continue;
             }
-            entry["locked"] = json!(decision.locked.is_some());
-            entry["mode"] = json!(format!("{:03o}", decision.mode));
-            entry["read_only"] = json!(
-                decision.read_only
-                    || entry["readOnly"] == true
-                    || entry["permissions"] == "read-only"
-                    || (!grant.allows(&target.device, &target.path, "write")
-                        && !grant.allows(&target.device, &target.path, "call"))
-            );
+            if !decorate_mode(&mut entry, &decision, Some(grant), &target) {
+                continue;
+            }
             entry["can_manage"] = json!(false);
             if let Some(object) = entry.as_object_mut() {
                 object.remove("access_url");
@@ -774,7 +827,8 @@ fn process_workload(
     );
     Ok(
         json!({"allowed":allowed,"locked":decision.locked.is_some(),"reason":reason,
-        "mode":format!("{:03o}",decision.mode),"read_only":decision.read_only,
+        "mode":format!("{:04o}",decision.mode),"permissions":decision.permissions,
+        "exec_allowed":decision.exec_allowed && grant.allows(&resource.device, &resource.path, "exec"),
         "owner_key":receiver_key(&owner),"name":name,"is_owner":false}),
     )
 }
@@ -863,7 +917,7 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
             })
             .map(|(_, name)| {
                 json!({"name":name,"path":format!("/_users/{name}"),
-                "kind":"directory","resourceType":"meta"})
+                "kind":"directory","mode":"0555"})
             })
             .collect::<Vec<_>>();
         return Ok(json!({"path":"/_users","entries":entries}));
@@ -903,7 +957,7 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
             }) else {
                 continue;
             };
-            let target = if entry["path"] == resource.path && entry["kind"] == "file" {
+            let target = if entry["path"] == resource.path {
                 resource.clone()
             } else {
                 Resource {
@@ -921,17 +975,15 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
                 continue;
             }
             if decision.reason == "name_only" && owner != actor {
-                entries.push(json!({"name":entry["name"],"kind":entry["kind"],
-                    "path":entry["path"],"locked":decision.locked.is_some()}));
+                if matches!(entry["kind"].as_str(), Some("file" | "directory")) {
+                    entries.push(json!({"name":entry["name"],"kind":entry["kind"],
+                        "path":entry["path"],"mode":"0000","locked":decision.locked.is_some()}));
+                }
                 continue;
             }
-            entry["locked"] = json!(decision.locked.is_some());
-            entry["mode"] = json!(format!("{:03o}", decision.mode));
-            entry["read_only"] = json!(
-                decision.read_only
-                    || entry["readOnly"] == true
-                    || entry["permissions"] == "read-only"
-            );
+            if !decorate_mode(&mut entry, &decision, None, &target) {
+                continue;
+            }
             entry["can_manage"] = json!(owner == actor);
             entry["access_url"] = json!(access_url(app, &name, &target));
             entries.push(entry);
@@ -948,7 +1000,7 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
         .ok_or(StatusCode::BAD_REQUEST)?;
     let decision = state.store.check(actor, client, &resource, permission);
     let mut result = json!({"allowed":decision.allowed,"locked":decision.locked.is_some(),"reason":decision.reason,
-        "mode":format!("{:03o}",decision.mode),"read_only":decision.read_only,
+        "mode":format!("{:04o}",decision.mode),"permissions":decision.permissions,"exec_allowed":decision.exec_allowed,
         "owner_key":receiver_key(&owner),"name":name,"is_owner":owner==actor});
     if let Some(locked) = unlock_target(&decision, permission) {
         let action = pending_unlock(app, &mut state, actor, client, locked, name)
@@ -1073,17 +1125,6 @@ fn render_action(app: &App, id: &str, action: &Action, error: Option<&str>) -> R
         if let Some(group) = &action.spec.group {
             let _ = write!(body, "<p>组成员：{}</p>", escape(&group.join(", ")));
         }
-        if let Some(read_only) = action.spec.read_only {
-            let _ = write!(
-                body,
-                "<p>只读限制：{}</p>",
-                if read_only {
-                    "开启"
-                } else {
-                    "关闭；仍受发布端挂载限制"
-                }
-            );
-        }
     }
     if action.spec.kind == "grant" {
         let lifetime = action
@@ -1188,7 +1229,6 @@ fn apply(state: &mut State, action: &Action, submission: &Submission) -> Result<
                         .group
                         .as_ref()
                         .map(|_| action.resolved_group.clone()),
-                    read_only: action.spec.read_only,
                 },
                 expected,
             )?;
@@ -1211,6 +1251,7 @@ fn apply(state: &mut State, action: &Action, submission: &Submission) -> Result<
                         .expires_in
                         .filter(|value| *value > 0)
                         .map_or(0, |seconds| now() + seconds),
+                    permission_version: store::PERMISSION_VERSION,
                 },
                 expected,
             )?;
@@ -1472,13 +1513,13 @@ async fn resource_page(
     );
     let endpoint = format!("{}/resource", prefix(&app));
     let mut body = format!(
-        "<h1>资源访问</h1><p class=\"intro\">{} · {} · <code>{}</code></p><p>权限 <code>{:03o}</code> · {}</p>",
+        "<h1>资源访问</h1><p class=\"intro\">{} · {} · <code>{}</code></p><p>权限 <code>{:04o}</code> · {}</p>",
         escape(&name),
         escape(&resource.device),
         escape(&resource.path),
         decision.mode,
         if decision.read_only {
-            "只读"
+            "旧只读规则仍限制写入；重新设置该路径权限后采用新的权限位"
         } else {
             "按上述权限访问；发布端挂载限制仍然生效"
         }
@@ -1501,6 +1542,9 @@ async fn resource_page(
             body.push_str("<button name=\"kind\" value=\"set_password\">设置口令</button>");
         }
         body.push_str("</form></section><section><h2>访问权限</h2>");
+        if view.permission_version < store::PERMISSION_VERSION {
+            body.push_str("<p>旧权限保留读取和目录访问。确认新的权限位后，x 才授权文件执行。</p>");
+        }
         let group = app
             .directory
             .lock()
@@ -1514,14 +1558,13 @@ async fn resource_page(
             .unwrap_or_default();
         let _ = write!(
             body,
-            "{form_start}<input type=\"hidden\" name=\"kind\" value=\"permissions\"><label>模式（所有者 / 组 / 其他人）<input name=\"mode\" value=\"{:03o}\" pattern=\"[0-7]{{3}}\" maxlength=\"3\" required></label><label>组成员（连接名，逗号分隔）<input name=\"group\" value=\"{}\" maxlength=\"4096\"></label><label><input type=\"checkbox\" name=\"read_only\" value=\"yes\" {}>只读：禁止修改与工具执行</label><p>r=4 读取，w=2 写入，x=1 穿过目录或调用。调用通用 MCP 同时需要 w 和 x。</p><button>确认权限</button></form></section>",
+            "{form_start}<input type=\"hidden\" name=\"kind\" value=\"permissions\"><label>模式（所有者 / 组 / 其他人）<input name=\"mode\" value=\"{:04o}\" pattern=\"0[0-7]{{3}}\" maxlength=\"4\" required></label><label>组成员（连接名，逗号分隔）<input name=\"group\" value=\"{}\" maxlength=\"4096\"></label><p>文件：r 读取，w 写入，x 执行。目录：r+x 列出，x 查找，w+x 创建条目。执行不要求文件可写。</p><button>确认权限</button></form></section>",
             view.mode,
-            escape(&group),
-            if view.read_only { "checked" } else { "" }
+            escape(&group)
         );
         let _ = write!(
             body,
-            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人的连接名<input name=\"user\" required maxlength=\"64\"></label><label>权限<select name=\"permissions\"><option value=\"r-x\">只读和目录访问</option><option value=\"rwx\">读写与工具调用</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>"
+            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人的连接名<input name=\"user\" required maxlength=\"64\"></label><label>权限<select name=\"permissions\"><option value=\"r--\">读取文件</option><option value=\"r-x\">读取、执行与目录访问</option><option value=\"rwx\">读取、写入与执行</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>"
         );
         if !view.grants.is_empty() {
             body.push_str("<h3>已有授权</h3><ul>");
@@ -1561,7 +1604,6 @@ struct ResourceForm {
     kind: String,
     mode: Option<String>,
     group: Option<String>,
-    read_only: Option<String>,
     user: Option<String>,
     permissions: Option<String>,
     expires_in: Option<u64>,
@@ -1606,7 +1648,6 @@ async fn resource_action(
                 .map(str::to_owned)
                 .collect()
         }),
-        read_only: (form.kind == "permissions").then_some(form.read_only.as_deref() == Some("yes")),
         user: form.user,
         permissions: form.permissions,
         expires_in: form.expires_in,
@@ -1734,6 +1775,45 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         (State::open(&File::open(&path).unwrap()).unwrap(), path)
+    }
+
+    #[test]
+    fn decoration_intersects_modes_and_keeps_legacy_search_separate_from_exec() {
+        let resource = Resource {
+            owner: "owner".into(),
+            device: "light".into(),
+            path: "/tool".into(),
+        };
+        let mut decision = store::Decision {
+            allowed: true,
+            locked: None,
+            reason: "allowed".into(),
+            mode: 0o700,
+            read_only: false,
+            permissions: 5,
+            exec_allowed: false,
+        };
+        let mut file = json!({"kind":"file","mode":"0755","readOnly":true,"resourceType":"mcp"});
+        assert!(decorate_mode(&mut file, &decision, None, &resource));
+        assert_eq!(file["mode"], "0444");
+        assert!(file.get("resourceType").is_none());
+        assert!(file.get("readOnly").is_none());
+        let mut directory = json!({"kind":"directory","mode":"0750"});
+        assert!(decorate_mode(&mut directory, &decision, None, &resource));
+        assert_eq!(directory["mode"], "0550");
+        decision.exec_allowed = true;
+        let mut executable = json!({"kind":"file","mode":"0500"});
+        assert!(decorate_mode(&mut executable, &decision, None, &resource));
+        assert_eq!(executable["mode"], "0500");
+        let mut invalid = json!({"kind":"file","mode":"rwx"});
+        assert!(decorate_mode(&mut invalid, &decision, None, &resource));
+        assert_eq!(invalid["mode"], "0000");
+        assert!(!decorate_mode(
+            &mut json!({"kind":"mcp","mode":"0755"}),
+            &decision,
+            None,
+            &resource
+        ));
     }
 
     fn action(revision: u64) -> Action {
@@ -1914,7 +1994,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_lock_does_not_offer_an_unlock_for_forbidden_operations() {
+    fn mode_denial_does_not_offer_an_unlock_for_forbidden_operations() {
         let (mut state, path) = state();
         let resource = action(0).resource;
         state
@@ -1923,7 +2003,7 @@ mod tests {
                 "42",
                 &resource,
                 PolicyChange {
-                    read_only: Some(true),
+                    mode: Some(0o400),
                     ..Default::default()
                 },
                 0,
@@ -1934,11 +2014,10 @@ mod tests {
             .set_password("42", &resource, "test-password", state.store.revision())
             .unwrap();
         let client = "a".repeat(64);
-        for operation in [Operation::Write, Operation::Create, Operation::Call] {
+        for operation in [Operation::Write, Operation::Create, Operation::Exec] {
             let decision = state.store.check("42", &client, &resource, operation);
             assert!(!decision.allowed);
-            assert_eq!(decision.reason, "read-only mount");
-            assert!(decision.locked.is_some());
+            assert_eq!(decision.reason, "permission denied");
             assert!(unlock_target(&decision, operation).is_none());
         }
         let read = state.store.check("42", &client, &resource, Operation::Read);
@@ -1973,6 +2052,7 @@ mod tests {
                         subject: "7".into(),
                         permissions: 5,
                         expires_at: 0,
+                        permission_version: store::PERMISSION_VERSION,
                     },
                     0,
                 )

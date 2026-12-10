@@ -72,19 +72,14 @@ struct Listing {
 struct Entry {
     name: String,
     kind: Kind,
-    #[serde(rename = "resourceType")]
-    resource_type: Option<ResourceType>,
+    mode: String,
     #[serde(rename = "modifiedAt")]
     modified_at: Option<i64>,
-    permissions: Option<String>,
     size: Option<u64>,
     #[serde(default)]
     locked: bool,
     #[serde(default)]
-    read_only: bool,
-    #[serde(default)]
     can_manage: bool,
-    mode: Option<String>,
     access_url: Option<String>,
 }
 
@@ -92,39 +87,22 @@ struct Entry {
 #[serde(rename_all = "lowercase")]
 enum Kind {
     Directory,
-    Mcp,
     File,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum ResourceType {
-    Meta,
-    Skills,
-    Skill,
-    Cli2mcp,
-    Mcp,
-    File,
-    Directory,
-    #[serde(other)]
-    Unknown,
 }
 
 impl Entry {
     fn label(&self) -> &'static str {
-        match self.resource_type {
-            Some(ResourceType::Meta) => "Meta MCP",
-            Some(ResourceType::Skills) => "Skills",
-            Some(ResourceType::Skill) => "Skill",
-            Some(ResourceType::Cli2mcp) => "CLI2MCP",
-            Some(ResourceType::Mcp) => "MCP",
-            Some(ResourceType::File) => "文件",
-            Some(ResourceType::Directory) => "文件夹",
-            _ if self.kind == Kind::File => "文件",
-            _ if self.kind == Kind::Directory => "目录",
-            _ => "MCP",
+        match self.kind {
+            Kind::Directory => "目录",
+            Kind::File => "文件",
         }
     }
+}
+
+fn valid_mode(mode: &str) -> bool {
+    mode.len() == 4
+        && mode.starts_with('0')
+        && mode.bytes().all(|digit| (b'0'..=b'7').contains(&digit))
 }
 
 enum Contents {
@@ -289,7 +267,7 @@ async fn load(
 
     let listing = async {
         let info = rpc_result(initialized, 1).await?;
-        if info["serverInfo"]["name"] != "ssmcp-meta" {
+        if info["serverInfo"]["name"] != "ssmcp-filesystem" {
             return Err(BrowseError::InvalidReply);
         }
         let version = info["protocolVersion"]
@@ -307,15 +285,8 @@ async fn load(
         check_status(&ready)?;
         let arguments = json!({"path": path});
         let command = match view {
-            // Older publishers accept this form for their ASCII-only mount namespace.
-            View::Directory
-                if path
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/._~-!$".contains(&b)) =>
-            {
-                format!("ls {path}")
-            }
             View::Directory => format!("ls {arguments}"),
+            // Every file uses read, including an executable's descriptor.
             View::File => format!("read {arguments}"),
         };
         let response = session_post(json!({
@@ -341,7 +312,12 @@ async fn load(
             }
             return Err(match view {
                 View::File => BrowseError::TextUnavailable,
-                View::Directory if value["content"][0]["text"] == "directory not found" => {
+                View::Directory
+                    if matches!(
+                        value["content"][0]["text"].as_str(),
+                        Some("file not found" | "not a directory")
+                    ) =>
+                {
                     BrowseError::DirectoryMissing
                 }
                 View::Directory => BrowseError::InvalidReply,
@@ -364,7 +340,7 @@ async fn load(
             || !listing
                 .entries
                 .iter()
-                .all(|entry| valid_segment(&entry.name))
+                .all(|entry| valid_segment(&entry.name) && valid_mode(&entry.mode))
         {
             return Err(BrowseError::InvalidReply);
         }
@@ -537,51 +513,25 @@ fn render(
             let summary = if path == DEVICES {
                 format!("{count} 台在线设备 · 选择设备查看挂载")
             } else {
-                format!("{count} 项 · 当前目录的全部挂载与文件")
+                format!("{count} 项")
             };
             let _ = write!(html, r#"<p class="summary">{summary}</p>"#);
-            html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小 / MCP 地址</th></tr></thead><tbody role="rowgroup">"#);
+            html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#);
             for entry in listing.entries {
                 let target = child(path, &entry.name);
-                let name = if entry.name == "$$skills"
-                    && matches!(entry.resource_type, Some(ResourceType::Skills))
-                {
-                    "Skills".to_owned()
-                } else {
-                    escape(&entry.name)
-                };
+                let name = escape(&entry.name);
                 let label = if path == DEVICES {
                     "设备"
                 } else {
                     entry.label()
                 };
                 let modified = modified_time(entry.modified_at);
-                let permissions = escape(
-                    entry
-                        .mode
-                        .as_deref()
-                        .or(entry.permissions.as_deref())
-                        .unwrap_or("—"),
-                );
-                let permissions = if entry.read_only && permissions != "read-only" {
-                    format!("{permissions} · 只读")
-                } else {
-                    permissions
-                };
-                let native = matches!(
-                    entry.resource_type,
-                    Some(ResourceType::Directory | ResourceType::File)
-                ) || entry.kind == Kind::File;
-                let detail = if native {
-                    entry
-                        .size
-                        .map_or_else(|| "—".to_owned(), |size| format!("{size} B"))
-                } else {
-                    escape(&format!("{origin}/mcp{target}"))
-                };
+                let permissions = escape(&entry.mode);
+                let detail = entry
+                    .size
+                    .map_or_else(|| "—".to_owned(), |size| format!("{size} B"));
                 let empty_modified = modified == "—";
-                let empty_permissions = permissions == "—";
-                let empty_detail = native && entry.size.is_none();
+                let empty_detail = entry.size.is_none();
                 let mark = if entry.kind == Kind::Directory {
                     "mark folder"
                 } else {
@@ -613,7 +563,7 @@ fn render(
                 }).unwrap_or_else(|| if entry.locked { "<span class=\"lock-control\" aria-label=\"已锁定\">🔒</span>".into() } else { String::new() });
                 let _ = write!(
                     html,
-                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="{empty_permissions}"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
+                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
                 );
             }
             html.push_str("</tbody></table>");
@@ -684,6 +634,7 @@ mod tests {
 
     const ID: &str = "aabbccdd00112233aabbccdd00112233";
     const FILE: &str = "/文档/<draft>.txt";
+    const TOOL: &str = "/codex/search";
 
     async fn receiver(
         State(session): State<&'static str>,
@@ -697,7 +648,7 @@ mod tests {
                 return (
                     [(SESSION, session)],
                     Json(json!({"jsonrpc":"2.0","id":1,"result":{
-                        "protocolVersion": PROTOCOL, "serverInfo": {"name": "ssmcp-meta"}
+                        "protocolVersion": PROTOCOL, "serverInfo": {"name": "ssmcp-filesystem"}
                     }})),
                 )
                     .into_response();
@@ -710,33 +661,60 @@ mod tests {
                 }
                 assert_eq!(method, "tools/call");
                 assert_eq!(message["params"]["name"], "shell");
-                if message["params"]["arguments"]["command"] == "ls /_hosts" {
-                    json!({"path":"/_hosts","entries":[
-                        {"name":"light","kind":"directory","resourceType":"meta"}
-                    ]})
-                } else if message["params"]["arguments"]["command"] == "ls /" {
-                    json!({"path":"/","entries":[
-                        {"name":"codex","kind":"mcp","resourceType":"mcp"},
-                        {"name":"bin","kind":"directory","resourceType":"directory"},
-                        {"name":"$$skills","kind":"directory","resourceType":"skills"}
-                    ]})
-                } else if message["params"]["arguments"]["command"] == "ls /$$skills" {
-                    json!({"path":"/$$skills","entries":[
-                        {"name":"example-skill","kind":"mcp","resourceType":"skill"}
-                    ]})
-                } else if message["params"]["arguments"]["command"]
-                    == format!("ls {}", json!({"path":"/文档"}))
-                {
-                    json!({"path":"/文档","entries":[
-                        {"name":"<draft>.txt","kind":"file","resourceType":"file","permissions":"0600","modifiedAt":1700000000,"size":14},
-                        {"name":"sub","kind":"directory","resourceType":"directory"}
-                    ]})
-                } else {
-                    assert_eq!(
-                        message["params"]["arguments"]["command"],
-                        format!("read {}", json!({"path":FILE}))
-                    );
-                    json!({"path":FILE,"text":"<script>escaped</script>"})
+                let command = message["params"]["arguments"]["command"].as_str().unwrap();
+                let (verb, arguments) = command.split_once(' ').unwrap();
+                let arguments: Value = serde_json::from_str(arguments).unwrap();
+                let path = arguments["path"].as_str().unwrap();
+                assert_eq!(arguments, json!({"path":path}));
+                match (verb, path) {
+                    ("ls", DEVICES) => json!({"path":DEVICES,"entries":[
+                        {"name":"light","kind":"directory","mode":"0555"}
+                    ]}),
+                    ("ls", "/") => json!({"path":"/","entries":[
+                        {"name":"codex","kind":"directory","mode":"0555"},
+                        {"name":"bin","kind":"directory","mode":"0755"},
+                        {"name":"skills","kind":"directory","mode":"0555"}
+                    ]}),
+                    ("ls", "/skills") => json!({"path":"/skills","entries":[
+                        {"name":"example-skill","kind":"directory","mode":"0555"}
+                    ]}),
+                    ("ls", "/文档") => json!({"path":"/文档","entries":[
+                        {"name":"<draft>.txt","kind":"file","mode":"0600","modifiedAt":1700000000,"size":14},
+                        {"name":"sub","kind":"directory","mode":"0755"}
+                    ]}),
+                    ("ls", "/invalid-mode") => json!({"path":path,"entries":[
+                        {"name":"invalid","kind":"file","mode":"rwx"}
+                    ]}),
+                    ("ls", "/invalid-kind") => json!({"path":path,"entries":[
+                        {"name":"invalid","kind":"mcp","mode":"0500"}
+                    ]}),
+                    ("ls", "/missing-mode") => json!({"path":path,"entries":[
+                        {"name":"invalid","kind":"file"}
+                    ]}),
+                    ("ls", "/locked" | "/external-action" | "/denied") => {
+                        let status = if path == "/denied" {
+                            json!({"status":"permission_denied"})
+                        } else {
+                            let url = if path == "/locked" {
+                                format!(
+                                    "http://{}/_/actions/fixture",
+                                    headers[header::HOST].to_str().unwrap()
+                                )
+                            } else {
+                                "https://untrusted.example/_/actions/fixture".to_owned()
+                            };
+                            json!({"status":"human_action_required","url":url})
+                        };
+                        return Json(json!({"jsonrpc":"2.0","id":2,"result":{
+                            "isError":true,"structuredContent":status
+                        }}))
+                        .into_response();
+                    }
+                    ("read", FILE) => json!({"path":FILE,"text":"<script>escaped</script>"}),
+                    ("read", TOOL) => json!({"path":TOOL,"text":json!({
+                        "name":"search","description":"Search files","inputSchema":{"type":"object"}
+                    }).to_string()}),
+                    _ => panic!("unexpected browser command: {command}"),
                 }
             }
             None => panic!("missing RPC method"),
@@ -763,8 +741,8 @@ mod tests {
             Some(("/_hosts/light", "/"))
         );
         assert_eq!(
-            publisher_target("/_hosts/light/$$skills"),
-            Some(("/_hosts/light", "/$$skills"))
+            publisher_target("/_hosts/light/skills"),
+            Some(("/_hosts/light", "/skills"))
         );
         assert_eq!(publisher_target("/"), None);
     }
@@ -778,7 +756,7 @@ mod tests {
             let devices: super::Listing = serde_json::from_value(json!({
                 "path":DEVICES,
                 "entries":(0..130).map(|i| json!({
-                    "name":format!("device-{i:03}"), "kind":"directory", "resourceType":"meta"
+                    "name":format!("device-{i:03}"), "kind":"directory", "mode":"0555"
                 })).collect::<Vec<_>>()
             }))
             .unwrap();
@@ -804,12 +782,13 @@ mod tests {
             let path = "/_hosts/light";
             let listing: super::Listing = serde_json::from_value(json!({
                 "path":"/", "entries":[
-                    {"name":"文档 与 项目","kind":"directory","resourceType":"directory"},
-                    {"name":"SKILLS.md","kind":"file","resourceType":"file","permissions":"read-only","size":4767},
-                    {"name":"$$skills","kind":"directory","resourceType":"skills"},
-                    {"name":"bash","kind":"mcp","resourceType":"cli2mcp"},
-                    {"name":"p2mcp","kind":"mcp","resourceType":"mcp"},
-                    {"name":"很长的文件名-".repeat(10)+"说明.txt","kind":"file","resourceType":"file","permissions":"read-only","size":1234}
+                    {"name":"文档 与 项目","kind":"directory","mode":"0755"},
+                    {"name":"SKILLS.md","kind":"file","mode":"0444","size":4767},
+                    {"name":"skills","kind":"directory","mode":"0000","locked":true,"can_manage":true,
+                     "access_url":format!("{origin}{}/resource?path=skills", if page == super::HOSTED_PAGE { "/ssmcp/_" } else { "/_" })},
+                    {"name":"bash","kind":"file","mode":"0500","size":123},
+                    {"name":"p2mcp","kind":"directory","mode":"0555"},
+                    {"name":"很长的文件名-".repeat(10)+"说明.txt","kind":"file","mode":"0444","size":1234}
                 ]
             })).unwrap();
             let document = html(render(
@@ -821,11 +800,21 @@ mod tests {
             ))
             .await;
             assert!(document.contains("6 项"));
-            assert!(document.contains(&format!("{origin}/mcp/_hosts/light/p2mcp")));
+            assert!(document.contains(&format!(r#"href="{page}?path=%2F_hosts%2Flight%2Fp2mcp""#)));
+            assert!(!document.contains(&format!("{origin}/mcp/")));
             assert!(document.contains(&format!(
                 r#"href="{page}?path=%2F_hosts%2Flight%2FSKILLS.md&amp;preview=true""#
             )));
-            assert!(document.contains("read-only"));
+            assert!(document.contains("0444"));
+            assert!(document.contains("0500"));
+            assert!(document.contains("0000"));
+            assert!(document.contains("资源已锁定，打开访问设置"));
+            assert!(document.contains(&format!(
+                r#"href="{page}?path=%2F_hosts%2Flight%2Fbash&amp;preview=true""#
+            )));
+            assert!(!document.contains("read-only"));
+            assert!(!document.contains("Meta MCP"));
+            assert!(!document.contains("CLI2MCP"));
             assert!(document.contains("1234 B"));
             assert!(!document.contains("默认挂载"));
             if let Ok(directory) = std::env::var("METER_BROWSER_HTML_DIR") {
@@ -842,7 +831,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browses_and_previews_native_mounts_with_a_closed_rpc_session() {
+    async fn browses_files_and_directories_with_a_closed_rpc_session() {
         browse_native_mounts(ID).await;
     }
 
@@ -875,7 +864,7 @@ mod tests {
                             [(SESSION, id)],
                             Json(json!({"jsonrpc":"2.0","id":1,"result":{
                                 "protocolVersion": PROTOCOL,
-                                "serverInfo": {"name": "ssmcp-meta"}
+                                "serverInfo": {"name": "ssmcp-filesystem"}
                             }})),
                         )
                     }
@@ -933,7 +922,7 @@ mod tests {
         .await;
         assert!(root.contains("codex"));
         assert!(root.contains(">bin</span></a>"));
-        assert!(root.contains(r#"href="/account/mounts?path=%2F%24%24skills""#));
+        assert!(root.contains(r#"href="/account/mounts?path=%2Fskills""#));
         let devices = load(
             &client,
             &endpoint,
@@ -951,7 +940,7 @@ mod tests {
         ))
         .await;
         assert!(devices.contains(r#"href="/account/mounts?path=%2F_hosts%2Flight""#));
-        let (device, path) = publisher_target("/_hosts/light/$$skills").expect("device skills");
+        let (device, path) = publisher_target("/_hosts/light/skills").expect("device skills");
         let skills = load(&client, &endpoint, "browser-account", path, View::Directory).await;
         let skills = html(render(
             "https://test.example",
@@ -962,7 +951,11 @@ mod tests {
         ))
         .await;
         assert!(skills.contains("example-skill"));
-        assert!(skills.contains("https://test.example/mcp/_hosts/light/$$skills/example-skill"));
+        assert!(
+            skills.contains(
+                r#"href="/account/mounts?path=%2F_hosts%2Flight%2Fskills%2Fexample-skill""#
+            )
+        );
         let list = load(
             &client,
             &endpoint,
@@ -997,7 +990,69 @@ mod tests {
         .await;
         assert!(file.contains("&lt;script&gt;escaped&lt;/script&gt;"));
         assert!(!file.contains("<script>"));
-        assert_eq!(deletes.load(Ordering::Relaxed), 5);
+        let preview = load(&client, &endpoint, "browser-account", TOOL, View::File).await;
+        let executable = html(render(
+            "https://test.example",
+            super::PAGE,
+            TOOL,
+            View::File,
+            preview,
+        ))
+        .await;
+        assert!(executable.contains("inputSchema"));
+        assert!(executable.contains("Search files"));
+
+        let locked = load(
+            &client,
+            &endpoint,
+            "browser-account",
+            "/locked",
+            View::Directory,
+        )
+        .await;
+        assert!(matches!(&locked, Err(BrowseError::HumanAction(_))));
+        let locked = html(render(
+            "https://test.example",
+            super::PAGE,
+            "/locked",
+            View::Directory,
+            locked,
+        ))
+        .await;
+        assert!(locked.contains("打开解锁页面"));
+        assert!(locked.contains("/_/actions/fixture"));
+
+        let denied = load(
+            &client,
+            &endpoint,
+            "browser-account",
+            "/denied",
+            View::Directory,
+        )
+        .await;
+        assert!(matches!(&denied, Err(BrowseError::Denied)));
+        assert_eq!(
+            render(
+                "https://test.example",
+                super::PAGE,
+                "/denied",
+                View::Directory,
+                denied,
+            )
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        for path in [
+            "/invalid-mode",
+            "/invalid-kind",
+            "/missing-mode",
+            "/external-action",
+        ] {
+            let invalid = load(&client, &endpoint, "browser-account", path, View::Directory).await;
+            assert!(matches!(invalid, Err(BrowseError::InvalidReply)), "{path}");
+        }
+        assert_eq!(deletes.load(Ordering::Relaxed), 12);
         assert_eq!(
             render(
                 "https://test.example",

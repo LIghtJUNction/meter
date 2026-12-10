@@ -356,7 +356,7 @@ impl Service {
                                     | "traverse"
                                     | "write"
                                     | "create"
-                                    | "call"
+                                    | "exec"
                                     | "inspect"
                             )
                         })

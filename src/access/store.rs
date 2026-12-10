@@ -26,6 +26,15 @@ const MAX_ATTEMPTS: u8 = 5;
 pub const READ: u8 = 4;
 pub const WRITE: u8 = 2;
 pub const EXECUTE: u8 = 1;
+pub const PERMISSION_VERSION: u8 = 2;
+
+fn legacy_permission_version() -> u8 {
+    1
+}
+
+fn unrestricted_grant_mask() -> u8 {
+    7
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +52,7 @@ pub enum Operation {
     Write,
     /// The resource is the directory in which an entry will be created.
     Create,
-    Call,
+    Exec,
     /// Permission-aware metadata, including a visible lock indicator.
     Inspect,
 }
@@ -55,6 +64,10 @@ pub struct Decision {
     pub reason: String,
     pub mode: u16,
     pub read_only: bool,
+    /// Effective rw/search bits for this actor; file execution is separate.
+    pub permissions: u8,
+    /// Legacy directory-search grants never silently become executable files.
+    pub exec_allowed: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -64,6 +77,8 @@ pub struct Grant {
     pub permissions: u8,
     /// Zero means no expiry.
     pub expires_at: u64,
+    #[serde(default = "legacy_permission_version")]
+    pub permission_version: u8,
 }
 
 /// Safe to return to an authenticated owner; password material is omitted.
@@ -71,7 +86,7 @@ pub struct Grant {
 pub struct PolicyView {
     pub mode: u16,
     pub group: Vec<String>,
-    pub read_only: bool,
+    pub permission_version: u8,
     pub grants: Vec<Grant>,
     /// Whether this exact resource has its own password lock.
     pub locked: bool,
@@ -84,7 +99,6 @@ pub struct PolicyView {
 pub struct PolicyChange {
     pub mode: Option<u16>,
     pub group: Option<Vec<String>>,
-    pub read_only: Option<bool>,
 }
 
 // These types deliberately have no Debug implementation. Only the private disk
@@ -102,7 +116,12 @@ struct Password {
 struct Policy {
     mode: u16,
     group: Vec<String>,
+    // Retained only to load old policies without deleting or broadening them.
     read_only: bool,
+    #[serde(default = "legacy_permission_version")]
+    permission_version: u8,
+    #[serde(default = "unrestricted_grant_mask")]
+    grant_mask: u8,
     grants: Vec<Grant>,
     password: Option<Password>,
     version: u64,
@@ -114,6 +133,8 @@ impl Default for Policy {
             mode: 0o700,
             group: Vec::new(),
             read_only: false,
+            permission_version: PERMISSION_VERSION,
+            grant_mask: 7,
             grants: Vec::new(),
             password: None,
             version: 0,
@@ -281,7 +302,7 @@ impl Store {
                     return Err(invalid("access store exceeds size limit"));
                 }
                 let disk: DiskState = serde_json::from_slice(&bytes)?;
-                if disk.schema != 1
+                if !matches!(disk.schema, 1 | 2)
                     || disk.rules.len() > MAX_RULES
                     || disk.visible.len() > MAX_RULES
                 {
@@ -333,7 +354,7 @@ impl Store {
         PolicyView {
             mode: policy.mode,
             group: policy.group,
-            read_only: policy.read_only,
+            permission_version: policy.permission_version,
             grants: policy.grants,
             locked: policy.password.is_some(),
             version: self.state.revision,
@@ -352,6 +373,8 @@ impl Store {
             if let Some(policy) = self.state.rules.get(&ancestor) {
                 inherited.mode = policy.mode;
                 inherited.group = policy.group.clone();
+                inherited.permission_version = policy.permission_version;
+                inherited.grant_mask = policy.grant_mask;
             }
         }
         // Passwords, shares, and read-only limits remain on their original
@@ -359,7 +382,7 @@ impl Store {
         inherited
     }
 
-    /// Every actual operation, including calls in resumed sessions, must use this
+    /// Every actual operation, including execution in resumed sessions, must use this
     /// method. Inspect exposes only metadata: it may return allowed with a lock.
     pub fn check(
         &self,
@@ -374,6 +397,8 @@ impl Store {
             reason: reason.to_owned(),
             mode: 0o700,
             read_only: false,
+            permissions: 0,
+            exec_allowed: false,
         };
         if self.failed {
             return deny("access store unavailable");
@@ -386,6 +411,7 @@ impl Store {
         let default = Policy::default();
         let mut policy = &default;
         let mut inherited_grant = 0u8;
+        let mut executable_grant = 0u8;
         let mut read_only = false;
         let mut first_lock = None;
         let scaffold = self.has_descendant_grant(actor, resource, now);
@@ -399,6 +425,9 @@ impl Store {
                 for grant in &explicit.grants {
                     if grant.subject == actor && active(grant, now) {
                         inherited_grant |= grant.permissions;
+                        if grant.permission_version == PERMISSION_VERSION {
+                            executable_grant |= grant.permissions;
+                        }
                     }
                 }
                 if explicit.password.is_some()
@@ -408,7 +437,8 @@ impl Store {
                     first_lock = Some(ancestor.clone());
                 }
             }
-            let permissions = class_permissions(policy, actor, &resource.owner) | inherited_grant;
+            let permissions = class_permissions(policy, actor, &resource.owner)
+                | (inherited_grant & policy.grant_mask);
             // A real directory read permission exposes immediate child names even
             // without search permission. Synthetic shared-path ancestors do not.
             if index + 2 == path.len() {
@@ -422,7 +452,13 @@ impl Store {
             }
         }
 
-        let permissions = class_permissions(policy, actor, &resource.owner) | inherited_grant;
+        let permissions = class_permissions(policy, actor, &resource.owner)
+            | (inherited_grant & policy.grant_mask);
+        let executable = (if policy.permission_version == PERMISSION_VERSION {
+            class_permissions(policy, actor, &resource.owner)
+        } else {
+            0
+        }) | (executable_grant & policy.grant_mask);
         let can_scaffold = scaffold
             && matches!(
                 operation,
@@ -430,12 +466,12 @@ impl Store {
             );
         let target_allowed = can_scaffold
             || match operation {
-                Operation::List | Operation::Read => permissions & READ != 0,
+                Operation::List => permissions & (READ | EXECUTE) == (READ | EXECUTE),
+                Operation::Read => permissions & READ != 0,
                 Operation::Traverse => permissions & EXECUTE != 0,
                 Operation::Write => permissions & WRITE != 0,
-                Operation::Create | Operation::Call => {
-                    permissions & (WRITE | EXECUTE) == (WRITE | EXECUTE)
-                }
+                Operation::Create => permissions & (WRITE | EXECUTE) == (WRITE | EXECUTE),
+                Operation::Exec => executable & EXECUTE != 0,
                 Operation::Inspect => actor == resource.owner || permissions != 0,
             };
         let mut result = Decision {
@@ -444,6 +480,12 @@ impl Store {
             reason: "permission denied".to_owned(),
             mode: policy.mode,
             read_only,
+            permissions: if traversal && first_lock.is_none() {
+                permissions & if read_only { !WRITE } else { 7 }
+            } else {
+                0
+            },
+            exec_allowed: traversal && first_lock.is_none() && executable & EXECUTE != 0,
         };
         if !traversal || !target_allowed {
             if operation == Operation::Inspect && parent_name_access {
@@ -455,12 +497,7 @@ impl Store {
         }
         // Do not reveal password-protected ancestors to identities with no access.
         result.locked = first_lock;
-        if read_only
-            && matches!(
-                operation,
-                Operation::Write | Operation::Create | Operation::Call
-            )
-        {
+        if read_only && matches!(operation, Operation::Write | Operation::Create) {
             result.reason = "read-only mount".to_owned();
         } else if result.locked.is_some() && operation != Operation::Inspect {
             result.reason = "human unlock required".to_owned();
@@ -581,12 +618,12 @@ impl Store {
         self.modify(actor, resource, expected, |policy| {
             if let Some(mode) = change.mode {
                 policy.mode = mode;
+                policy.permission_version = PERMISSION_VERSION;
+                policy.grant_mask = ((mode >> 3) & 7) as u8;
+                policy.read_only = false;
             }
             if let Some(group) = change.group {
                 policy.group = group;
-            }
-            if let Some(read_only) = change.read_only {
-                policy.read_only = read_only;
             }
             Ok(())
         })
@@ -596,17 +633,21 @@ impl Store {
         &mut self,
         actor: &str,
         resource: &Resource,
-        grant: Grant,
+        mut grant: Grant,
         expected: u64,
     ) -> crate::Result<u64> {
         if !valid_subject(&grant.subject)
             || grant.permissions == 0
             || grant.permissions > 7
+            || !matches!(grant.permission_version, 1 | PERMISSION_VERSION)
             || (grant.expires_at != 0 && grant.expires_at <= crate::commerce::now())
         {
             return Err(invalid("invalid grant subject, permissions or expiry"));
         }
+        // Only an explicit new share promotes this named grant to file execution.
+        grant.permission_version = PERMISSION_VERSION;
         self.modify(actor, resource, expected, |policy| {
+            policy.grant_mask |= grant.permissions;
             policy
                 .grants
                 .retain(|existing| existing.subject != grant.subject);
@@ -830,7 +871,7 @@ impl Store {
 
     fn commit(&mut self, next: State) -> crate::Result<u64> {
         let disk = DiskState {
-            schema: 1,
+            schema: 2,
             revision: next.revision,
             visible: next.visible.clone(),
             rules: next
@@ -884,6 +925,8 @@ impl Store {
 fn validate_policy(resource: &Resource, policy: &Policy, revision: u64) -> crate::Result<()> {
     if !valid_resource(resource)
         || policy.mode & !0o777 != 0
+        || !matches!(policy.permission_version, 1 | PERMISSION_VERSION)
+        || policy.grant_mask > 7
         || policy.version > revision
         || policy.group.len() > MAX_MEMBERS
         || policy.grants.len() > MAX_MEMBERS
@@ -896,6 +939,7 @@ fn validate_policy(resource: &Resource, policy: &Policy, revision: u64) -> crate
         if !valid_subject(&grant.subject)
             || grant.permissions == 0
             || grant.permissions > 7
+            || !matches!(grant.permission_version, 1 | PERMISSION_VERSION)
             || !subjects.insert(&grant.subject)
         {
             return Err(invalid("invalid or duplicate access grant"));
@@ -984,6 +1028,7 @@ mod tests {
                     subject: subject.into(),
                     permissions,
                     expires_at: 0,
+                    permission_version: PERMISSION_VERSION,
                 },
                 store.revision(),
             )
@@ -1030,7 +1075,6 @@ mod tests {
                 PolicyChange {
                     mode: Some(0o751),
                     group: Some(vec!["member".into()]),
-                    read_only: None,
                 },
                 0,
             )
@@ -1058,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_read_without_search_exposes_only_immediate_names() {
+    fn directory_listing_requires_read_and_search() {
         let directory = TestDirectory::new();
         let mut store = directory.store();
         store
@@ -1073,7 +1117,7 @@ mod tests {
             )
             .unwrap();
         assert!(
-            store
+            !store
                 .check("guest", "agent", &resource("/"), Operation::List)
                 .allowed
         );
@@ -1130,7 +1174,7 @@ mod tests {
         );
         assert!(
             !store
-                .check("guest", "agent", &resource("/private"), Operation::Call)
+                .check("guest", "agent", &resource("/private"), Operation::Exec)
                 .allowed
         );
     }
@@ -1202,66 +1246,188 @@ mod tests {
     }
 
     #[test]
-    fn read_only_caps_owner_and_granted_calls() {
+    fn legacy_permissions_preserve_traversal_without_granting_execution() {
         let directory = TestDirectory::new();
         let mut store = directory.store();
-        share(&mut store, "/docs", "guest", 7);
-        store
-            .update(
-                "owner",
-                &resource("/docs"),
-                PolicyChange {
-                    read_only: Some(true),
-                    ..Default::default()
-                },
-                store.revision(),
-            )
-            .unwrap();
-        store
-            .update(
-                "owner",
-                &resource("/docs/sub"),
-                PolicyChange {
-                    read_only: Some(false),
-                    ..Default::default()
-                },
-                store.revision(),
-            )
-            .unwrap();
+        share(&mut store, "/docs", "guest", READ | EXECUTE);
+        let revision = store.revision();
+        let policy = store.state.rules.get_mut(&resource("/docs")).unwrap();
+        policy.permission_version = 1;
+        policy.grants[0].permission_version = 1;
+        policy.read_only = true;
+        // Exercise the schema-1 on-disk migration, including missing new fields.
+        let mut disk = serde_json::json!({
+            "schema": 1, "revision": revision, "visible": [],
+            "rules": [{"resource": resource("/docs"), "policy": policy}]
+        });
+        let old = disk["rules"][0]["policy"].as_object_mut().unwrap();
+        old.remove("permission_version");
+        old.remove("grant_mask");
+        for grant in old.get_mut("grants").unwrap().as_array_mut().unwrap() {
+            grant.as_object_mut().unwrap().remove("permission_version");
+        }
+        store.persist(&serde_json::to_vec(&disk).unwrap()).unwrap();
+        let mut store = directory.store();
         for actor in ["owner", "guest"] {
             assert!(
                 store
-                    .check(actor, "agent", &resource("/docs/sub/file"), Operation::Read)
+                    .check(actor, "agent", &resource("/docs"), Operation::List)
                     .allowed
             );
-            for operation in [Operation::Write, Operation::Create, Operation::Call] {
-                let decision = store.check(actor, "agent", &resource("/docs/sub/file"), operation);
-                assert!(!decision.allowed);
-                assert!(decision.read_only);
-            }
+            assert!(
+                store
+                    .check(actor, "agent", &resource("/docs/file"), Operation::Read)
+                    .allowed
+            );
+            assert!(
+                !store
+                    .check(actor, "agent", &resource("/docs/file"), Operation::Exec)
+                    .allowed
+            );
+            assert!(
+                !store
+                    .check(actor, "agent", &resource("/docs/file"), Operation::Write)
+                    .allowed
+            );
         }
-    }
-
-    #[test]
-    fn arbitrary_tool_call_requires_both_write_and_execute() {
-        let directory = TestDirectory::new();
-        let mut store = directory.store();
-        share(&mut store, "/tools", "guest", READ | EXECUTE);
+        // A password-only update must not reinterpret inherited x as file execution.
+        store
+            .set_password(
+                "owner",
+                &resource("/docs/file"),
+                "test-password",
+                store.revision(),
+            )
+            .unwrap();
+        store
+            .unlock("guest", "agent", &resource("/docs/file"), "test-password")
+            .unwrap();
         assert!(
             !store
-                .check("guest", "agent", &resource("/tools"), Operation::Call)
+                .check("guest", "agent", &resource("/docs/file"), Operation::Exec)
                 .allowed
         );
-        share(&mut store, "/tools", "guest", WRITE | EXECUTE);
+        store
+            .remove_password("owner", &resource("/docs/file"), store.revision())
+            .unwrap();
+        share(&mut store, "/docs/file", "guest", READ | EXECUTE);
         assert!(
             store
-                .check("guest", "agent", &resource("/tools"), Operation::Call)
+                .check("guest", "agent", &resource("/docs/file"), Operation::Exec)
+                .allowed
+        );
+        assert!(
+            !store
+                .check("guest", "agent", &resource("/docs/file"), Operation::Write)
+                .allowed
+        );
+        store
+            .update(
+                "owner",
+                &resource("/docs/file"),
+                PolicyChange {
+                    mode: Some(0o500),
+                    ..Default::default()
+                },
+                store.revision(),
+            )
+            .unwrap();
+        assert!(
+            store
+                .check("owner", "agent", &resource("/docs/file"), Operation::Exec)
+                .allowed
+        );
+        assert!(
+            !store
+                .check("guest", "agent", &resource("/docs/file"), Operation::Exec)
+                .allowed
+        );
+        // Persistence keeps the migration markers; another restart cannot widen it.
+        let store = directory.store();
+        assert!(
+            store
+                .check("owner", "agent", &resource("/docs/file"), Operation::Exec)
+                .allowed
+        );
+        assert!(
+            !store
+                .check("guest", "agent", &resource("/docs/file"), Operation::Exec)
                 .allowed
         );
     }
 
     #[test]
-    fn adding_a_lock_or_read_only_limit_preserves_inherited_mode() {
+    fn executable_files_require_x_without_write_and_chmod_caps_inherited_grants() {
+        let directory = TestDirectory::new();
+        let mut store = directory.store();
+        assert!(
+            store
+                .check("owner", "agent", &resource("/new/tool"), Operation::Exec)
+                .allowed
+        );
+        share(&mut store, "/tools", "guest", READ | EXECUTE);
+        assert!(
+            store
+                .check("guest", "agent", &resource("/tools/run"), Operation::Exec)
+                .allowed
+        );
+        assert!(
+            !store
+                .check("guest", "agent", &resource("/tools/run"), Operation::Write)
+                .allowed
+        );
+        store
+            .update(
+                "owner",
+                &resource("/tools/run"),
+                PolicyChange {
+                    mode: Some(0o600),
+                    ..Default::default()
+                },
+                store.revision(),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .check("guest", "agent", &resource("/tools/run"), Operation::Exec)
+                .allowed
+        );
+        assert!(
+            !store
+                .check("owner", "agent", &resource("/tools/run"), Operation::Exec)
+                .allowed
+        );
+        assert!(
+            store
+                .check("guest", "agent", &resource("/tools/other"), Operation::Exec)
+                .allowed
+        );
+        share(&mut store, "/tools/run", "guest", EXECUTE);
+        assert!(
+            store
+                .check("guest", "agent", &resource("/tools/run"), Operation::Exec)
+                .allowed
+        );
+        store
+            .update(
+                "owner",
+                &resource("/tools"),
+                PolicyChange {
+                    mode: Some(0o600),
+                    ..Default::default()
+                },
+                store.revision(),
+            )
+            .unwrap();
+        assert!(
+            !store
+                .check("owner", "agent", &resource("/tools/run"), Operation::Exec)
+                .allowed
+        );
+    }
+
+    #[test]
+    fn adding_a_lock_preserves_inherited_mode() {
         let directory = TestDirectory::new();
         let mut store = directory.store();
         store
@@ -1290,22 +1456,6 @@ mod tests {
         assert!(
             store
                 .check("guest", "agent", &resource("/docs/file"), Operation::Read)
-                .allowed
-        );
-        store
-            .update(
-                "owner",
-                &resource("/other"),
-                PolicyChange {
-                    read_only: Some(true),
-                    ..Default::default()
-                },
-                store.revision(),
-            )
-            .unwrap();
-        assert!(
-            store
-                .check("guest", "agent", &resource("/other/file"), Operation::Read)
                 .allowed
         );
     }
