@@ -84,6 +84,10 @@ login_path = "/ssmcp/oauth/github"
 
 Forward the configured login and callback paths to Meter. If the primary application shares the exact callback, route that path to Meter when the OAuth `state` matches `^meter-[A-Za-z0-9_-]{43}$`. Forward other states to the primary application. Keep the original query, public Host and flow cookies on both routes. This prefix selects the upstream only. Meter validates the signed flow cookie, exact state and PKCE before exchanging a code.
 
+## Relay configuration
+
+[Cloud instructions, skills and billing modes](DEPLOYMENT.md#云端-agentsmd-与技能) have separate settings per relay. Operators can [check or update the three relays](SSMCP-UPDATE.md) from a single command.
+
 ## Account administration
 
 Users can set a connection name and a private welcome message at `/account/settings`. Meter preserves migrated names, previous aliases, and monthly rename history in the account directory. The receiver accepts the new name with the same account token. Accounting uses the durable GitHub ID.
@@ -94,7 +98,7 @@ Set `admin_github_ids` to the operators’ numeric GitHub IDs. The `/account/adm
 
 Meter binds checkout prices and inventory to its server configuration. The browser return page displays order state. Only a verified Waffo event can move an order to paid. The existing quota journal records credits by order ID and handles replay after a crash between crediting and updating the order status.
 
-A receiver can reserve traffic through `POST /internal/reserve`. Send its GitHub account Bearer token, the shared credential in `X-Meter-Key`, and a JSON object with `uploaded` and `bytes`. A successful reservation returns 204. A quota rejection returns 402. The call is a durable debit, so transport code must account for ambiguous failures before it enables automatic retries.
+A receiver can reserve traffic through `POST /internal/reserve`. Send its GitHub account Bearer token, the shared credential in `X-Meter-Key`, and a JSON object with `uploaded` and `bytes`. A successful reservation returns 204. A quota rejection returns 402. In a metered mode the call may debit usage. Account for ambiguous failures before retrying. In free mode it still checks authorization and frame size.
 
 ## Production migration
 

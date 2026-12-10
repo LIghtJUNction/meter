@@ -127,12 +127,44 @@ GitHub REST 提交字段、权限与冲突语义见 [Repository contents API](ht
 3. 同一文档打开两个编辑页面；第一份提交后，第二份以旧 SHA 提交应提示冲突并保留草稿。未登录及跨站提交应被拒绝，配置文档目录之外的路径不可提交。
 4. 确认部署和文档写入均未替换生产配置或数据库；文档凭据与缓存未写入 Git 仓库或 Actions 制品。使用测试文档完成验收，避免改动正式内容。
 
-## 配置站点的 SKILLS.md
+## 云端 AGENTS.md 与技能
 
-从 SSMCP 源码安装根目录的 `SKILLS.md` 作为唯一默认内容。Meter 的服务环境变量 `SSMCP_SKILLS_DEFAULT` 指向这份只读文件。网站通过 `/SKILLS.md` 提供当前 Markdown，管理员从 `/account/admin/skills` 编辑。保存后内容持久化到 Meter 的 `state_dir/SKILLS.md`，无需重启。未保存时使用默认内容。
+登录后从账户页或挂载资源页进入「云端上下文」。独立站入口为 `/account/context`，托管站入口为 `/ssmcp/oauth/context`。反向代理应保留原始 Host 并转发对应前缀。仅允许接收端在回环地址访问 `/internal/access` 与 `/internal/reserve`。
 
-在同站的 `ssmcpd` 服务设置 `SSMCP_SKILLS_FILE`，指向同一个 `state_dir/SKILLS.md` 文件。接收端需要此文件的读取权限以及父目录的遍历权限。商业部署中，MCP 资源树的 `read /SKILLS.md` 每次请求读取该文件。文件尚不存在时，接收端使用随二进制发布的 SSMCP 默认指南。
+| 作用范围 | MCP 必读文件 | 技能目录 | 编辑者 |
+| --- | --- | --- | --- |
+| 本站 | `/AGENTS.md` | `/_skills` | 本站管理员 |
+| 当前账号 | `/_users/me/AGENTS.md` | `/_users/me/_skills` | 登录用户本人 |
+| 当前账号的设备 | `/_hosts/light/AGENTS.md` | `/_hosts/light/_skills` | 登录用户本人 |
 
-LMM API 的指南入口是 `/ssmcp/docs/_/skills/raw`，编辑入口是 `/ssmcp/docs/_/skills`。沿用 `/ssmcp/docs/` 反向代理和本站 OIDC 登录。该 Meter 的 `SSMCP_SKILLS_OIDC_ADMINS` 是以空格分隔的本站 OIDC subject 白名单。管理员职责变化时同步更新此名单。两个站点分别设置各自的名单与文件路径。
+`me` 固定指代登录账号。把 `light` 换成设备名。网页可预填离线设备，MCP 需要设备在线才可读取它的上下文。相同设备名在不同账号下各自保存。Markdown 只描述任务，读写和执行权限仍由中继和发布端控制。服务器规则可公开，任何层级都不应写入密钥。
 
-Meter 与接收端使用不同系统用户时，在二者的服务环境中设置同一 `SSMCP_SKILLS_FILE`，放在专用目录内。目录由 Meter 用户持有，组为接收端组，权限 `2750`。Meter 服务需要该目录的写权限。每次保存通过原子替换发布组可读文件，接收端只需读取权限。
+打开目标层的规则文件，选择「在这一层添加技能」，输入名称并保存。技能名最多 64 个 ASCII 字符，以字母、数字或下划线开头，后续可含点号和连字符。每个账号最多配置 64 台设备，每层最多存放 64 个技能。单个文件上限 64 KiB。系统按文件原子替换，提交旧版本时返回 409 并保留草稿。移除个人或设备规则会恢复空内容。MCP 可以列目录、查看元数据和读取内容，普通工具调用无法修改这些规则。
+
+Meter 默认在 `state_dir/AGENTS.md` 保存服务器规则，首次读取时兼容原 `state_dir/SKILLS.md`。显式文件位置优先用 `SSMCP_AGENTS_FILE`，兼容 `SSMCP_SKILLS_FILE`。默认内容优先用 `SSMCP_AGENTS_DEFAULT`，兼容 `SSMCP_SKILLS_DEFAULT`。都未配置时使用内置简短说明。已启用原站点指南的部署继续支持 `/SKILLS.md`、`/account/admin/skills` 和 `/ssmcp/docs/_/skills`。旧的 `SSMCP_SKILLS_OIDC_ADMINS` 只授予服务器文档编辑权。
+
+私有资料在 `state_dir/contexts/users/<账号标识>/` 下，设备层再加 `hosts/<设备名>/`，技能保存在对应层的 `skills/<名称>/SKILL.md`。服务器技能保存在 `state_dir/contexts/server/skills/`。目录由 Meter 创建为 0700，私有文件为 0600。备份应和账户数据一起保护。使用旧版接收端过渡时，只共享服务器指南文件，避免让接收端直接访问用户目录。
+
+## 实例设置与管理
+
+独立站通过 `admin_github_ids` 指定 GitHub 数字 ID，后台为 `/account/admin`。使用本站 OIDC 和 profile handles 的托管站，通过顶层 `admin_oidc` 指定发行者与稳定的 subject，后台为 `/ssmcp/oauth/admin`。登录名和显示名不会授予权限。各实例分别配置，未配置的管理员列表默认为空。
+
+```toml
+billing_mode = "free"
+admin_github_ids = [123456]
+# 托管站示例，须与已配置的 OIDC 发行者完全一致
+# admin_oidc = [{ issuer = "https://accounts.example.com", subject = "user-123" }]
+```
+
+将示例值换成本实例的身份信息。启动时读取 `billing_mode`，省略时按原有供应商配置推断，默认使用月配额。
+
+| 模式 | 供应商设置 | 流量行为 |
+| --- | --- | --- |
+| `free` | 关闭 commerce，移除 lmm_wallet | 不写流量流水，不扣余额，登录和访问控制继续生效 |
+| `quota` | 关闭 commerce，移除 lmm_wallet | 使用月配额，默认 1 GB |
+| `prepaid` | 启用 commerce | 使用月配额和已购流量 |
+| `wallet` | 配置 lmm_wallet，关闭 commerce | 按使用量向钱包结算 |
+
+配置冲突会终止启动。切换模式前先处理未结算订单并保留原有账本。恢复配额后，历史用量继续生效。免费模式保留发布设备数量策略。
+
+客户端用 `GET /oauth/relay/v1` 发现独立站能力，托管站使用 `GET /ssmcp/oauth/relay/v1`。响应包含 schema_version、runtime、resource、billing_mode、admin_path、context_path 与 capabilities。接口只读，访问管理页面仍须单独登录。
