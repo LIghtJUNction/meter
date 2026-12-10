@@ -1,6 +1,9 @@
 //! Human-approved access changes and private, instance-local resource permissions.
 
+mod collaboration;
+mod demo;
 mod store;
+mod teams;
 
 use std::{collections::HashMap, fmt::Write as _, fs::File, sync::Arc, time::Duration};
 
@@ -25,6 +28,8 @@ const RETURN_COOKIE: &str = "__Host-meter-access-return";
 
 pub(super) struct State {
     store: Store,
+    teams: teams::Teams,
+    demo: demo::Grants,
     actions: HashMap<String, Action>,
     browsers: HashMap<String, BrowserToken>,
 }
@@ -55,12 +60,15 @@ enum Outcome {
     Pending,
     Approved(Option<String>),
     Rejected,
+    Cancelled,
     Expired,
 }
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActionSpec {
+    #[serde(skip)]
+    plan: Option<collaboration::Plan>,
     kind: String,
     visible: Option<bool>,
     mode: Option<String>,
@@ -92,6 +100,8 @@ impl State {
     pub(super) fn open(directory: &File) -> Result<Self> {
         Ok(Self {
             store: Store::open(directory)?,
+            teams: teams::Teams::open(directory)?,
+            demo: demo::Grants::default(),
             actions: HashMap::new(),
             browsers: HashMap::new(),
         })
@@ -188,6 +198,10 @@ pub(super) fn routes(app: &App) -> Router<Arc<App>> {
             &format!("{base}/profile"),
             get(profile_page).post(profile_action),
         )
+        .route(
+            &format!("{base}/collaboration"),
+            get(collaboration::page).post(collaboration::submit),
+        )
         .layer(DefaultBodyLimit::max(16 * 1024));
     human.route("/internal/access", post(internal))
 }
@@ -239,7 +253,7 @@ pub(super) fn browser_token(app: &App, subject: &str, headers: &HeaderMap) -> Re
 fn safe_return(app: &App, path: &str) -> bool {
     path.len() <= 4096
         && !path.chars().any(char::is_control)
-        && ["/actions/", "/resource?", "/profile"]
+        && ["/actions/", "/resource?", "/profile", "/collaboration"]
             .iter()
             .any(|suffix| path.starts_with(&format!("{}{suffix}", prefix(app))))
         && !path.contains('\\')
@@ -472,6 +486,9 @@ fn action_reply(app: &App, id: &str, action: &Action) -> Value {
 }
 
 fn summary(action: &Action) -> String {
+    if action.spec.plan.is_some() {
+        return collaboration::description(action);
+    }
     let resource = format!(
         "{}/{}{}",
         action.owner_name, action.resource.device, action.resource.path
@@ -860,6 +877,9 @@ fn revocation_recipient(
 }
 
 fn recipient_snapshot_valid(directory: &crate::accounts::Directory, action: &Action) -> bool {
+    if action.spec.plan.is_some() {
+        return collaboration::snapshot(directory, action);
+    }
     if action.spec.kind != "revoke"
         && let Some(recipient) = &action.recipient
         && !action
@@ -881,6 +901,12 @@ fn recipient_snapshot_valid(directory: &crate::accounts::Directory, action: &Act
 }
 
 fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<Value, StatusCode> {
+    if matches!(
+        query.op.as_str(),
+        "workspace" | "collaboration" | "inbox" | "cancel"
+    ) {
+        return collaboration::process(app, actor, &query);
+    }
     if query.op == "status" {
         let state = app
             .access
@@ -908,7 +934,7 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
         if !users.iter().any(|(id, _)| id == actor) {
             users.push((actor.to_owned(), directory.account(actor).name()));
         }
-        let entries = users
+        let mut entries = users
             .into_iter()
             .filter(|(id, name)| {
                 (id == actor || state.store.visible(id))
@@ -920,6 +946,9 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
                 "kind":"directory","mode":"0555"})
             })
             .collect::<Vec<_>>();
+        for name in demo::NAMES {
+            entries.push(json!({"name":name,"path":format!("/_users/{name}"),"kind":"directory","mode":"0555","test":true}));
+        }
         return Ok(json!({"path":"/_users","entries":entries}));
     }
     if query.op == "resolve" {
@@ -1017,8 +1046,12 @@ fn status_reply(action: &Action) -> Value {
     match &action.status {
         Outcome::Pending if action.expires <= now() => json!({"status":"expired"}),
         Outcome::Pending => json!({"status":"pending","expires_at":action.expires}),
-        Outcome::Approved(choice) => json!({"status":"completed","choice":choice}),
+        Outcome::Cancelled => json!({"status":"cancelled"}),
+        Outcome::Approved(Some(value)) if action.spec.plan.is_some() => {
+            json!({"status":"completed","paths":serde_json::from_str::<Vec<String>>(value).unwrap_or_default()})
+        }
         Outcome::Rejected => json!({"status":"rejected"}),
+        Outcome::Approved(choice) => json!({"status":"completed","choice":choice}),
         Outcome::Expired => json!({"status":"expired"}),
     }
 }
@@ -1034,6 +1067,7 @@ async fn show_action(
     ExtractState(app): ExtractState<Arc<App>>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    Query(query): Query<collaboration::PageQuery>,
 ) -> Response {
     if !valid_id(&id) {
         return StatusCode::NOT_FOUND.into_response();
@@ -1051,10 +1085,38 @@ async fn show_action(
     let Some(action) = action else {
         return failure(&app, StatusCode::NOT_FOUND, "链接不存在或不属于当前账号。");
     };
-    render_action(&app, &id, &action, None)
+    let picker = if action.status == Outcome::Pending
+        && action.expires > now()
+        && action.spec.kind == "request"
+        && action.spec.plan.as_ref().is_some_and(|p| p.select)
+        && let Some(path) = query.path.as_deref()
+    {
+        let Ok(token) = browser_token(&app, subject, &headers) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        crate::mounts::selection(
+            &app,
+            &token,
+            path,
+            &format!("{}/actions/{id}", prefix(&app)),
+        )
+        .await
+    } else {
+        None
+    };
+    render_form(&app, &id, &action, None, picker.as_deref())
 }
 
 fn render_action(app: &App, id: &str, action: &Action, error: Option<&str>) -> Response {
+    render_form(app, id, action, error, None)
+}
+fn render_form(
+    app: &App,
+    id: &str,
+    action: &Action,
+    error: Option<&str>,
+    picker: Option<&str>,
+) -> Response {
     if action.status == Outcome::Expired
         || (action.status == Outcome::Pending && action.expires <= now())
     {
@@ -1065,13 +1127,20 @@ fn render_action(app: &App, id: &str, action: &Action, error: Option<&str>) -> R
         );
     }
     if action.status != Outcome::Pending {
-        let message = if action.status == Outcome::Rejected {
+        let message = if action.status == Outcome::Cancelled {
+            "发起人已撤回此操作。"
+        } else if action.status == Outcome::Rejected {
             "你已拒绝此请求。"
         } else {
             "此操作已完成。可以返回 agent 继续。"
         };
-        let shared = if action.spec.kind == "grant" && matches!(action.status, Outcome::Approved(_))
-        {
+        let shared = if let Some(paths) = status_reply(action)["paths"].as_array() {
+            let mut links = String::new();
+            for path in paths.iter().filter_map(Value::as_str) {
+                let _ = write!(links, "<p><code>{}</code></p>", escape(path));
+            }
+            links
+        } else if action.spec.kind == "grant" && matches!(action.status, Outcome::Approved(_)) {
             format!(
                 "<p>共享路径：<code>{}</code></p>",
                 escape(&format!(
@@ -1102,10 +1171,16 @@ fn render_action(app: &App, id: &str, action: &Action, error: Option<&str>) -> R
             escape(error)
         );
     }
-    if !matches!(
-        action.spec.kind.as_str(),
-        "visibility" | "confirm" | "choice"
-    ) {
+    if !action
+        .spec
+        .plan
+        .as_ref()
+        .is_some_and(|p| p.select || p.is_team())
+        && !matches!(
+            action.spec.kind.as_str(),
+            "visibility" | "confirm" | "choice"
+        )
+    {
         let _ = write!(
             body,
             "<dl class=\"access-details\"><dt>账户</dt><dd>{}</dd><dt>设备</dt><dd>{}</dd><dt>资源</dt><dd><code>{}</code></dd></dl>",
@@ -1153,6 +1228,7 @@ fn render_action(app: &App, id: &str, action: &Action, error: Option<&str>) -> R
         id,
         action.csrf
     );
+    collaboration::fields(&mut body, action, picker);
     if action.spec.kind == "change_password" {
         body.push_str("<label>当前口令<input type=\"password\" name=\"old_password\" autocomplete=\"current-password\" required maxlength=\"1024\"></label>");
     }
@@ -1200,9 +1276,17 @@ struct Submission {
     old_password: Option<String>,
     repeat_password: Option<String>,
     choice: Option<usize>,
+    selected: Option<String>,
+    #[serde(skip)]
+    picks: Vec<usize>,
+    #[serde(skip)]
+    scopes: Vec<String>,
 }
 
 fn apply(state: &mut State, action: &Action, submission: &Submission) -> Result<Option<String>> {
+    if action.spec.plan.is_some() {
+        return collaboration::accept(state, action, submission);
+    }
     if state.store.revision() != action.revision {
         return Err("resource permissions changed; create a new request".into());
     }
@@ -1337,13 +1421,30 @@ fn complete(
         return Err(StatusCode::FORBIDDEN);
     }
     match &action.status {
-        Outcome::Approved(_) | Outcome::Rejected => return Err(StatusCode::CONFLICT),
+        Outcome::Approved(_) | Outcome::Rejected | Outcome::Cancelled => {
+            return Err(StatusCode::CONFLICT);
+        }
         Outcome::Expired => return Err(StatusCode::GONE),
         Outcome::Pending => {}
     }
-    if action.expires <= now() || state.store.revision() != action.revision {
+    if action.expires <= now() || collaboration::revision(state, &action) != action.revision {
         state.actions.get_mut(id).expect("action exists").status = Outcome::Expired;
         return Err(StatusCode::GONE);
+    }
+    if submission.decision == "approve"
+        && action.spec.kind == "invite"
+        && action.approver == action.requester
+    {
+        let recipient = action
+            .recipient
+            .as_ref()
+            .filter(|id| **id != action.requester)
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let csrf = crate::random().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let next = state.actions.get_mut(id).expect("action exists");
+        next.approver = recipient.clone();
+        next.csrf = csrf;
+        return Ok(next.clone());
     }
     let status = match submission.decision.as_str() {
         "reject" => Outcome::Rejected,
@@ -1352,6 +1453,17 @@ fn complete(
         ),
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    if action.spec.kind.starts_with("test_") && matches!(status, Outcome::Approved(_)) {
+        // Test grants only invalidate stale proposals from this sandbox.
+        for other in state.actions.values_mut() {
+            if other.requester == action.requester
+                && other.status == Outcome::Pending
+                && other.spec.kind.starts_with("test_")
+            {
+                other.status = Outcome::Expired;
+            }
+        }
+    }
     let action = state.actions.get_mut(id).expect("action exists");
     action.status = status;
     Ok(action.clone())
@@ -1368,7 +1480,7 @@ async fn submit_action(
     ExtractState(app): ExtractState<Arc<App>>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Form(submission): Form<Submission>,
+    axum::extract::RawForm(raw): axum::extract::RawForm,
 ) -> Response {
     if !valid_id(&id) {
         return StatusCode::NOT_FOUND.into_response();
@@ -1380,6 +1492,36 @@ async fn submit_action(
         return StatusCode::FORBIDDEN.into_response();
     }
     let task_app = app.clone();
+    let submission = {
+        // Repeated HTML checkbox keys are parsed separately from the strict form.
+        let mut picks = Vec::new();
+        let mut scopes = Vec::new();
+        let mut fields = form_urlencoded::Serializer::new(String::new());
+        for (key, value) in form_urlencoded::parse(&raw) {
+            if key == "scope" {
+                if scopes.len() >= 12 {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                scopes.push(value.into_owned());
+            } else if key == "pick" {
+                let Ok(index) = value.parse::<usize>() else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                if picks.len() >= 12 || index >= 12 {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+                picks.push(index);
+            } else {
+                fields.append_pair(&key, &value);
+            }
+        }
+        let Ok(mut submission) = serde_urlencoded::from_str::<Submission>(&fields.finish()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        submission.picks = picks;
+        submission.scopes = scopes;
+        submission
+    };
     let task_id = id.clone();
     let result = tokio::task::spawn_blocking(move || {
         let mut state = task_app
@@ -1399,6 +1541,14 @@ async fn submit_action(
     })
     .await;
     match result {
+        Ok(Ok(action)) if action.status == Outcome::Pending => document(
+            &app,
+            "邀请已发出",
+            &format!(
+                r#"<h1>等待对方接受</h1><p>对方接受前无法使用资源。你可以在协作页撤回邀请。</p><a href="{}/collaboration">查看协作</a>"#,
+                prefix(&app)
+            ),
+        ),
         Ok(Ok(action)) => render_action(&app, &id, &action, None),
         Ok(Err(StatusCode::BAD_REQUEST)) => {
             let action = app

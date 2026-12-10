@@ -199,7 +199,7 @@ fn valid_subject(value: &str) -> bool {
     !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
 }
 
-fn valid_resource(resource: &Resource) -> bool {
+pub(super) fn valid_resource(resource: &Resource) -> bool {
     if !valid_subject(&resource.owner)
         || resource.device.is_empty()
         || resource.device.len() > 64
@@ -629,34 +629,74 @@ impl Store {
         })
     }
 
+    pub(super) fn shares<'a>(
+        &'a self,
+        actor: &'a str,
+    ) -> impl Iterator<Item = (&'a Resource, &'a Grant)> {
+        let clock = crate::commerce::now();
+        self.state.rules.iter().flat_map(move |(r, p)| {
+            p.grants
+                .iter()
+                .filter(move |g| {
+                    !self.failed && (r.owner == actor || g.subject == actor) && active(g, clock)
+                })
+                .map(move |g| (r, g))
+        })
+    }
+
     pub fn grant(
         &mut self,
         actor: &str,
         resource: &Resource,
+        grant: Grant,
+        expected: u64,
+    ) -> crate::Result<u64> {
+        self.grant_many(actor, std::slice::from_ref(resource), grant, expected)
+    }
+
+    // A subset selected on the approval form must commit together.
+    pub(super) fn grant_many(
+        &mut self,
+        actor: &str,
+        resources: &[Resource],
         mut grant: Grant,
         expected: u64,
     ) -> crate::Result<u64> {
-        if !valid_subject(&grant.subject)
-            || grant.permissions == 0
-            || grant.permissions > 7
+        if resources.is_empty()
+            || resources.len() > 12
+            || !valid_subject(&grant.subject)
+            || !(1..=7).contains(&grant.permissions)
             || !matches!(grant.permission_version, 1 | PERMISSION_VERSION)
             || (grant.expires_at != 0 && grant.expires_at <= crate::commerce::now())
         {
             return Err(invalid("invalid grant subject, permissions or expiry"));
         }
-        // Only an explicit new share promotes this named grant to file execution.
         grant.permission_version = PERMISSION_VERSION;
-        self.modify(actor, resource, expected, |policy| {
+        let mut next = self.state.clone();
+        next.revision = expected
+            .checked_add(1)
+            .ok_or_else(|| invalid("access revision exhausted"))?;
+        for resource in resources {
+            self.owned(actor, resource, expected)?;
+            let policy = next
+                .rules
+                .entry(resource.clone())
+                .or_insert_with(|| self.inherited_policy(resource));
             policy.grant_mask |= grant.permissions;
             policy
                 .grants
                 .retain(|existing| existing.subject != grant.subject);
-            policy.grants.push(grant);
+            policy.grants.push(grant.clone());
             policy
                 .grants
                 .sort_by(|left, right| left.subject.cmp(&right.subject));
-            Ok(())
-        })
+            policy.version = next.revision;
+            validate_policy(resource, policy, next.revision)?;
+        }
+        if next.rules.len() > MAX_RULES {
+            return Err(invalid("access rule limit reached"));
+        }
+        self.commit(next)
     }
 
     pub fn revoke(

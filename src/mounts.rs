@@ -161,7 +161,6 @@ fn link(page: &str, path: &str) -> String {
     format!("{page}?{query}")
 }
 
-#[cfg(test)]
 fn publisher_target(path: &str) -> Option<(&str, &str)> {
     // The relay dispatches device catalog commands on the root MCP session.
     if path == DEVICES {
@@ -231,6 +230,54 @@ async fn browse(
     };
     let contents = load(&app.mounts_client, &endpoint, &token, path, view).await;
     render(origin, page, path, view, contents)
+}
+
+/// Only the signed-in owner sees this selection. Reuse the normal permission-filtered listing.
+pub(super) async fn selection(app: &App, token: &str, path: &str, action: &str) -> Option<String> {
+    if !valid_path(path) || (path != DEVICES && publisher_target(path).is_none()) {
+        return None;
+    }
+    let endpoint = format!("{}/mcp", app.settings.public_url);
+    let Contents::Listing(list) = load(&app.mounts_client, &endpoint, token, path, View::Directory)
+        .await
+        .ok()?
+    else {
+        return None;
+    };
+    let mut html = String::from("<fieldset><legend>勾选本次授权的资源</legend>");
+    if path != DEVICES {
+        let parent = path.rsplit_once('/')?.0;
+        let _ = write!(
+            html,
+            r#"<p><a href="{}">上一级</a> · <code>{}</code></p>"#,
+            link(action, parent),
+            escape(path)
+        );
+    }
+    for entry in list.entries.iter().take(256) {
+        if entry.name.starts_with('_') || matches!(entry.name.as_str(), "AGENTS.md" | "SKILLS.md") {
+            continue;
+        }
+        let full = child(path, &entry.name);
+        let label = escape(&entry.name);
+        if path != DEVICES {
+            let _ = write!(
+                html,
+                r#"<label><input type="checkbox" name="scope" value="{}"> {label} · {}</label>"#,
+                escape(&full),
+                entry.label()
+            );
+        }
+        if entry.kind == Kind::Directory {
+            let _ = write!(
+                html,
+                r#"<a href="{}">进入 {label}</a>"#,
+                link(action, &full)
+            );
+        }
+    }
+    html.push_str("</fieldset>");
+    Some(html)
 }
 
 async fn load(
@@ -484,7 +531,7 @@ fn render(
     };
     let _ = write!(
         html,
-        r#"<a href="{}">用户</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
+        r#"<a href="{}">用户</a><a href="{page}?path=%2F_teams">团队</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
         link(page, "/_users")
     );
 
@@ -554,6 +601,22 @@ fn render(
                         r#"<span class="entry-name"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></span>"#
                     ),
                 };
+                let collaboration = if target.starts_with("/_users/")
+                    && !target.starts_with("/_users/me/")
+                    && target != "/_users/me"
+                {
+                    format!(
+                        r#"<a href="{}">申请</a>"#,
+                        link(&format!("{access_prefix}/collaboration"), &target)
+                    )
+                } else if target.starts_with("/_hosts/") {
+                    format!(
+                        r#"<a href="{}">邀请</a>"#,
+                        link(&format!("{access_prefix}/collaboration"), &target)
+                    )
+                } else {
+                    String::new()
+                };
                 let access = entry.access_url.as_deref().filter(|url| {
                     url.starts_with(&format!("{origin}{access_prefix}/resource?"))
                 }).map(|url| {
@@ -563,7 +626,7 @@ fn render(
                 }).unwrap_or_else(|| if entry.locked { "<span class=\"lock-control\" aria-label=\"已锁定\">🔒</span>".into() } else { String::new() });
                 let _ = write!(
                     html,
-                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
+                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
                 );
             }
             html.push_str("</tbody></table>");
