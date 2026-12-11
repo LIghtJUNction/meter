@@ -963,6 +963,16 @@ fn recipient_snapshot_valid(directory: &crate::accounts::Directory, action: &Act
 }
 
 fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<Value, StatusCode> {
+    if query.op == "context" {
+        if query.owner.is_some() || query.device.is_some() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return crate::context::lookup(
+            app,
+            actor,
+            query.path.as_deref().ok_or(StatusCode::BAD_REQUEST)?,
+        );
+    }
     if matches!(
         query.op.as_str(),
         "workspace" | "collaboration" | "inbox" | "cancel"

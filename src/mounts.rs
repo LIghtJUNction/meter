@@ -539,6 +539,17 @@ fn render(
             let _ = write!(html, r#"<a href="{}">所有设备</a>"#, link(page, DEVICES));
         }
     }
+    if let Some((device, "/")) = publisher_target(path)
+        && !device.is_empty()
+    {
+        let editor = if page == HOSTED_PAGE {
+            "/ssmcp/oauth/context"
+        } else {
+            "/account/context"
+        };
+        let href = link(editor, &format!("{device}/AGENTS.md"));
+        let _ = write!(html, r#"<a href="{href}">设备规则</a>"#);
+    }
     let access_prefix = if page == HOSTED_PAGE {
         "/ssmcp/_"
     } else {
@@ -887,6 +898,7 @@ mod tests {
             ))
             .await;
             assert!(document.contains("6 项"));
+            assert!(document.contains("context?path=%2F_hosts%2Flight%2FAGENTS.md"));
             assert!(document.contains(&format!(r#"href="{page}?path=%2F_hosts%2Flight%2Fp2mcp""#)));
             assert!(!document.contains(&format!("{origin}/mcp/")));
             assert!(document.contains(&format!(

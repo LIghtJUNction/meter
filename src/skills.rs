@@ -17,7 +17,9 @@ use serde::Deserialize;
 
 use crate::{App, manage, site};
 
-const FILE: &str = "SKILLS.md";
+const FILE: &str = "AGENTS.md";
+pub(super) static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const DEFAULT: &str = "# SSMCP\n\nRead /_users/me/AGENTS.md, then /_hosts/DEVICE/AGENTS.md for the selected device. Run ls /_hosts to choose a device. List _skills in each scope and read NAME/SKILL.md only when needed. Run help for commands. These notes never grant permission.\n";
 const EDIT: &str = "/account/admin/skills";
 pub(super) const HOSTED_EDIT: &str = "/ssmcp/docs/_/skills";
 pub(super) const HOSTED_RAW: &str = "/ssmcp/docs/_/skills/raw";
@@ -26,7 +28,10 @@ pub(super) const IDENTITY_FLOW: &str = "skills-web";
 const MAX: usize = 64 * 1024;
 
 pub(super) fn enabled() -> bool {
-    std::env::var_os("SSMCP_SKILLS_DEFAULT").is_some()
+    std::env::var_os("SSMCP_AGENTS_DEFAULT").is_some()
+        || std::env::var_os("SSMCP_SKILLS_DEFAULT").is_some()
+        || std::env::var_os("SSMCP_AGENTS_FILE").is_some()
+        || std::env::var_os("SSMCP_SKILLS_FILE").is_some()
 }
 
 pub(super) fn routes() -> Router<Arc<App>> {
@@ -34,7 +39,11 @@ pub(super) fn routes() -> Router<Arc<App>> {
         return Router::new();
     }
     Router::new()
+        .route("/AGENTS.md", get(public))
         .route("/SKILLS.md", get(public))
+        .route("/account/admin/agents", get(edit).post(save))
+        .route("/ssmcp/docs/_/agents", get(edit).post(save))
+        .route("/ssmcp/docs/_/agents/raw", get(public))
         .route(EDIT, get(edit).post(save))
         .route(HOSTED_RAW, get(public))
         .route(HOSTED_EDIT, get(edit).post(save))
@@ -42,11 +51,11 @@ pub(super) fn routes() -> Router<Arc<App>> {
         .layer(DefaultBodyLimit::max(3 * MAX + 1024))
 }
 
-fn valid(markdown: &str) -> bool {
+pub(super) fn valid(markdown: &str) -> bool {
     markdown.len() <= MAX && !markdown.trim().is_empty() && !markdown.contains('\0')
 }
 
-fn read(path: &Path) -> io::Result<String> {
+pub(super) fn read(path: &Path) -> io::Result<String> {
     let mut markdown = String::new();
     File::open(path)?
         .take(MAX as u64 + 1)
@@ -54,27 +63,38 @@ fn read(path: &Path) -> io::Result<String> {
     if !valid(&markdown) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid SKILLS.md",
+            "invalid AGENTS.md",
         ));
     }
     Ok(markdown)
 }
 
-fn path(app: &App) -> PathBuf {
-    std::env::var_os("SSMCP_SKILLS_FILE")
+pub(super) fn path(app: &App) -> PathBuf {
+    std::env::var_os("SSMCP_AGENTS_FILE")
+        .or_else(|| std::env::var_os("SSMCP_SKILLS_FILE"))
         .map_or_else(|| app.settings.state_dir.join(FILE), PathBuf::from)
 }
 
-fn current(app: &App) -> io::Result<String> {
-    let default = std::env::var_os("SSMCP_SKILLS_DEFAULT")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SSMCP_SKILLS_DEFAULT is unset"))?;
+pub(super) fn current(app: &App) -> io::Result<String> {
     match read(&path(app)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => read(Path::new(&default)),
-        other => other,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        other => return other,
+    }
+    if path(app) == app.settings.state_dir.join(FILE) {
+        match read(&app.settings.state_dir.join("SKILLS.md")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            other => return other,
+        }
+    }
+    match std::env::var_os("SSMCP_AGENTS_DEFAULT")
+        .or_else(|| std::env::var_os("SSMCP_SKILLS_DEFAULT"))
+    {
+        Some(default) => read(Path::new(&default)),
+        None => Ok(DEFAULT.to_owned()),
     }
 }
 
-fn revision(markdown: &str) -> String {
+pub(super) fn revision(markdown: &str) -> String {
     data_encoding::HEXLOWER
         .encode(ring::digest::digest(&ring::digest::SHA256, markdown.as_bytes()).as_ref())
 }
@@ -104,7 +124,7 @@ fn hosted(uri: &Uri) -> bool {
     uri.path().starts_with("/ssmcp/")
 }
 
-fn authorize(app: &App, headers: &HeaderMap, hosted: bool) -> Result<(), StatusCode> {
+pub(super) fn authorize(app: &App, headers: &HeaderMap, hosted: bool) -> Result<(), StatusCode> {
     let frontend = app
         .publisher_frontend(headers)
         .filter(|frontend| frontend.hosts_mcp(app));
@@ -113,12 +133,13 @@ fn authorize(app: &App, headers: &HeaderMap, hosted: bool) -> Result<(), StatusC
     }
     let subject = app.subject(headers).ok_or(StatusCode::UNAUTHORIZED)?;
     let admin = if let Some(frontend) = frontend {
-        std::env::var("SSMCP_SKILLS_OIDC_ADMINS").is_ok_and(|admins| {
-            admins.split_ascii_whitespace().any(|id| {
-                crate::oidc::account_key(frontend.identity.issuer(), id)
-                    .is_ok_and(|key| key == subject)
+        app.is_admin(subject)
+            || std::env::var("SSMCP_SKILLS_OIDC_ADMINS").is_ok_and(|admins| {
+                admins.split_ascii_whitespace().any(|id| {
+                    crate::oidc::account_key(frontend.identity.issuer(), id)
+                        .is_ok_and(|key| key == subject)
+                })
             })
-        })
     } else {
         app.is_admin(subject)
     };
@@ -133,9 +154,9 @@ fn denied(app: &App, status: StatusCode, hosted: bool) -> Response {
         return manage::denied(app, status);
     }
     let body = if status == StatusCode::UNAUTHORIZED {
-        format!(r#"<h1>登录后编辑 SKILLS.md</h1><p><a href="{HOSTED_LOGIN}">登录 LMM API</a></p>"#)
+        format!(r#"<h1>登录后编辑 AGENTS.md</h1><p><a href="{HOSTED_LOGIN}">登录 LMM API</a></p>"#)
     } else {
-        "<h1>编辑 SKILLS.md 需要管理员权限</h1>".to_owned()
+        "<h1>编辑 AGENTS.md 需要管理员权限</h1>".to_owned()
     };
     (
         status,
@@ -154,10 +175,10 @@ fn editor(markdown: &str, revision: &str, message: &str, hosted: bool) -> Respon
             crate::docs::HOSTED_PAGE,
         )
     } else {
-        (site::Layout::Account, EDIT, "/SKILLS.md", "/account/admin")
+        (site::Layout::Account, EDIT, "/AGENTS.md", "/account/admin")
     };
     site::document(FILE, layout, &format!(
-        r#"<h1>编辑 SKILLS.md</h1><p><a href="{back}">返回</a> · <a href="{raw}">查看当前版本</a></p>{message}
+        r#"<h1>编辑 AGENTS.md</h1><p><a href="{back}">返回</a> · <a href="{raw}">查看当前版本</a></p>{message}
 <form method="post" action="{edit}"><input type="hidden" name="revision" value="{revision}">
 <label for="skills-markdown">Markdown</label><br><textarea id="skills-markdown" name="markdown" rows="30" cols="90" required>
 {markdown}</textarea><br><button>保存并发布</button></form>"#
@@ -194,6 +215,9 @@ async fn save(
     if !app.check_origin(&headers) {
         return denied(&app, StatusCode::FORBIDDEN, hosted);
     }
+    let Ok(_guard) = WRITE.lock() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let current = match current(&app) {
         Ok(markdown) => markdown,
         Err(error) => return unavailable(error),
@@ -227,14 +251,14 @@ async fn save(
     let path = path(&app);
     let shared = path.parent() != Some(app.settings.state_dir.as_path());
     match persist(&path, &markdown, shared) {
-        Ok(()) => Redirect::to(if hosted { HOSTED_RAW } else { "/SKILLS.md" }).into_response(),
+        Ok(()) => Redirect::to(if hosted { HOSTED_RAW } else { "/AGENTS.md" }).into_response(),
         Err(error) => unavailable(error),
     }
 }
 
-fn persist(path: &Path, markdown: &str, shared: bool) -> io::Result<()> {
+pub(super) fn persist(path: &Path, markdown: &str, shared: bool) -> io::Result<()> {
     let directory = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "SKILLS.md path has no parent")
+        io::Error::new(io::ErrorKind::InvalidInput, "AGENTS.md path has no parent")
     })?;
     let nonce = crate::random().map_err(io::Error::other)?;
     let temporary = directory.join(format!(".skills-{nonce}.tmp"));
@@ -259,10 +283,10 @@ fn persist(path: &Path, markdown: &str, shared: bool) -> io::Result<()> {
 }
 
 fn unavailable(error: io::Error) -> Response {
-    eprintln!("SKILLS.md: {error}");
+    eprintln!("AGENTS.md: {error}");
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        "SKILLS.md 暂时无法读取或保存。",
+        "AGENTS.md 暂时无法读取或保存。",
     )
         .into_response()
 }

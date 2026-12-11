@@ -11,19 +11,20 @@ use serde::Deserialize;
 
 use crate::{App, Problem, accounts::Directory, commerce, page};
 
-pub(super) fn routes() -> Router<Arc<App>> {
+pub(super) fn routes(app: &App) -> Router<Arc<App>> {
+    let base = app.admin_path();
     Router::new()
         .route("/account/settings", get(profile))
         .route("/account/settings/name", post(rename))
         .route("/account/settings/welcome", post(welcome))
-        .route("/account/admin", get(admin))
-        .route("/account/admin/announcement", post(announcement))
-        .route("/account/admin/users/{subject}/ban", post(ban))
+        .route(base, get(admin))
+        .route(&format!("{base}/announcement"), post(announcement))
+        .route(&format!("{base}/users/{{subject}}/ban"), post(ban))
         .route(
-            "/account/admin/users/{subject}/delete",
+            &format!("{base}/users/{{subject}}/delete"),
             post(delete_account),
         )
-        .route("/account/admin/users/{subject}/quota", post(quota))
+        .route(&format!("{base}/users/{{subject}}/quota"), post(quota))
 }
 
 pub(super) fn escape(value: &str) -> String {
@@ -65,9 +66,17 @@ pub(super) fn denied(app: &App, status: StatusCode) -> Response {
         .into_response()
 }
 
+fn web_admin(app: &App, headers: &HeaderMap, subject: &str) -> bool {
+    if app.hosted_admin() {
+        app.publisher_frontend(headers).is_some() && app.policy.oidc_admins.contains(subject)
+    } else {
+        app.publisher_frontend(headers).is_none() && app.is_admin(subject)
+    }
+}
+
 fn edit_permission(app: &App, headers: &HeaderMap, admin: bool) -> Result<String, StatusCode> {
     let subject = app.subject(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    if !app.check_origin(headers) || (admin && !app.is_admin(subject)) {
+    if !app.check_origin(headers) || (admin && !web_admin(app, headers, subject)) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(subject.into())
@@ -150,7 +159,7 @@ async fn rename(
     };
     let owner = subject.clone();
     result(
-        mutate(app, subject, move |db| {
+        mutate(app.clone(), subject, move |db| {
             db.rename(&owner, &form.name, &period)
         })
         .await,
@@ -169,7 +178,10 @@ async fn welcome(
     };
     let owner = subject.clone();
     result(
-        mutate(app, subject, move |db| db.welcome(&owner, &form.text)).await,
+        mutate(app.clone(), subject, move |db| {
+            db.welcome(&owner, &form.text)
+        })
+        .await,
         "/account/settings",
     )
 }
@@ -178,38 +190,50 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Some(subject) = app.subject(&headers) else {
         return denied(&app, StatusCode::UNAUTHORIZED);
     };
-    if !app.is_admin(subject) {
+    if !web_admin(&app, &headers, subject) {
         return denied(&app, StatusCode::FORBIDDEN);
     }
     let Ok(directory) = app.directory.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Ok((period, _)) = app.period() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let Ok(traffic) = app.traffic.lock() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    let quota_info = if app.policy.billing.local_quota() {
+        let Ok((period, _)) = app.period() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        let Ok(traffic) = app.traffic.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        Some((period, traffic))
+    } else {
+        None
     };
     let announcement = escape(directory.announcement());
-    let skills = if crate::skills::enabled() {
-        r#"<p><a href="/account/admin/skills">编辑 SKILLS.md</a></p>"#
+    let base = app.admin_path();
+    let mode = app.policy.billing.label();
+    let skills = if crate::skills::enabled() && !app.hosted_admin() {
+        r#"<p><a href="/account/admin/skills">编辑 AGENTS.md</a></p>"#
     } else {
         ""
     };
     let mut html = format!(
-        r#"<h1>用户管理</h1>
+        r#"<h1>用户管理</h1><p>当前模式 · {mode}</p>
         {skills}
-        <h2>服务器公告</h2><form method="post" action="/account/admin/announcement"><label>公告<br><textarea name="text" rows="5" cols="45" maxlength="2048">{announcement}</textarea></label><br><button>发布公告</button></form>
-        <h2>账号</h2><div class="table-scroll"><table><thead><tr><th>用户名</th><th>GitHub ID</th><th>状态</th><th>本月剩余额度</th><th>操作</th></tr></thead><tbody>"#
+        <h2>服务器公告</h2><form method="post" action="{base}/announcement"><label>公告<br><textarea name="text" rows="5" cols="45" maxlength="2048">{announcement}</textarea></label><br><button>发布公告</button></form>
+        <h2>账号</h2><div class="table-scroll"><table><thead><tr><th>用户名</th><th>账号标识</th><th>状态</th><th>本月剩余额度</th><th>操作</th></tr></thead><tbody>"#
     );
     for (id, account) in directory.accounts() {
-        let Ok(quota) = traffic.snapshot(
-            id,
-            &period,
-            app.settings.commerce.utc_offset_minutes,
-            app.budget(id),
-        ) else {
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        let remaining_bytes = if let Some((period, traffic)) = &quota_info {
+            let Ok(quota) = traffic.snapshot(
+                id,
+                period,
+                app.settings.commerce.utc_offset_minutes,
+                app.budget(id),
+            ) else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            quota.remaining_bytes
+        } else {
+            None
         };
         let blocked = account.banned
             || id
@@ -222,9 +246,11 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         } else {
             "正常"
         };
-        let remaining = quota
-            .remaining_bytes
-            .map_or_else(|| "不限".into(), |n| format!("{n} 字节"));
+        let remaining = match remaining_bytes {
+            Some(n) => format!("{n} 字节"),
+            None if app.lmm_wallet.is_some() => "钱包".into(),
+            None => "不限".into(),
+        };
         let _ = write!(
             html,
             "<tr><td>{}</td><td>{id}</td><td>{status}</td><td>{remaining}</td><td>",
@@ -238,23 +264,28 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             };
             let _ = write!(
                 html,
-                r#"<form method="post" action="/account/admin/users/{id}/ban"><button name="banned" value="{value}">{label}</button></form>"#
+                r#"<form method="post" action="{base}/users/{id}/ban"><button name="banned" value="{value}">{label}</button></form>"#
             );
             let _ = write!(
                 html,
-                r#"<details><summary>删除账号</summary><form method="post" action="/account/admin/users/{id}/delete"><label><input type="checkbox" name="confirm" value="yes" required>确认删除账号资料并撤销访问权限。账单和流量记录将保留。</label><button>永久删除</button></form></details>"#
+                r#"<details><summary>删除账号</summary><form method="post" action="{base}/users/{id}/delete"><label><input type="checkbox" name="confirm" value="yes" required>确认删除账号资料并撤销访问权限。账单和流量记录将保留。</label><button>永久删除</button></form></details>"#
             );
         }
-        if quota.remaining_bytes.is_some() {
+        if remaining_bytes.is_some() {
             let _ = write!(
                 html,
-                r#"<form method="post" action="/account/admin/users/{id}/quota"><label>剩余字节 <input name="bytes" type="number" min="0" required></label><button>更新</button></form>"#
+                r#"<form method="post" action="{base}/users/{id}/quota"><label>剩余字节 <input name="bytes" type="number" min="0" required></label><button>更新</button></form>"#
             );
         }
         html.push_str("</td></tr>");
     }
     html.push_str("</tbody></table></div>");
-    page("用户管理", &html).into_response()
+    let layout = if app.hosted_admin() {
+        crate::site::Layout::HostedOAuth
+    } else {
+        crate::site::Layout::Account
+    };
+    crate::site::document("用户管理", layout, &html).into_response()
 }
 
 async fn announcement(
@@ -267,8 +298,8 @@ async fn announcement(
         Err(status) => return denied(&app, status),
     };
     result(
-        mutate(app, subject, move |db| db.server_notice(&form.text)).await,
-        "/account/admin",
+        mutate(app.clone(), subject, move |db| db.server_notice(&form.text)).await,
+        app.admin_path(),
     )
 }
 
@@ -292,11 +323,11 @@ async fn ban(
         return denied(&app, StatusCode::FORBIDDEN);
     }
     result(
-        mutate(app, subject, move |db| {
+        mutate(app.clone(), subject, move |db| {
             db.ban(&target, form.banned == "yes")
         })
         .await,
-        "/account/admin",
+        app.admin_path(),
     )
 }
 
@@ -320,8 +351,8 @@ async fn delete_account(
         return denied(&app, StatusCode::FORBIDDEN);
     }
     result(
-        mutate(app, subject, move |db| db.delete(&target)).await,
-        "/account/admin",
+        mutate(app.clone(), subject, move |db| db.delete(&target)).await,
+        app.admin_path(),
     )
 }
 
@@ -340,6 +371,10 @@ async fn quota(
     if let Err(status) = edit_permission(&app, &headers, true) {
         return denied(&app, status);
     }
+    if !app.policy.billing.local_quota() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let base = app.admin_path();
     let adjustment = tokio::task::spawn_blocking(move || {
         let directory = app.directory.lock().map_err(|_| Problem::Storage)?;
         let budget = app.budget(&target);
@@ -362,5 +397,5 @@ async fn quota(
     .await
     .map_err(|_| Problem::Storage)
     .and_then(|result| result);
-    result(adjustment, "/account/admin")
+    result(adjustment, base)
 }

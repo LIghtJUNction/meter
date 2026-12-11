@@ -2,6 +2,7 @@ mod access;
 mod accounts;
 mod auth;
 mod commerce;
+mod context;
 mod core_wallet;
 mod docs;
 mod home;
@@ -12,6 +13,7 @@ mod mounts;
 mod oauth;
 mod oidc;
 mod portal;
+mod relay;
 mod site;
 mod skills;
 mod traffic;
@@ -91,6 +93,9 @@ struct Config {
     #[serde(default)]
     admin_github_ids: BTreeSet<u64>,
     #[serde(default)]
+    admin_oidc: Vec<relay::OidcAdmin>,
+    billing_mode: Option<relay::Billing>,
+    #[serde(default)]
     unlimited_github_ids: BTreeSet<u64>,
     oauth: oauth::OAuthConfig,
     publisher_frontend: Option<PublisherFrontendConfig>,
@@ -125,6 +130,7 @@ impl PublisherFrontend {
 
 struct App {
     settings: Config,
+    policy: relay::Policy,
     github: oauth::Github,
     publisher_frontend: Option<PublisherFrontend>,
     protocol: mcp_oauth::Flow,
@@ -175,6 +181,7 @@ fn private_file(file: &File) -> Result<()> {
 
 impl App {
     fn open(settings: Config) -> Result<Self> {
+        let policy = relay::Policy::resolve(&settings)?;
         if !settings.listen.ip().is_loopback() {
             return Err(
                 "meter must listen on loopback; terminate HTTPS at the reverse proxy".into(),
@@ -269,6 +276,13 @@ impl App {
                 })
             })
             .transpose()?;
+        if !policy.oidc_admins.is_empty()
+            && !publisher_frontend
+                .as_ref()
+                .is_some_and(|site| site.identity.profile_handles())
+        {
+            return Err("admin_oidc requires hosted profile handles".into());
+        }
         let protocol = mcp_oauth::Flow::open(
             &state_dir,
             settings.legacy_mcp_clients_file.as_deref(),
@@ -289,11 +303,6 @@ impl App {
         );
         let meter_proof = ring::hmac::sign(&usage_key, key.as_bytes());
         let lmm_wallet = if let Some(wallet) = &settings.lmm_wallet {
-            if settings.commerce.enabled {
-                return Err(
-                    "LMM relay billing and Meter traffic purchases cannot both be enabled".into(),
-                );
-            }
             let credential = token(&wallet.token_env)?;
             if credential == key
                 || credential == token(&settings.session_key_env)?
@@ -309,6 +318,7 @@ impl App {
         let traffic = TrafficLedger::open_for_store(&state_dir, settings.existing_ledger)?;
         Ok(Self {
             settings,
+            policy,
             github,
             publisher_frontend,
             protocol,
@@ -361,9 +371,10 @@ impl App {
     }
 
     fn is_admin(&self, subject: &str) -> bool {
-        subject
-            .parse()
-            .is_ok_and(|id| self.settings.admin_github_ids.contains(&id))
+        self.policy.oidc_admins.contains(subject)
+            || subject
+                .parse()
+                .is_ok_and(|id| self.settings.admin_github_ids.contains(&id))
     }
 
     fn verify_meter(&self, headers: &HeaderMap) -> bool {
@@ -392,14 +403,16 @@ impl App {
     }
 
     fn budget(&self, subject: &str) -> TrafficBudget {
-        let unlimited = subject
-            .parse()
-            .is_ok_and(|id| self.settings.unlimited_github_ids.contains(&id));
+        let unlimited = self.policy.billing == relay::Billing::Free
+            || subject
+                .parse()
+                .is_ok_and(|id| self.settings.unlimited_github_ids.contains(&id));
         MonthlyTrafficAllowances::default().budget(false, unlimited)
     }
 
     fn can_purchase_traffic(&self, subject: &str) -> bool {
-        self.is_admin(subject) || !self.budget(subject).unlimited
+        self.policy.billing.local_quota()
+            && (self.is_admin(subject) || !self.budget(subject).unlimited)
     }
 
     fn period(&self) -> std::result::Result<(String, u64), Error> {
@@ -476,17 +489,22 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let account_name = manage::escape(&account.name());
     let welcome = manage::message("个人欢迎词", &account.announcement);
     let admin = if app.is_admin(subject) {
-        r#"<a href="/account/admin">用户管理</a>"#
+        format!(r#"<a href="{}">用户管理</a>"#, app.admin_path())
     } else {
-        ""
+        String::new()
     };
     let mut html = format!(
-        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a>{admin}</nav>
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a><a href="/account/context">云端上下文</a>{admin}</nav>
 <p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p>
 {announcement}{welcome}"#
     );
     const ACCOUNT_FOOTER: &str = r#"<footer class="account-footer">
 <form method="post" action="/account/logout"><button>退出登录</button></form></footer>"#;
+    if app.policy.billing == relay::Billing::Free {
+        html.push_str("<section><h2>完全免费</h2><p>中继流量不限量，不扣费。</p></section>");
+        html.push_str(ACCOUNT_FOOTER);
+        return page("账户", &html).into_response();
+    }
     if app.lmm_wallet.is_some() {
         html.push_str("<section><h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p></section>");
         html.push_str(ACCOUNT_FOOTER);
@@ -892,6 +910,9 @@ async fn reserve_account(app: Arc<App>, subject: &str, usage: Usage) -> Response
     if usage.bytes > 4 * 1024 * 1024 {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if app.policy.billing == relay::Billing::Free {
+        return StatusCode::NO_CONTENT.into_response();
+    }
     if let Some(wallet) = &app.lmm_wallet {
         let wallet_subject = if subject.starts_with("oidc-") {
             let Ok(directory) = app.directory.lock() else {
@@ -975,12 +996,14 @@ fn router(app: Arc<App>) -> Router {
         .merge(home::routes())
         .merge(docs::routes())
         .merge(skills::routes())
+        .merge(context::routes(&app))
         .merge(access::routes(&app))
         .route("/site.css", get(site::stylesheet))
         .route("/account", get(account))
         .route("/account/traffic", get(account))
         .route("/account/logout", post(logout))
-        .merge(manage::routes())
+        .merge(manage::routes(&app))
+        .merge(relay::routes(&app))
         .merge(mcp_oauth::routes(
             &app.settings.oauth_issuer_path,
             app.publisher_frontend.is_some(),

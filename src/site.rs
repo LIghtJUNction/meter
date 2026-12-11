@@ -38,7 +38,7 @@ pub(super) fn document(title: &str, layout: Layout, body: &str) -> Html<String> 
         Layout::HostedOAuth => ("account", "/ssmcp/oauth/style.css", ""),
     };
     let header = if layout == "mounts" && css == "/ssmcp/oauth/style.css" {
-        r#"<a class="wordmark" href="/ssmcp">LMM API · SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/docs">文档</a><a href="/ssmcp">返回 SSMCP</a></nav>"#
+        r#"<a class="wordmark" href="/ssmcp">LMM API · SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/docs">文档</a><a href="/ssmcp/oauth/context">云端上下文</a><a href="/ssmcp">返回 SSMCP</a></nav>"#
     } else if css == "/ssmcp/oauth/style.css" {
         r#"<a class="wordmark" href="/ssmcp">SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/docs">文档</a></nav>"#
     } else {

@@ -1539,7 +1539,7 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     let login_failed = |status| {
         if skills {
             (status, crate::site::document("登录未完成", crate::site::Layout::HostedOAuth,
-                r#"<h1>登录未完成</h1><p><a href="/ssmcp/docs/_/skills">返回 SKILLS.md 编辑器</a></p>"#,
+                r#"<h1>登录未完成</h1><p><a href="/ssmcp/docs/_/skills">返回 AGENTS.md 编辑器</a></p>"#,
             )).into_response()
         } else if docs {
             (

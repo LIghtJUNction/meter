@@ -119,6 +119,10 @@ section[aria-labelledby="install-title"] > p { margin-top: 1.35rem; font-size: .
 .account input[type=number] { width: 8rem; }
 .account textarea { display: block; width: 100%; resize: vertical; }
 .account textarea[readonly] { font-family: var(--mono); }
+.context-files { flex-direction: column; align-items: flex-start; }
+.context-files a, .account .context-title { overflow-wrap: anywhere; font-family: var(--mono); }
+.account .context-title { font-size: 1.1rem; }
+.account textarea#body { margin-bottom: 1rem; font: .94rem/1.6 var(--mono); }
 .account button, a.button {
     display: inline-block;
     padding: .38rem .85rem;
