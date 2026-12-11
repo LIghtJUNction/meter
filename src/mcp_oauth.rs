@@ -177,6 +177,7 @@ struct Registration {
 
 #[derive(Deserialize)]
 struct Authorize {
+    ssmcp_account: Option<String>,
     client_id: String,
     redirect_uri: String,
     response_type: String,
@@ -188,23 +189,63 @@ struct Authorize {
 }
 
 struct Pending {
+    management: Option<String>,
     client: Client,
     request: Authorize,
     scope: Scope,
     resource: String,
     browser_origin: String,
     verified_handle: Option<VerifiedAccount>,
+    // A linked MCP account needs no upstream login. Unlike a new OIDC result,
+    // this snapshot must never update the account directory.
+    linked_account: Option<VerifiedAccount>,
     expires: u64,
 }
 
+#[derive(PartialEq, Eq)]
 struct VerifiedAccount {
     subject: String,
     handle: String,
     lmm_user: Option<i64>,
 }
 
+fn linked_account(app: &App, subject: &str) -> Option<VerifiedAccount> {
+    let account = app.directory.lock().ok()?.account(subject);
+    let handle = account.handle?;
+    if crate::username::normalize(&handle).ok()? != handle
+        || (app.lmm_wallet.is_some() && !account.lmm_user.is_some_and(|id| id > 0))
+    {
+        return None;
+    }
+    Some(VerifiedAccount {
+        subject: subject.to_owned(),
+        handle,
+        lmm_user: account.lmm_user,
+    })
+}
+
+impl Pending {
+    fn account_matches(&self, app: &App, subject: &str) -> bool {
+        if let Some(linked) = &self.linked_account {
+            return self.scope == Scope::Mcp
+                && self.verified_handle.is_none()
+                && linked.subject == subject
+                && linked_account(app, subject).as_ref() == Some(linked);
+        }
+        self.verified_handle
+            .as_ref()
+            .is_none_or(|id| id.subject == subject)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Grant {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    session_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    client_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    management: Option<String>,
     subject: String,
     client: String,
     scope: Scope,
@@ -617,8 +658,6 @@ impl Flow {
         resource: Option<&str>,
         initial: Option<Grant>,
     ) -> Result<Option<(String, Grant)>> {
-        use std::os::unix::fs::OpenOptionsExt;
-
         let now = crate::commerce::now();
         let mut current = self
             .refresh
@@ -626,7 +665,7 @@ impl Flow {
             .map_err(|_| "OAuth state is unavailable")?;
         let mut next = current.clone();
         next.retain(|_, grant| grant.expires > now);
-        let grant = if let Some(old) = old {
+        let mut grant = if let Some(old) = old {
             let Some(grant) = next.remove(&hash(old)) else {
                 return Ok(None);
             };
@@ -643,7 +682,25 @@ impl Flow {
             return Err("OAuth refresh state is full".into());
         }
         let token = nonce()?;
+        if grant.session_id.is_empty() {
+            grant.session_id = if let Some(previous) = old {
+                // Keep the same public identifier across the first legacy rotation.
+                public_session(&hash(previous), &grant)
+            } else {
+                nonce()?
+            };
+        }
         next.insert(hash(&token), grant.clone());
+        self.store_refresh(&mut current, next)?;
+        Ok(Some((token, grant)))
+    }
+
+    fn store_refresh(
+        &self,
+        current: &mut BTreeMap<String, Grant>,
+        next: BTreeMap<String, Grant>,
+    ) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
         let data = serde_json::to_vec(&next)?;
         if data.len() as u64 > MAX_BYTES {
             return Err("OAuth state exceeds its size limit".into());
@@ -666,7 +723,104 @@ impl Flow {
             let _ = fs::remove_file(stage);
             return Err(error.into());
         }
-        Ok(Some((token, grant)))
+        Ok(())
+    }
+
+    fn live_session(&self, subject: &str, id: &str) -> bool {
+        let now = crate::commerce::now();
+        self.refresh.lock().is_ok_and(|all| {
+            all.values().any(|g| {
+                g.subject == subject && g.expires > now && g.session_id == id && !id.is_empty()
+            })
+        })
+    }
+
+    pub(super) fn mobile_sessions(
+        &self,
+        subject: &str,
+        current: &str,
+    ) -> std::result::Result<(Value, usize), StatusCode> {
+        let all = self
+            .refresh
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let now = crate::commerce::now();
+        let mut active: Vec<_> = all
+            .iter()
+            .filter(|(_, g)| g.subject == subject && g.expires > now)
+            .collect();
+        active
+            .sort_unstable_by_key(|(_, g)| (g.session_id != current, std::cmp::Reverse(g.expires)));
+        let count = active.len();
+        let sessions = active
+            .into_iter()
+            .take(512)
+            .map(|(key, grant)| {
+                let id = public_session(key, grant);
+                let label = if !grant.client_label.is_empty() {
+                    grant.client_label.clone()
+                } else if grant.scope == Scope::Publish {
+                    format!(
+                        "SSMCP · {}",
+                        grant.resource.rsplit('/').next().unwrap_or_default()
+                    )
+                } else {
+                    "MCP".to_owned()
+                };
+                json!({
+                    "id": id,
+                    "name": format!("{} · {}", label, id.chars().take(6).collect::<String>()),
+                    "current": id == current,
+                    "can_revoke": id != current,
+                    "expires_at": grant.expires,
+                    "kind": "refresh",
+                    "access_seconds": ACCESS.as_secs(),
+                })
+            })
+            .collect();
+        Ok((Value::Array(sessions), count))
+    }
+
+    pub(super) fn revoke_mobile_session(
+        &self,
+        subject: &str,
+        current: &str,
+        id: &str,
+    ) -> std::result::Result<(), StatusCode> {
+        if id == current {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let mut all = self
+            .refresh
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let now = crate::commerce::now();
+        if !all
+            .values()
+            .any(|g| g.subject == subject && g.session_id == current && g.expires > now)
+        {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let key = all
+            .iter()
+            .find(|(key, g)| {
+                g.subject == subject && g.expires > now && public_session(key, g) == id
+            })
+            .map(|(key, _)| key.clone())
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let mut next = all.clone();
+        next.remove(&key);
+        self.store_refresh(&mut all, next)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+
+// Never return an OAuth credential or its stored verifier in the session list.
+fn public_session(key: &str, grant: &Grant) -> String {
+    if grant.session_id.is_empty() {
+        hash(&format!("ssmcp/mobile/session/v1/{key}"))
+    } else {
+        grant.session_id.clone()
     }
 }
 
@@ -793,6 +947,19 @@ pub(super) fn browser_definition<'a>(
     }
 }
 
+const MOBILE_SCOPE: &str = "mcp ssmcp.manage";
+
+fn native_callback(uri: &str) -> bool {
+    let Some(port) = uri
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|tail| tail.strip_suffix("/callback"))
+        .and_then(|port| port.parse::<u16>().ok())
+    else {
+        return false;
+    };
+    port > 0 && uri == format!("http://127.0.0.1:{port}/callback")
+}
+
 async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
     let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -831,6 +998,32 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     {
         return failure("invalid_target");
     }
+    // A publisher, browser integration or single-mount grant cannot opt into account approvals.
+    let management = if request
+        .scope
+        .as_deref()
+        .is_some_and(|s| s.split_ascii_whitespace().any(|v| v == "ssmcp.manage"))
+    {
+        if request.scope.as_deref() != Some(MOBILE_SCOPE)
+            || resource != primary_resource
+            || client.token_endpoint_auth_method != ClientAuth::None
+            || !native_callback(&request.redirect_uri)
+            || client.redirect_uris.len() != 1
+            || !native_callback(&client.redirect_uris[0])
+        {
+            return failure("invalid_scope");
+        }
+        let audience = match request.ssmcp_account.as_deref() {
+            Some("1") => "#account",
+            None => "",
+            _ => return failure("invalid_request"),
+        };
+        Some(format!("{browser_origin}{prefix}/mobile{audience}"))
+    } else if request.ssmcp_account.is_some() {
+        return failure("invalid_scope");
+    } else {
+        None
+    };
     if request.response_type != "code"
         || request.code_challenge_method != "S256"
         || request.code_challenge.len() != 43
@@ -867,6 +1060,14 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
             };
         }
     }
+    let frontend = app.publisher_frontend(&headers);
+    let verify_handle = frontend.is_some_and(|frontend| frontend.identity.profile_handles());
+    // subject() checks the signed session, issuer and current account status.
+    let subject = app.subject(&headers);
+    let linked_account = subject
+        .filter(|_| verify_handle && prefix == "/ssmcp/oauth" && scope == Scope::Mcp)
+        .and_then(|subject| linked_account(&app, subject));
+    let needs_login = subject.is_none() || (verify_handle && linked_account.is_none());
     let (Ok(key), Ok(mut pending)) = (nonce(), app.protocol.pending.lock()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -878,29 +1079,32 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     pending.insert(
         key.clone(),
         Pending {
+            management,
             client,
             request,
             scope,
             resource,
             browser_origin: browser_origin.to_owned(),
             verified_handle: None,
+            linked_account,
             expires: now + 600,
         },
     );
-    let verify_handle = app
-        .publisher_frontend(&headers)
-        .is_some_and(|frontend| frontend.identity.profile_handles());
-    let dest = if !verify_handle && app.subject(&headers).is_some() {
-        format!("{prefix}/consent")
+    drop(pending);
+    let mut response = if !needs_login {
+        Redirect::to(&consent_target(&headers, prefix, &key)).into_response()
     } else if prefix == "/ssmcp/oauth" {
-        format!("{prefix}/identity")
+        let Some(frontend) = frontend else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        // Start this exact flow, even when an unrelated device login is pending.
+        identity_redirect(&app, frontend, &key)
     } else {
-        app.github.login_path().to_owned()
+        Redirect::to(app.github.login_path()).into_response()
     };
-    let mut response = Redirect::to(&dest).into_response();
     response
         .headers_mut()
-        .insert(header::SET_COOKIE, flow_cookie(&key, 600));
+        .append(header::SET_COOKIE, flow_cookie(&key, 600));
     response
 }
 
@@ -911,6 +1115,60 @@ fn flow_cookie(value: &str, lifetime: u64) -> HeaderValue {
     .expect("OAuth cookie contains only URL-safe data")
 }
 
+// A second browser tab replaces the single login cookie. Once a form is displayed,
+// keep its exact nonce in a bounded, host-only slot until it is consumed or expires.
+const CONSENT_SLOTS: usize = 6;
+
+fn browser_navigation(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-dest")
+        .is_some_and(|v| v == "document")
+        || headers
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',').any(|mime| {
+                    mime.split(';')
+                        .next()
+                        .is_some_and(|s| s.trim() == "text/html")
+                })
+            })
+}
+
+fn consent_target(headers: &HeaderMap, prefix: &str, key: &str) -> String {
+    if prefix == "/ssmcp/oauth" && browser_navigation(headers) {
+        // A public selector detects replacement before the page is even rendered.
+        // Neither the flow nonce nor any token is put in a URL.
+        format!("{prefix}/consent?request={}", hash(key))
+    } else {
+        format!("{prefix}/consent")
+    }
+}
+
+fn tab_key(headers: &HeaderMap, slot: usize) -> Option<&str> {
+    portal::cookie(headers, &format!("__Host-meter-consent-{slot}"))
+}
+
+fn tab_cookie(slot: usize, key: &str, ttl: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!(
+        "__Host-meter-consent-{slot}={key}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ttl}"
+    ))
+    .expect("server-generated nonce")
+}
+
+fn clear_consent(response: &mut Response, headers: &HeaderMap, key: &str, slot: Option<usize>) {
+    if let Some(slot) = slot {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, tab_cookie(slot, "", 0));
+    }
+    if portal::cookie(headers, FLOW_COOKIE) == Some(key) {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, flow_cookie("", 0));
+    }
+}
+
 async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
     let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -918,7 +1176,18 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     let Some(subject) = app.subject(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let Some(key) = portal::cookie(&headers, FLOW_COOKIE) else {
+    let hosted = prefix == "/ssmcp/oauth" && browser_navigation(&headers);
+    let shared = portal::cookie(&headers, FLOW_COOKIE);
+    let key = if hosted && let Some(selector) = uri.query().and_then(|q| q.strip_prefix("request="))
+    {
+        shared
+            .into_iter()
+            .chain((0..CONSENT_SLOTS).filter_map(|slot| tab_key(&headers, slot)))
+            .find(|key| hash(key) == selector)
+    } else {
+        shared
+    };
+    let Some(key) = key else {
         return failure("invalid_request");
     };
     let Ok(pending) = app.protocol.pending.lock() else {
@@ -929,6 +1198,9 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     }) else {
         return failure("invalid_request");
     };
+    if !flow.account_matches(&app, subject) {
+        return failure("invalid_request");
+    }
     let Ok(callback) = Url::parse(&flow.request.redirect_uri) else {
         return failure("invalid_request");
     };
@@ -983,17 +1255,50 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     } else {
         crate::site::Layout::Account
     };
-    let mut response = crate::site::document("授权连接", layout, &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\"><button>{button}</button></form>",
+    let controls = if flow
+        .management
+        .as_deref()
+        .is_some_and(|a| a.ends_with("#account"))
+    {
+        r#"<p>允许此应用访问挂载资源、调用允许的工具，查看和批准或拒绝授权请求、资源共享与权限变更。</p>
+        <p>应用还可以查看账户、修改用户名、查看流量和订单、预订流量、打开收银台、查看会话并撤销其他客户端的续期权限。实际付款需单独确认。</p>
+        <p>如果你是管理员，应用还能查看用户列表、封禁或解封用户、调整额度和编辑服务器公告。授权最长持续 30 天。</p>
+        <button type=submit name=management value=account>允许访问 MCP 并管理审批与账户</button> <button type=submit name=management value=deny>拒绝</button>"#.to_owned()
+    } else if flow.management.is_some() {
+        r#"<p>应用可访问挂载资源、调用允许的工具，并能查看、批准或拒绝确认请求、资源共享和权限变更。授权最长持续 30 天。</p><button type=submit name=management value=yes>允许访问 MCP 并管理审批</button> <button type=submit name=management value=deny>拒绝</button>"#.to_owned()
+    } else {
+        format!("<button>{button}</button>")
+    };
+    let mut response = crate::site::document("授权连接", layout, &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\">{controls}</form>",
         escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_SECURITY_POLICY, policy);
+    if hosted {
+        let now = crate::commerce::now();
+        let existing = (0..CONSENT_SLOTS).find(|&i| tab_key(&headers, i) == Some(key));
+        let available = existing.or_else(|| {
+            (0..CONSENT_SLOTS).find(|&i| {
+                tab_key(&headers, i)
+                    .and_then(|name| pending.get(name))
+                    .is_none_or(|p| p.expires <= now)
+            })
+        });
+        let Some(slot) = available else {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        };
+        response.headers_mut().append(
+            header::SET_COOKIE,
+            tab_cookie(slot, key, flow.expires.saturating_sub(now)),
+        );
+    }
     response
 }
 
 #[derive(Deserialize)]
 struct Approval {
     flow: String,
+    management: Option<String>,
 }
 
 fn same_origin_form(headers: &HeaderMap, browser_origin: &str) -> bool {
@@ -1015,7 +1320,7 @@ async fn approve(
     uri: Uri,
     Form(input): Form<Approval>,
 ) -> Response {
-    let Some((browser_origin, _)) = browser_definition(&app, &headers, &uri) else {
+    let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let Some(subject) = app.subject(&headers) else {
@@ -1031,7 +1336,13 @@ async fn approve(
         )
             .into_response();
     }
-    let Some(key) = portal::cookie(&headers, FLOW_COOKIE) else {
+    let slot = (prefix == "/ssmcp/oauth")
+        .then(|| (0..CONSENT_SLOTS).find(|&i| tab_key(&headers, i) == Some(input.flow.as_str())))
+        .flatten();
+    let Some(key) = slot
+        .and_then(|i| tab_key(&headers, i))
+        .or_else(|| portal::cookie(&headers, FLOW_COOKIE))
+    else {
         return failure("invalid_request");
     };
     if key != input.flow {
@@ -1047,15 +1358,32 @@ async fn approve(
     else {
         return failure("invalid_request");
     };
+    match (flow.management.as_deref(), input.management.as_deref()) {
+        (None, None) => {}
+        (Some(audience), Some("account")) if audience.ends_with("#account") => {}
+        (Some(audience), Some("yes")) if !audience.ends_with("#account") => {}
+        (Some(_), Some("deny")) => {
+            let Some(location) = query_redirect(
+                &flow.request.redirect_uri,
+                &[("error", "access_denied"), ("state", &flow.request.state)],
+            ) else {
+                return failure("access_denied");
+            };
+            let mut response = Redirect::to(&location).into_response();
+            clear_consent(&mut response, &headers, key, slot);
+            return response;
+        }
+        _ => return failure("access_denied"),
+    }
     if app
         .publisher_frontend(&headers)
         .is_some_and(|frontend| frontend.identity.profile_handles())
-        && flow
-            .verified_handle
-            .as_ref()
-            .map(|identity| identity.subject.as_str())
-            != Some(subject)
+        && flow.verified_handle.is_none()
+        && flow.linked_account.is_none()
     {
+        return failure("invalid_request");
+    }
+    if !flow.account_matches(&app, subject) {
         return failure("invalid_request");
     }
     if flow.scope == Scope::Publish || flow.verified_handle.is_some() {
@@ -1101,6 +1429,9 @@ async fn approve(
         hash(&code),
         Code {
             grant: Grant {
+                session_id: String::new(),
+                client_label: flow.client.client_name.clone(),
+                management: flow.management,
                 subject: subject.into(),
                 client: hash(&flow.request.client_id),
                 scope: flow.scope,
@@ -1113,9 +1444,7 @@ async fn approve(
         },
     );
     let mut response = Redirect::to(&location).into_response();
-    response
-        .headers_mut()
-        .insert(header::SET_COOKIE, flow_cookie("", 0));
+    clear_consent(&mut response, &headers, key, slot);
     response
 }
 
@@ -1275,16 +1604,151 @@ async fn exchange(
         return failure("invalid_grant");
     }
     match issue_access(&app, &grant.subject, grant.scope, &grant.resource, lifetime) {
-        Ok(token) => (
-            [(header::PRAGMA, "no-cache")],
-            Json(
-                json!({"access_token":token,"token_type":"Bearer","expires_in":lifetime.as_secs(),
-            "refresh_token":refresh,"scope":grant.scope.name()}),
-            ),
-        )
-            .into_response(),
+        Ok(token) => {
+            let mut result = json!({"access_token":token,"token_type":"Bearer","expires_in":lifetime.as_secs(),
+                "refresh_token":refresh,"scope":grant.scope.name()});
+            // Only the stored browser-approved grant can authorize issuance, never the token request.
+            if let Some(audience) = grant.management.as_deref()
+                && grant.scope == Scope::Mcp
+                && grant.resource == format!("{}/mcp", app.settings.public_url)
+                && input.scope.as_deref() == Some(MOBILE_SCOPE)
+            {
+                let Ok(management) = issue_management(
+                    &app.sessions,
+                    &grant.subject,
+                    audience,
+                    &grant.session_id,
+                    lifetime,
+                ) else {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                };
+                result["management_token"] = json!(management);
+                result["scope"] = json!(MOBILE_SCOPE);
+            }
+            ([(header::PRAGMA, "no-cache")], Json(result)).into_response()
+        }
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+}
+
+// Separate signing key and token type from MCP access. No cookie authentication on these routes.
+fn issue_management(
+    sessions: &auth::Credentials,
+    subject: &str,
+    audience: &str,
+    session_id: &str,
+    lifetime: Duration,
+) -> Result<String> {
+    sessions.sign(
+        "mobile-approval1",
+        &format!("{subject}~{}~{session_id}", hash(audience)),
+        lifetime,
+    )
+}
+
+fn verify_management<'a>(
+    sessions: &auth::Credentials,
+    token: &'a str,
+    audience: &str,
+) -> Option<&'a str> {
+    let ("mobile-approval1", claims) = sessions.verify(token)? else {
+        return None;
+    };
+    let (subject, rest) = claims.split_once('~')?;
+    let (bound, _) = rest.split_once('~')?;
+    (bound == hash(audience)).then_some(subject)
+}
+
+pub(super) fn account_session<'a>(app: &App, headers: &'a HeaderMap) -> Option<&'a str> {
+    let ("mobile-approval1", claims) = app.sessions.verify(bearer_value(headers)?)? else {
+        return None;
+    };
+    claims
+        .rsplit_once('~')
+        .map(|(_, id)| id)
+        .filter(|id| !id.is_empty())
+}
+
+pub(super) fn management_subject<'a>(
+    app: &App,
+    headers: &'a HeaderMap,
+    uri: &Uri,
+) -> Option<&'a str> {
+    let (origin, prefix) = browser_definition(app, headers, uri)?;
+    if !origin_allowed(app, headers) || origin != app.settings.public_url {
+        return None;
+    }
+    let audience = format!("{origin}{prefix}/mobile");
+    let token = bearer_value(headers)?;
+    let account =
+        verify_management(&app.sessions, token, &format!("{audience}#account")).filter(|subject| {
+            account_session(app, headers).is_some_and(|id| app.protocol.live_session(subject, id))
+        });
+    let subject = match uri.query() {
+        Some("view=account") => account,
+        None => account.or_else(|| verify_management(&app.sessions, token, &audience)),
+        _ => None,
+    }?;
+    app.allowed(subject).then_some(subject)
+}
+
+#[test]
+fn mobile_consent_cannot_be_replaced_by_mcp_or_web_credentials() {
+    let sessions = auth::Credentials::new(b"test mobile issuer");
+    let url = "https://relay.example/oauth/mobile";
+    let token = issue_management(&sessions, "42", url, &nonce().unwrap(), ACCESS).unwrap();
+    assert_eq!(verify_management(&sessions, &token, url), Some("42"));
+    assert!(
+        verify_management(
+            &sessions,
+            &token,
+            "https://relay.example/ssmcp/oauth/mobile"
+        )
+        .is_none()
+    );
+    let access = issue_access_token(
+        &sessions,
+        "42",
+        Scope::Mcp,
+        "https://relay.example/mcp",
+        ACCESS,
+    )
+    .unwrap();
+    assert!(verify_management(&sessions, &access, url).is_none());
+    assert!(
+        verify_management(&sessions, &sessions.issue_github_session(42).unwrap(), url).is_none()
+    );
+    let old: Grant = serde_json::from_value(json!({"scope":"mcp","resource":"https://relay.example/mcp","subject":"42","client":"client","expires":100})).unwrap();
+    assert!(old.management.is_none());
+    assert!(native_callback("http://127.0.0.1:55443/callback"));
+    for invalid in [
+        "http://127.0.0.1:0/callback",
+        "http://localhost:1111/callback",
+        "https://client.example/callback",
+        "http://127.0.0.1:443/callback?x",
+    ] {
+        assert!(!native_callback(invalid));
+    }
+    let Json(issuer) =
+        authorization_metadata("https://relay.example", "", "/oauth", &["mcp", "publish"]);
+    assert_eq!(issuer["ssmcp_management_endpoint"], url);
+    assert_eq!(issuer["ssmcp_account_management"], true);
+    let account_url = format!("{url}#account");
+    assert!(verify_management(&sessions, &token, &account_url).is_none());
+    let account =
+        issue_management(&sessions, "42", &account_url, &nonce().unwrap(), ACCESS).unwrap();
+    assert!(verify_management(&sessions, &account, url).is_none());
+    assert_eq!(
+        verify_management(&sessions, &account, &account_url),
+        Some("42")
+    );
+    let Json(publisher) = authorization_metadata(
+        "https://relay.example",
+        "/ssmcp",
+        "/ssmcp/oauth",
+        &["publish"],
+    );
+    assert!(publisher.get("ssmcp_management_endpoint").is_none());
 }
 
 fn authorization_metadata(
@@ -1293,7 +1757,7 @@ fn authorization_metadata(
     prefix: &str,
     scopes: &[&str],
 ) -> Json<Value> {
-    Json(json!({
+    let mut metadata = json!({
         "issuer":format!("{origin}{issuer_path}"),
         "authorization_endpoint":format!("{origin}{prefix}/authorize"),
         "token_endpoint":format!("{origin}{prefix}/token"),
@@ -1302,7 +1766,16 @@ fn authorization_metadata(
         "token_endpoint_auth_methods_supported":["none","client_secret_basic","client_secret_post"],"response_types_supported":["code"],
         "grant_types_supported":["authorization_code","refresh_token",device::GRANT_TYPE],"code_challenge_methods_supported":["S256"],
         "scopes_supported":scopes
-    }))
+    });
+    if scopes.contains(&"mcp") {
+        metadata["ssmcp_management_endpoint"] = json!(format!("{origin}{prefix}/mobile"));
+        metadata["ssmcp_account_management"] = json!(true);
+        metadata["scopes_supported"]
+            .as_array_mut()
+            .expect("OAuth scopes")
+            .push(json!("ssmcp.manage"));
+    }
+    Json(metadata)
 }
 
 fn advertise_wag(app: &App, document: &mut Value) {
@@ -1326,6 +1799,12 @@ async fn metadata(State(app): State<Arc<App>>) -> Json<Value> {
         "/oauth",
         &["mcp", "publish"],
     );
+    if app.passkeys.is_some() {
+        document["ssmcp_passkeys"] = json!(true);
+    }
+    if app.settings.oauth_issuer_path == "/ssmcp" && app.publisher_frontend.is_some() {
+        document["ssmcp_passkey_provider"] = json!("oidc");
+    }
     advertise_wag(&app, &mut document);
     Json(document)
 }
@@ -1341,6 +1820,9 @@ async fn publisher_metadata(State(app): State<Arc<App>>, headers: HeaderMap) -> 
     };
     let Json(mut document) =
         authorization_metadata(&frontend.origin, "/ssmcp", "/ssmcp/oauth", scopes);
+    if app.settings.oauth_issuer_path == "/ssmcp" && app.publisher_frontend.is_some() {
+        document["ssmcp_passkey_provider"] = json!("oidc");
+    }
     advertise_wag(&app, &mut document);
     Json(document).into_response()
 }
@@ -1431,6 +1913,10 @@ pub(super) fn routes(issuer_path: &str, hosted: bool) -> Router<Arc<App>> {
         .route("/oauth/authorize", get(authorization))
         .route("/oauth/consent", get(consent).post(approve))
         .route("/oauth/token", post(exchange))
+        .route(
+            "/oauth/mobile",
+            get(crate::access::mobile_list).post(crate::access::mobile_submit),
+        )
         .route("/oauth/device/code", post(device::start))
         .route("/oauth/device", get(device::verify).post(device::approve))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
@@ -1642,6 +2128,7 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let consent_path = consent_target(&headers, "/ssmcp/oauth", flow);
     let destination = if skills {
         crate::skills::HOSTED_EDIT
     } else if docs {
@@ -1649,7 +2136,7 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     } else if mounts {
         crate::mounts::HOSTED_PAGE
     } else {
-        "/ssmcp/oauth/consent"
+        &consent_path
     };
     let mut response = portal::session(destination, &session, "");
     if mounts {
@@ -1670,7 +2157,35 @@ async fn frontend_host(
     if app.publisher_frontend(request.headers()).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    next.run(request).await
+    let browser_consent =
+        request.uri().path() == "/ssmcp/oauth/consent" && browser_navigation(request.headers());
+    let mut response = next.run(request).await;
+    if browser_consent {
+        let status = response.status();
+        let reason = match status {
+            StatusCode::UNAUTHORIZED => Some("登录已失效。请在同一浏览器中重新登录。"),
+            StatusCode::TOO_MANY_REQUESTS => {
+                Some("待处理的授权页面过多。请先完成已打开的请求，或等待十分钟。")
+            }
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                Some("此请求已过期、已提交，或当前账号与发起请求时不同。")
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            response = (status, crate::site::document("授权未完成", crate::site::Layout::HostedOAuth,
+                &format!(r#"<h1>授权未完成</h1><p>{reason}</p><p>请返回发起连接的应用检查状态。若仍未连接，请重新发起登录，使用最新的授权页面。</p><p><a href="/ssmcp">返回 SSMCP</a></p>"#)
+            )).into_response();
+        }
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+    }
+    response
 }
 
 pub(super) fn publisher_routes(app: Arc<App>) -> Router<Arc<App>> {
@@ -1685,6 +2200,10 @@ pub(super) fn publisher_routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/ssmcp/oauth/authorize", get(authorization))
         .route("/ssmcp/oauth/consent", get(consent).post(approve))
         .route("/ssmcp/oauth/token", post(exchange))
+        .route(
+            "/ssmcp/oauth/mobile",
+            get(crate::access::mobile_list).post(crate::access::mobile_submit),
+        )
         .route("/ssmcp/oauth/device/code", post(device::start))
         .route(
             "/ssmcp/oauth/device",

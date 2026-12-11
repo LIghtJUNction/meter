@@ -30,6 +30,8 @@ struct Accounts {
 pub(super) struct Account {
     subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) webauthn_keys: Option<crate::passkeys::Keys>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) lmm_user: Option<i64>,
@@ -338,18 +340,6 @@ impl Directory {
         self.save(next).map_err(|_| Problem::Storage)
     }
 
-    pub(super) fn welcome(
-        &mut self,
-        subject: &str,
-        text: &str,
-    ) -> std::result::Result<(), Problem> {
-        let mut next = self.db.clone();
-        let mut account = self.account(subject);
-        account.announcement = notice(text)?;
-        next.accounts.insert(subject.to_owned(), account);
-        self.save(next).map_err(|_| Problem::Storage)
-    }
-
     pub(super) fn server_notice(&mut self, text: &str) -> std::result::Result<(), Problem> {
         let mut next = self.db.clone();
         next.announcement = notice(text)?;
@@ -371,6 +361,23 @@ impl Directory {
         next.accounts.remove(subject).ok_or(Problem::Invalid)?;
         next.deleted_subjects.insert(subject.to_owned());
         self.save(next).map_err(|_| Problem::Storage)
+    }
+
+    pub(super) fn store_passkeys(
+        &mut self,
+        subject: &str,
+        keys: Option<crate::passkeys::Keys>,
+    ) -> Result<()> {
+        if !self.allowed(subject) {
+            return Err("account unavailable".into());
+        }
+        let mut next = self.db.clone();
+        let account = next
+            .accounts
+            .get_mut(subject)
+            .ok_or("account unavailable")?;
+        account.webauthn_keys = keys;
+        self.save(next)
     }
 
     fn save(&mut self, next: Accounts) -> Result<()> {

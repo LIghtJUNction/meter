@@ -11,12 +11,14 @@ use serde::Deserialize;
 
 use crate::{App, Problem, accounts::Directory, commerce, page};
 
+#[path = "mobile_account.rs"]
+pub(crate) mod mobile_account;
+
 pub(super) fn routes(app: &App) -> Router<Arc<App>> {
     let base = app.admin_path();
     Router::new()
         .route("/account/settings", get(profile))
         .route("/account/settings/name", post(rename))
-        .route("/account/settings/welcome", post(welcome))
         .route(base, get(admin))
         .route(&format!("{base}/announcement"), post(announcement))
         .route(&format!("{base}/users/{{subject}}/ban"), post(ban))
@@ -66,7 +68,7 @@ pub(super) fn denied(app: &App, status: StatusCode) -> Response {
         .into_response()
 }
 
-fn web_admin(app: &App, headers: &HeaderMap, subject: &str) -> bool {
+pub(crate) fn web_admin(app: &App, headers: &HeaderMap, subject: &str) -> bool {
     if app.hosted_admin() {
         app.publisher_frontend(headers).is_some() && app.policy.oidc_admins.contains(subject)
     } else {
@@ -125,12 +127,21 @@ async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     };
     let account = directory.account(subject);
     let name = escape(&account.name());
-    let welcome = escape(&account.announcement);
-    page("个人设置", &format!(r#"<h1>个人设置</h1>
-        <h2>用户名</h2><p>当前连接名 <code>{name}</code>。初次设置后每个自然月可改一次，旧名仍归当前账号。</p>
-        <form method="post" action="/account/settings/name"><label>新用户名 <input name="name" minlength="3" maxlength="32" required></label><button>保存用户名</button></form>
-        <h2>个人欢迎词</h2><p>仅在自己的账号页显示。</p>
-        <form method="post" action="/account/settings/welcome"><label>欢迎词<br><textarea name="text" rows="5" cols="45" maxlength="2048">{welcome}</textarea></label><br><button>保存欢迎词</button></form>"#)).into_response()
+    let policy = app.settings.mobile_username_policy;
+    let form = if policy.enabled() && !app.hosted_admin() && !subject.starts_with("oidc-") {
+        format!(
+            r#"<p>初次设置后每个自然月可以修改一次，旧名仍归当前账号。</p>
+        <form method="post" action="/account/settings/name"><label>新用户名 <input name="name" minlength="{}" maxlength="{}" required></label><button>保存用户名</button></form>"#,
+            policy.min, policy.max
+        )
+    } else {
+        "<p>此账号的用户名由身份提供方或中继管理员管理。</p>".to_owned()
+    };
+    page(
+        "个人设置",
+        &format!(r#"<h1>个人设置</h1><h2>用户名</h2><p>当前连接名 <code>{name}</code></p>{form}"#),
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -154,6 +165,15 @@ async fn rename(
         Ok(subject) => subject,
         Err(status) => return denied(&app, status),
     };
+    if app.hosted_admin()
+        || subject.starts_with("oidc-")
+        || !app
+            .settings
+            .mobile_username_policy
+            .accepts(form.name.trim())
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let Ok((period, _)) = commerce::month(commerce::now(), 0) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -161,25 +181,6 @@ async fn rename(
     result(
         mutate(app.clone(), subject, move |db| {
             db.rename(&owner, &form.name, &period)
-        })
-        .await,
-        "/account/settings",
-    )
-}
-
-async fn welcome(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Form(form): Form<TextForm>,
-) -> Response {
-    let subject = match edit_permission(&app, &headers, false) {
-        Ok(subject) => subject,
-        Err(status) => return denied(&app, status),
-    };
-    let owner = subject.clone();
-    result(
-        mutate(app.clone(), subject, move |db| {
-            db.welcome(&owner, &form.text)
         })
         .await,
         "/account/settings",

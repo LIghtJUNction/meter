@@ -180,7 +180,7 @@ class Provider:
 
 
 class Meter:
-    def __init__(self, binary, root, origin, keys, provider=None, *, docs=False, public_origin=None):
+    def __init__(self, binary, root, origin, keys, provider=None, *, docs=False, public_origin=None, wallet=False):
         root.mkdir(mode=0o700)
         public_origin = public_origin or origin
         self.origin, self.port = origin, reserve_port()
@@ -199,6 +199,11 @@ redirect_uri = "{public_origin}/oauth/callback/github"
 [commerce]
 enabled = false
 ''')
+        if wallet:
+            # No listener is installed. Browser identity must not reserve or charge a frame.
+            keys = dict(keys, MOUNT_TEST_WALLET=os.urandom(32).hex())
+            with config.open("a") as stream:
+                stream.write(f'[lmm_wallet]\nsocket = "{root}/fixture.sock"\ntoken_env = "MOUNT_TEST_WALLET"\n')
         if docs:
             with config.open("a") as stream:
                 stream.write('''[docs]

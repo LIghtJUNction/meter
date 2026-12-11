@@ -109,6 +109,12 @@ struct GithubUser {
 }
 
 impl Github {
+    pub(super) fn allows_passkey_subject(&self, id: u64) -> bool {
+        self.allowed_user_ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&id))
+    }
+
     pub(super) fn new(config: OAuthConfig, public_origin: &str) -> Result<Self> {
         let config = config.github;
         let redirect_uri = config.redirect_uri;

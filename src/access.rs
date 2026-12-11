@@ -1497,6 +1497,15 @@ fn complete(
     if action.csrf != submission.csrf {
         return Err(StatusCode::FORBIDDEN);
     }
+    complete_authorized(state, id, &action, submission)
+}
+
+fn complete_authorized(
+    state: &mut State,
+    id: &str,
+    action: &Action,
+    submission: &Submission,
+) -> std::result::Result<Action, StatusCode> {
     match &action.status {
         Outcome::Approved(_) | Outcome::Rejected | Outcome::Cancelled => {
             return Err(StatusCode::CONFLICT);
@@ -1504,7 +1513,7 @@ fn complete(
         Outcome::Expired => return Err(StatusCode::GONE),
         Outcome::Pending => {}
     }
-    if action.expires <= now() || collaboration::revision(state, &action) != action.revision {
+    if action.expires <= now() || collaboration::revision(state, action) != action.revision {
         state.actions.get_mut(id).expect("action exists").status = Outcome::Expired;
         return Err(StatusCode::GONE);
     }
@@ -1526,7 +1535,7 @@ fn complete(
     let status = match submission.decision.as_str() {
         "reject" => Outcome::Rejected,
         "approve" => Outcome::Approved(
-            apply(state, &action, submission).map_err(|_| StatusCode::BAD_REQUEST)?,
+            apply(state, action, submission).map_err(|_| StatusCode::BAD_REQUEST)?,
         ),
         _ => return Err(StatusCode::BAD_REQUEST),
     };
@@ -1551,6 +1560,189 @@ fn current_recipients(app: &App, action: &Action) -> bool {
         return false;
     };
     recipient_snapshot_valid(&directory, action)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MobileDecision {
+    id: String,
+    decision: String,
+    number: Option<String>,
+}
+
+// Show every material scope change before permitting a tap. Passwords and multi-choice
+// requests stay in the browser even when rejecting them would require no extra input.
+fn tap_allowed(action: &Action, subject: &str) -> bool {
+    action.approver == subject
+        && matches!(
+            action.spec.kind.as_str(),
+            "confirm" | "visibility" | "permissions" | "grant" | "revoke"
+        )
+}
+
+fn mobile_row(id: &str, action: &Action) -> Value {
+    let title = match action.spec.kind.as_str() {
+        "permissions" => "修改资源权限",
+        "grant" => "共享资源",
+        "revoke" => "撤销共享",
+        "visibility" => "修改连接名可见性",
+        _ => "确认操作",
+    };
+    let mut detail = summary(action);
+    match action.spec.kind.as_str() {
+        "permissions" => {
+            if let Some(mode) = &action.spec.mode {
+                let _ = write!(detail, "\n访问模式 {mode}（所有者 / 组 / 其他人）");
+            }
+            if let Some(group) = &action.spec.group {
+                let _ = write!(
+                    detail,
+                    "\n组成员 {}",
+                    if group.is_empty() {
+                        "清空".to_owned()
+                    } else {
+                        group.join(", ")
+                    }
+                );
+            }
+        }
+        "grant" => {
+            detail.push_str("\n包含子项，");
+            match action.spec.expires_in {
+                Some(seconds) if seconds > 0 => {
+                    let _ = write!(detail, "批准后 {seconds} 秒到期");
+                }
+                _ => detail.push_str("有效至撤销"),
+            }
+        }
+        "confirm" => {
+            let _ = write!(
+                detail,
+                "\n{}/{}{}",
+                action.owner_name, action.resource.device, action.resource.path
+            );
+        }
+        _ => {}
+    }
+    json!({"id":id,"title":title,"detail":detail,"expires_at":action.expires,"mode":"tap"})
+}
+
+pub(super) async fn mobile_list(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> std::result::Result<Json<Value>, StatusCode> {
+    let subject = crate::mcp_oauth::management_subject(&app, &headers, &uri)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let (_, account) = owner(&app, subject, None)?;
+    if uri.query() == Some("view=account") {
+        let admin = crate::manage::web_admin(&app, &headers, subject);
+        let current =
+            crate::mcp_oauth::account_session(&app, &headers).ok_or(StatusCode::UNAUTHORIZED)?;
+        let (sessions, total) = app.protocol.mobile_sessions(subject, current)?;
+        let Json(mut view) =
+            crate::manage::mobile_account::account(app, subject.to_owned(), account, None, admin)
+                .await?;
+        view["sessions"] = sessions;
+        view["sessions_total"] = json!(total);
+        return Ok(Json(view));
+    }
+    let state = app
+        .access
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let clock = now();
+    let mut requests: Vec<_> = state
+        .actions
+        .iter()
+        .filter(|(_, a)| {
+            tap_allowed(a, subject)
+                && a.status == Outcome::Pending
+                && a.expires > clock
+                && a.revision == collaboration::revision(&state, a)
+                && current_recipients(&app, a)
+        })
+        .map(|(id, a)| mobile_row(id, a))
+        .collect();
+    requests.sort_by_key(|row| row["expires_at"].as_u64());
+    Ok(Json(json!({"account":account,"requests":requests})))
+}
+
+fn mobile_decide(
+    state: &mut State,
+    subject: &str,
+    input: &MobileDecision,
+    recipients_valid: impl FnOnce(&Action) -> bool,
+) -> std::result::Result<(), StatusCode> {
+    if !valid_id(&input.id) || input.number.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let action = state
+        .actions
+        .get(&input.id)
+        .filter(|a| tap_allowed(a, subject))
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let decision = match input.decision.as_str() {
+        "approve" if !recipients_valid(&action) => return Err(StatusCode::GONE),
+        "approve" => "approve",
+        "deny" => "reject",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let submission = Submission {
+        decision: decision.into(),
+        ..Default::default()
+    };
+    complete_authorized(state, &input.id, &action, &submission).map(|_| ())
+}
+
+pub(super) async fn mobile_submit(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    Json(input): Json<Value>,
+) -> std::result::Result<Json<Value>, StatusCode> {
+    let subject = crate::mcp_oauth::management_subject(&app, &headers, &uri)
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .to_owned();
+    if uri.query() == Some("view=account") {
+        let (_, account) = owner(&app, &subject, None)?;
+        let admin = crate::manage::web_admin(&app, &headers, &subject);
+        if input["action"] == "revoke" {
+            if input.as_object().is_none_or(|o| o.len() != 2) {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let id = input["id"]
+                .as_str()
+                .ok_or(StatusCode::BAD_REQUEST)?
+                .to_owned();
+            let current = crate::mcp_oauth::account_session(&app, &headers)
+                .ok_or(StatusCode::UNAUTHORIZED)?
+                .to_owned();
+            tokio::task::spawn_blocking(move || {
+                app.protocol.revoke_mobile_session(&subject, &current, &id)
+            })
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+            return Ok(Json(json!({"ok": true})));
+        }
+        return crate::manage::mobile_account::account(app, subject, account, Some(input), admin)
+            .await;
+    }
+    let input: MobileDecision =
+        serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
+    tokio::task::spawn_blocking(move || {
+        let mut state = app
+            .access
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        mobile_decide(&mut state, &subject, &input, |action| {
+            current_recipients(&app, action)
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn submit_action(
@@ -2141,6 +2333,60 @@ mod tests {
             csrf: "csrf".into(),
             status: Outcome::Pending,
         }
+    }
+
+    #[test]
+    fn mobile_taps_require_current_simple_actions_for_the_approver() {
+        let (mut state, path) = state();
+        let mut request = action(0);
+        for kind in [
+            "unlock",
+            "set_password",
+            "change_password",
+            "reset_password",
+            "remove_password",
+            "choice",
+            "unknown",
+        ] {
+            request.spec.kind = kind.into();
+            assert!(!tap_allowed(&request, "42"));
+        }
+        request.spec.kind = "confirm".into();
+        let id = state.insert(request.clone()).unwrap();
+        let row = mobile_row(&id, &request);
+        assert_eq!(row["mode"], "tap");
+        assert!(!row.to_string().contains("csrf"));
+        assert!(!row.to_string().contains(&request.client));
+        let mut input = MobileDecision {
+            id,
+            decision: "approve".into(),
+            number: None,
+        };
+        assert_eq!(
+            mobile_decide(&mut state, "7", &input, |_| true),
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(
+            mobile_decide(&mut state, "42", &input, |_| false),
+            Err(StatusCode::GONE)
+        );
+        mobile_decide(&mut state, "42", &input, |_| true).unwrap();
+        assert_eq!(
+            mobile_decide(&mut state, "42", &input, |_| true),
+            Err(StatusCode::CONFLICT)
+        );
+        input.id = state.insert(request.clone()).unwrap();
+        input.decision = "deny".into();
+        mobile_decide(&mut state, "42", &input, |_| true).unwrap();
+        assert!(state.actions[&input.id].status == Outcome::Rejected);
+        request.expires = now();
+        input.id = state.insert(request).unwrap();
+        assert_eq!(
+            mobile_decide(&mut state, "42", &input, |_| true),
+            Err(StatusCode::GONE)
+        );
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

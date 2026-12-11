@@ -121,6 +121,9 @@ impl Devices {
             Decision::Approved(subject) => subject.clone(),
         };
         let grant = Grant {
+            session_id: String::new(),
+            client_label: String::new(),
+            management: None,
             subject,
             client: request.client.clone(),
             scope: Scope::Publish,

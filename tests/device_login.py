@@ -5,7 +5,9 @@ import base64
 import concurrent.futures
 import contextlib
 import hashlib
+import hmac
 import http.client
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -17,7 +19,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 sys.dont_write_bytecode = True
 
@@ -26,9 +28,11 @@ from mount_browser import Meter, Provider, account_key, run, signed_cookie
 GRANT = "urn:ietf:params:oauth:grant-type:device_code"
 
 
-def request(site, path, *, fields=None, document=None, cookie=None, origin=None):
+def request(site, path, *, fields=None, document=None, cookie=None, origin=None, html=False):
     connection = http.client.HTTPConnection("127.0.0.1", site.port, timeout=12)
     headers = {"Host": urlsplit(site.origin).netloc}
+    if html:
+        headers["Accept"] = "text/html"
     if cookie:
         headers["Cookie"] = cookie
     if origin is not None:
@@ -103,6 +107,164 @@ def token(site, prefix, client, grant, **extra):
     return status, headers, json.loads(body)
 
 
+def hosted_browser_checks(site, provider, session, keys):
+    """Check browser login and consent on local TLS with disposable test identities."""
+    prefix = "/ssmcp/oauth"
+    callback = "http://127.0.0.1:45123/callback"
+    status, _, body = request(site, prefix + "/register", document={
+        "client_name": "Mobile fixture", "redirect_uris": [callback], "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+    })
+    assert status == 201
+    client = json.loads(body)["client_id"]
+    verifier = "v" * 43
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    resource = site.origin + "/mcp"
+
+    def begin(cookie=None, scope="mcp", target=resource, *, html=False, state="roundtrip"):
+        query = urlencode(dict(response_type="code", client_id=client, state=state,
+                               redirect_uri=callback, resource=target, scope=scope,
+                               code_challenge_method="S256", code_challenge=challenge))
+        status, headers, _ = request(site, prefix + "/authorize?" + query, cookie=cookie, html=html)
+        assert status == 303
+        cookies = [v.split(";", 1)[0] for v in headers.get_all("Set-Cookie")]
+        flow = next(v for v in cookies if v.startswith("__Host-meter-mcp-flow="))
+        return headers["Location"], flow, cookies
+
+    def consent(cookie):
+        status, headers, page = request(site, prefix + "/consent", cookie=cookie)
+        assert status == 200 and "Location" not in headers and "Mobile fixture" in page
+        return re.search(r'name=flow value="([^"]+)"', page)[1], page
+
+    def post(cookie, flow, origin=site.origin, **fields):
+        return request(site, prefix + "/consent", cookie=cookie, origin=origin,
+                       fields={"flow": flow, **fields})
+
+    def redeem(headers, scope="mcp"):
+        location = urlsplit(headers["Location"])
+        assert location.scheme + "://" + location.netloc + location.path == callback
+        params = parse_qs(location.query)
+        assert params["state"] == ["roundtrip"]
+        fields = dict(grant_type="authorization_code", client_id=client, resource=resource,
+                      redirect_uri=callback, code_verifier=verifier, code=params["code"][0], scope=scope)
+        status, _, body = request(site, prefix + "/token", fields=fields)
+        assert status == 200
+        assert request(site, prefix + "/token", fields=fields)[0] == 400
+        return json.loads(body)
+
+    # No session means OIDC, with the selected flow nonce kept in a separate cookie.
+    location, flow, cookies = begin()
+    assert location.startswith(provider.issuer + "/authorize?")
+    assert any(v.startswith("__Host-meter-oidc=") for v in cookies)
+    returned = urlsplit(provider.authorize(location))
+    status, headers, _ = request(site, returned.path + "?" + returned.query, cookie="; ".join(cookies))
+    assert status == 303 and headers["Location"] == prefix + "/consent"
+    fresh = next(v.split(";", 1)[0] for v in headers.get_all("Set-Cookie") if v.startswith("__Host-meter="))
+    browser = fresh + "; " + flow
+    key, _ = consent(browser)
+    status, headers, _ = post(browser, key)
+    assert status == 303 and redeem(headers)["scope"] == "mcp"
+
+    count = len(provider.events)
+    namespace = account_key(provider.issuer, "session")
+    other = signed_cookie(keys["MOUNT_TEST_SESSION"], "oidc-web1", namespace + "~" + account_key(provider.issuer, "456"))
+    expired_payload = "oidc-web1." + namespace + "~" + account_key(provider.issuer, "123") + ".1"
+    signature = hmac.digest(keys["MOUNT_TEST_SESSION"].encode(), expired_payload.encode(), "sha256")
+    expired = "__Host-meter=" + expired_payload + "." + base64.urlsafe_b64encode(signature).decode().rstrip("=")
+    for missing in [other, expired, session + "; " + other]:
+        assert begin(missing)[0].startswith(provider.issuer + "/authorize?")
+    assert begin(session, "publish", site.origin + "/tunnel/fixture-user")[0].startswith(provider.issuer + "/authorize?")
+    location, flow, cookies = begin(session)
+    assert location == prefix + "/consent" and cookies == [flow]
+    browser = session + "; " + flow
+    key, _ = consent(browser)
+    assert request(site, prefix + "/consent", cookie=other + "; " + flow)[0] == 400
+    assert post(expired + "; " + flow, key)[0] == 401
+    assert post(browser, key, origin="https://other.test")[0] == 403
+    assert post(browser, "wrong")[0] == 400
+    assert post(other + "; " + flow, key)[0] == 400
+    assert post(browser, key)[0] == 400  # mismatched POST spent this flow
+    location, flow, _ = begin(session)
+    assert location == prefix + "/consent"
+    browser = session + "; " + flow
+    key, _ = consent(browser)
+    status, headers, _ = post(browser, key)
+    assert status == 303 and post(browser, key)[0] == 400
+    grant = redeem(headers)
+    assert grant["scope"] == "mcp" and "management_token" not in grant
+    class ConsentForm(HTMLParser):
+        def __init__(self, html):
+            super().__init__()
+            self.fields = {}
+            self.feed(html)
+
+        def handle_starttag(self, tag, attrs):
+            values = dict(attrs)
+            if tag == "form":
+                assert values["method"] == "post"
+                self.action = values["action"]
+            if tag == "input" and "name" in values:
+                self.fields[values["name"]] = values["value"]
+
+    # All tabs share one cookie jar. Parse and submit the actual rendered form.
+    jar = {}
+
+    def remember(rows):
+        for row in rows:
+            name, value = row.split(";", 1)[0].split("=", 1)
+            if value:
+                jar[name] = value
+            else:
+                jar.pop(name, None)
+
+    def browser_cookies(account=session):
+        return "; ".join([account] + [k + "=" + v for k, v in jar.items()])
+
+    def tab(state, expected=200):
+        url, flow, rows = begin(browser_cookies(), html=True, state=state)
+        assert url.startswith(prefix + "/consent?request=") and flow.split("=", 1)[1] not in url
+        remember(rows)
+        status, headers, page = request(site, url, cookie=browser_cookies(), html=True)
+        assert status == expected and headers["Cache-Control"] == "no-store"
+        if expected != 200:
+            assert "授权未完成" in page
+            return
+        cookies = headers.get_all("Set-Cookie", [])
+        assert len(cookies) == 1 and "; Secure; HttpOnly; SameSite=Lax;" in cookies[0]
+        remember(cookies)
+        parsed = ConsentForm(page)
+        assert parsed.action == prefix + "/consent" and parsed.fields == {"flow": flow.split("=", 1)[1]}
+        return parsed
+
+    def click(form, state, account=session):
+        status, headers, page = request(site, form.action, cookie=browser_cookies(account), html=True,
+                                        origin=site.origin, fields=form.fields)
+        remember(headers.get_all("Set-Cookie", []))
+        if state is None:
+            assert status == 400 and "授权未完成" in page and "Location" not in headers
+        else:
+            assert status == 303 and parse_qs(urlsplit(headers["Location"]).query)["state"] == [state]
+
+    first, second = tab("A"), tab("B")
+    click(first, "A")
+    click(first, None)
+    click(second, "B")
+    click(second, None)
+    changed = tab("changed")
+    click(changed, None, other)
+    click(changed, None)
+    pending = [tab(str(i)) for i in range(6)]
+    tab("full", 429)
+    assert sum(name.startswith("__Host-meter-consent-") for name in jar) == 6
+    for i, item in enumerate(pending):
+        click(item, str(i))
+    assert not any(name.startswith("__Host-meter-consent-") for name in jar)
+    assert len(provider.events) == count
+    return ["hosted browser OIDC starts directly and still requires consent",
+            "linked MCP account reuses identity, checks session, CSRF, scope and replay",
+            "wallet-enabled browser tabs submit their own form once, reject account changes and cap cookies"]
+
+
 def api_checks(binary, root, provider, keys):
     checked = []
     with contextlib.ExitStack() as stack:
@@ -170,7 +332,7 @@ def api_checks(binary, root, provider, keys):
         checked.append("anonymous lookup limit cannot exhaust a signed-in account's budget")
 
 
-        hosted = Meter(binary, root / "hosted", provider.issuer, keys, provider)
+        hosted = Meter(binary, root / "hosted", provider.issuer, keys, provider, wallet=True)
         stack.callback(hosted.close)
         prefix = "/ssmcp/oauth"
         hosted_client = register(hosted, prefix)
@@ -204,6 +366,7 @@ def api_checks(binary, root, provider, keys):
         mismatch_cookies = begin_browser(hosted, prefix, mismatch, hosted_session)
         result = decision(hosted, prefix, mismatch_cookies, form(hosted, prefix, mismatch_cookies))
         assert result[0] == 400 and json.loads(result[2])["error"] == "account_handle_mismatch"
+        checked += hosted_browser_checks(hosted, provider, hosted_session, keys)
         checked += ["hosted real OIDC callback returns to device confirmation",
                     "hosted existing session skips upstream OAuth",
                     "hosted account handle and token route isolation"]

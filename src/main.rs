@@ -12,6 +12,7 @@ mod mcp_oauth;
 mod mounts;
 mod oauth;
 mod oidc;
+mod passkeys;
 mod portal;
 mod relay;
 mod site;
@@ -107,6 +108,8 @@ struct Config {
     commerce: CommerceConfig,
     lmm_wallet: Option<core_wallet::Config>,
     docs: Option<docs::Config>,
+    #[serde(default)]
+    mobile_username_policy: manage::mobile_account::UsernamePolicy,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +140,7 @@ struct App {
     wag: wag::Service,
     mounts_client: reqwest::Client,
     sessions: Credentials,
+    passkeys: Option<passkeys::Service>,
     receiver: Credentials,
     meter_key: ring::hmac::Key,
     meter_proof: ring::hmac::Tag,
@@ -295,6 +299,15 @@ impl App {
             &format!("{}{}", settings.public_url, settings.oauth_issuer_path),
         )?;
         let sessions = Credentials::load(&settings.session_key_env)?;
+        let passkeys = if settings.oauth_issuer_path.is_empty()
+            && publisher_frontend
+                .as_ref()
+                .is_none_or(|p| p.origin != settings.public_url)
+        {
+            passkeys::Service::new(&settings.public_url)
+        } else {
+            None
+        };
         let receiver = Credentials::load(&settings.receiver_key_env)?;
         let key = token(&settings.metering_key_env)?;
         let usage_key = ring::hmac::Key::new(
@@ -325,6 +338,7 @@ impl App {
             wag,
             mounts_client: mounts::client()?,
             sessions,
+            passkeys,
             receiver,
             meter_key: usage_key,
             meter_proof,
@@ -346,9 +360,9 @@ impl App {
                 .oidc_session(session, frontend.identity.issuer())?
         } else {
             self.sessions
-                .github_session(session)?
-                .name()
-                .strip_prefix("github-")?
+                .github_session(session)
+                .and_then(|account| account.name().strip_prefix("github-"))
+                .or_else(|| passkeys::subject(self, session))?
         };
         self.allowed(subject).then_some(subject)
     }
@@ -456,6 +470,16 @@ impl App {
 }
 
 async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let passkey_login = app
+        .passkeys
+        .is_some()
+        .then_some(r#" <a href="/account/passkeys?login=1">使用通行密钥</a>"#)
+        .unwrap_or("");
+    let passkey_nav = app
+        .passkeys
+        .is_some()
+        .then_some(r#"<a href="/account/passkeys">通行密钥</a>"#)
+        .unwrap_or("");
     let announcement = {
         let Ok(directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -467,7 +491,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             "账户",
             &format!(
                 r#"<h1>账户</h1><p class="intro">登录后查看挂载资源、连接名和流量用量。</p>
-<p><a class="button" href="{}">用 GitHub 登录</a></p>{announcement}"#,
+<p><a class="button" href="{}">用 GitHub 登录</a>{passkey_login}</p>{announcement}"#,
                 app.github.login_path()
             ),
         )
@@ -487,16 +511,15 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let account_name = manage::escape(&account.name());
-    let welcome = manage::message("个人欢迎词", &account.announcement);
     let admin = if app.is_admin(subject) {
         format!(r#"<a href="{}">用户管理</a>"#, app.admin_path())
     } else {
         String::new()
     };
     let mut html = format!(
-        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a><a href="/account/context">云端上下文</a>{admin}</nav>
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a><a href="/account/context">云端上下文</a>{passkey_nav}{admin}</nav>
 <p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p>
-{announcement}{welcome}"#
+{announcement}"#
     );
     const ACCOUNT_FOOTER: &str = r#"<footer class="account-footer">
 <form method="post" action="/account/logout"><button>退出登录</button></form></footer>"#;
@@ -1002,6 +1025,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/account", get(account))
         .route("/account/traffic", get(account))
         .route("/account/logout", post(logout))
+        .merge(passkeys::routes())
         .merge(manage::routes(&app))
         .merge(relay::routes(&app))
         .merge(mcp_oauth::routes(
@@ -1032,6 +1056,10 @@ fn router(app: Arc<App>) -> Router {
         router
     };
     router
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            passkeys::prefer,
+        ))
         .layer(middleware::from_fn(response_headers))
         .with_state(app)
 }
