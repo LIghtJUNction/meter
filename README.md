@@ -54,6 +54,12 @@ unchanged in the callback. This accommodates Gemini's longer account-linking
 state while retaining the 8192-byte authorization-query limit and rejecting
 control characters.
 
+### SSMCP shares
+
+With a matching ssmcpd and publisher, owners can approve live links or named grants at the resource page and revoke them under **My shares**. Cross-relay access is opt-in through `METER_SHARE_PEERS`. A named grant can allow one existing file to be replaced, or a single explicitly mounted binary to run with an approved SHA-256 digest and no arguments. Public links stay read-only.
+
+Offline snapshots use a private R2 or S3 bucket. Set `METER_SNAPSHOT_ENDPOINT`, `METER_SNAPSHOT_REGION`, `METER_SNAPSHOT_BUCKET`, `METER_SNAPSHOT_ACCESS_KEY_ID`, and `METER_SNAPSHOT_SECRET_ACCESS_KEY` in the service environment. Include `METER_SNAPSHOT_SESSION_TOKEN` for temporary credentials. The relay must be reachable at its own HTTPS origin. Each snapshot contains one file up to 32 MiB. Revocation blocks reads before asynchronous object deletion. See the [operator guide and examples](https://github.com/LIghtJUNction/ssmcp/blob/main/docs/access.md) for pairing, certificates, storage permissions, billing, and the loopback tests.
+
 ### Workload Authorization Grant
 
 Meter can exchange a WAG -02 signed workload assertion through the existing token endpoint without registering every agent as an OAuth client. Configure the optional top-level `wag_file` using [wag.example.toml](wag.example.toml). The trust file binds a preconfigured issuer and JWKS source, required tenant claims, an existing resource owner, exact resource URLs, and device/path/operation permissions. These grants intersect the resource ACL and never confer publisher or human administration rights.

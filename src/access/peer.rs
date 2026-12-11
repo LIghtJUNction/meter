@@ -3,7 +3,7 @@
 
 use crate::{App, commerce, http_client};
 use axum::http::StatusCode;
-use data_encoding::HEXLOWER;
+use data_encoding::{BASE64, HEXLOWER};
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use std::{
 
 const ENDPOINT: &str = "/mcp/_shares/peer";
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
+const MAX_WRITE: usize = 256 * 1024;
 const CLOCK_WINDOW: u64 = 15;
 const MAX_IN_FLIGHT: usize = 32768;
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
@@ -110,19 +111,47 @@ fn account(name: &str) -> bool {
             .is_some_and(|s| s.parse::<u64>().is_ok() && commerce::valid_subject(s))
 }
 
-// No arbitrary URL or command enters the protocol. The owner, destination,
-// device, native path and read options are all covered by the same MAC.
+// Only fixed operations enter the protocol. No caller may supply a command,
+// environment, input stream or arguments to an owner-approved program.
+fn operation(request: &Value, op: &str) -> Result<(), StatusCode> {
+    for (field, value) in request.as_object().ok_or(INVALID)? {
+        match field.as_str() {
+            "op" | "path" => (),
+            "offset" if op == "read" && value.is_u64() => (),
+            "limit" if op == "read" && matches!(value.as_u64(), Some(1..=262144)) => (),
+            "encoding" if op == "read" && matches!(value.as_str(), Some("text" | "base64")) => (),
+            "args" if op == "exec" && value.as_object().is_some_and(|a| a.is_empty()) => (),
+            "text" if op == "write" && value.as_str().is_some_and(|s| s.len() <= MAX_WRITE) => (),
+            "base64"
+                if op == "write"
+                    && value.as_str().is_some_and(|s| {
+                        s.len() <= MAX_WRITE.div_ceil(3) * 4
+                            && BASE64
+                                .decode(s.as_bytes())
+                                .is_ok_and(|bytes| bytes.len() <= MAX_WRITE)
+                    }) => {}
+            _ => return Err(INVALID),
+        }
+    }
+    if op == "write" && request.get("text").is_some() == request.get("base64").is_some() {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
 fn destination(request: &Value, resolving: bool) -> Result<&str, StatusCode> {
     let op = request["op"].as_str().ok_or(INVALID)?;
     let path = request["path"].as_str().ok_or(INVALID)?;
     if path.len() > 4096 || path.contains('\\') || path.chars().any(char::is_control) {
         return Err(INVALID);
     }
+    if !resolving && !matches!(op, "read" | "ls" | "stat" | "exec" | "write") {
+        return Err(INVALID);
+    }
     let peer = if !resolving && let Some(rest) = path.strip_prefix("/_shared/") {
         let mut parts = rest.split('/');
         let peer = parts.next().filter(|v| authority(v)).ok_or(INVALID)?;
-        if !matches!(op, "stat" | "ls" | "read")
-            || (parts.clone().next().is_none() && op == "read")
+        if (parts.clone().next().is_none() && !matches!(op, "ls" | "stat"))
             || parts.any(|s| s.is_empty() || s.starts_with('.'))
         {
             return Err(INVALID);
@@ -146,8 +175,7 @@ fn destination(request: &Value, resolving: bool) -> Result<&str, StatusCode> {
                 .next()
                 .and_then(|s| s.strip_prefix('~'))
                 .ok_or(INVALID)?;
-            if !matches!(op, "read" | "ls" | "stat")
-                || device.len() > 64
+            if device.len() > 64
                 || !device
                     .as_bytes()
                     .first()
@@ -163,15 +191,7 @@ fn destination(request: &Value, resolving: bool) -> Result<&str, StatusCode> {
         }
         peer
     };
-    for (field, value) in request.as_object().ok_or(INVALID)? {
-        match field.as_str() {
-            "op" | "path" => (),
-            "offset" if op == "read" && value.is_u64() => (),
-            "limit" if op == "read" && matches!(value.as_u64(), Some(1..=262144)) => (),
-            "encoding" if op == "read" && matches!(value.as_str(), Some("text" | "base64")) => (),
-            _ => return Err(INVALID),
-        }
-    }
+    operation(request, op)?;
     Ok(peer)
 }
 
@@ -188,7 +208,7 @@ fn verify(
     lookup: impl FnOnce(&str) -> Option<hmac::Key>,
 ) -> Result<Claims, StatusCode> {
     let Envelope { payload, mac } = serde_json::from_value(envelope).map_err(|_| DENIED)?;
-    if payload.len() > 12 * 1024 || mac.len() != 64 {
+    if payload.len() > 2 * 1024 * 1024 || mac.len() != 64 {
         return Err(DENIED);
     }
     let claims: Claims = serde_json::from_str(&payload).map_err(|_| DENIED)?;
@@ -327,7 +347,9 @@ fn client() -> Result<&'static reqwest::Client, StatusCode> {
                 .https_only(true)
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(4))
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(15))
                 .build()
                 .ok()
         })
@@ -338,10 +360,17 @@ fn client() -> Result<&'static reqwest::Client, StatusCode> {
 async fn send(
     app: &App,
     actor: &str,
-    request: Value,
+    mut request: Value,
     resolving: bool,
 ) -> Result<Value, StatusCode> {
     let aud = destination(&request, resolving)?.to_owned();
+    // Normalize text writes before signing to bound the nested JSON encoding.
+    if request["op"] == "write"
+        && let Some(Value::String(text)) =
+            request.as_object_mut().and_then(|map| map.remove("text"))
+    {
+        request["base64"] = json!(BASE64.encode(text.as_bytes()));
+    }
     let iss = local(app)?;
     if iss == aud || !app.allowed(actor) {
         return Err(DENIED);
@@ -482,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn only_read_operations_with_explicit_devices_and_typed_options() {
+    fn only_typed_operations_with_explicit_devices() {
         let mut req = claims().request;
         for op in ["stat", "ls", "read"] {
             assert_eq!(
@@ -491,7 +520,6 @@ mod tests {
             );
         }
         for op in [
-            "exec",
             "write",
             "append",
             "edit",
@@ -527,6 +555,53 @@ mod tests {
         }
         req["op"] = json!("stat");
         assert!(destination(&req, false).is_err());
+    }
+
+    #[test]
+    fn active_operations_bind_an_exact_payload_and_never_forward_caller_commands() {
+        for path in [
+            "/_users/owner@origin.example:8443/~phone/docs/file.txt",
+            "/_shared/origin.example:8443/file.txt~abcd",
+        ] {
+            for op in [
+                json!({"op":"exec","path":path}),
+                json!({"op":"exec","path":path,"args":{}}),
+                json!({"op":"write","path":path,"text":"例 子"}),
+                json!({"op":"write","path":path,"base64":BASE64.encode(&vec![42;MAX_WRITE])}),
+            ] {
+                let mut c = claims();
+                c.request = op;
+                let msg = sign(&fixture(&c.iss).unwrap(), &c).unwrap();
+                assert_eq!(
+                    verify(&c.aud, msg, c.issued, fixture).unwrap().request,
+                    c.request
+                );
+            }
+            for op in [
+                json!({"op":"exec","path":path,"args":{"args":["foo"]}}),
+                json!({"op":"exec","path":path,"args":[]}),
+                json!({"op":"exec","path":path,"env":{"HOME":"/"}}),
+                json!({"op":"exec","path":path,"cwd":"/"}),
+                json!({"op":"exec","path":path,"stdin":"text"}),
+                json!({"op":"exec","path":path,"sha256":"123"}),
+                json!({"op":"exec","path":path,"command":"ls"}),
+                json!({"op":"write","path":path,"text":"","base64":""}),
+                json!({"op":"write","path":path,"text":"x".repeat(MAX_WRITE+1)}),
+                json!({"op":"write","path":path,"base64":BASE64.encode(&vec![0;MAX_WRITE+1])}),
+                json!({"op":"write","path":path,"base64":"?"}),
+                json!({"op":"write","path":path,"mode":"0700","text":"x"}),
+                json!({"op":"write","path":path,"text":"x","offset":1}),
+            ] {
+                assert!(destination(&op, false).is_err());
+            }
+        }
+        for path in [
+            "/_shared/origin.example:8443",
+            "/_users/owner@origin.example:8443/~phone",
+        ] {
+            assert!(destination(&json!({"op":"exec","path":path}), false).is_err());
+            assert!(destination(&json!({"op":"write","path":path,"text":"x"}), false).is_err());
+        }
     }
 
     #[test]

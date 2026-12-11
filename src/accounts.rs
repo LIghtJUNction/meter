@@ -124,6 +124,10 @@ impl Directory {
         })
     }
 
+    pub(super) fn deleted(&self, subject: &str) -> bool {
+        !self.failed && self.db.deleted_subjects.contains(subject)
+    }
+
     pub(super) fn allowed(&self, subject: &str) -> bool {
         !self.failed
             && !self.db.deleted_subjects.contains(subject)

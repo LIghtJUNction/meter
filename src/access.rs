@@ -4,6 +4,8 @@ mod collaboration;
 mod demo;
 mod peer;
 mod sharing;
+mod snapshot;
+pub(crate) use snapshot::start as start_snapshots;
 mod store;
 mod teams;
 
@@ -69,6 +71,12 @@ enum Outcome {
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ActionSpec {
+    snapshot: Option<bool>,
+    #[serde(skip)]
+    ticket: Option<String>,
+    #[serde(skip)]
+    object: Option<snapshot::Object>,
+    sha256: Option<String>,
     visibility: Option<String>,
     share_id: Option<String>,
     directory: Option<bool>,
@@ -211,9 +219,15 @@ pub(super) fn routes(app: &App) -> Router<Arc<App>> {
             get(collaboration::page).post(collaboration::submit),
         )
         .layer(DefaultBodyLimit::max(16 * 1024));
+    // Signed file writes carry up to 256 KiB of data, including JSON escapes.
+    // Keep the larger body limit local to authenticated receiver traffic.
+    let internal_limit = DefaultBodyLimit::max(2 * 1024 * 1024);
     human
-        .route("/internal/access", post(internal))
-        .route("/internal/shares", post(sharing::internal))
+        .route("/internal/access", post(internal).layer(internal_limit))
+        .route(
+            "/internal/shares",
+            post(sharing::internal).layer(internal_limit),
+        )
 }
 
 fn hash(value: &[u8]) -> String {
@@ -1575,6 +1589,17 @@ async fn submit_action(
         submission.scopes = scopes;
         submission
     };
+    let upload = match snapshot::stage(&app, &id, &subject, &submission).await {
+        Ok(upload) => upload,
+        Err(status) => {
+            snapshot::notify();
+            return failure(
+                &app,
+                status,
+                "未发布快照。请检查设备是否在线、文件是否超过 32 MiB、权限、流量余额和私有存储配置。",
+            );
+        }
+    };
     let task_id = id.clone();
     let result = tokio::task::spawn_blocking(move || {
         let mut state = task_app
@@ -1590,7 +1615,17 @@ async fn submit_action(
         {
             return Err(StatusCode::GONE);
         }
-        complete(&mut state, &task_id, &subject, &submission)
+        if let Some(upload) = &upload {
+            state
+                .actions
+                .get_mut(&task_id)
+                .ok_or(StatusCode::GONE)?
+                .spec
+                .object = Some(upload.object.clone());
+        }
+        let completed = complete(&mut state, &task_id, &subject, &submission);
+        drop(upload);
+        completed
     })
     .await;
     match result {
@@ -1801,6 +1836,8 @@ async fn resource_page(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResourceForm {
+    snapshot: Option<bool>,
+    sha256: Option<String>,
     visibility: Option<String>,
     share_id: Option<String>,
     directory: Option<bool>,
@@ -1844,9 +1881,25 @@ async fn resource_action(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let client = client_key(&token);
+    if form.kind == "remote_active"
+        && (!form.user.as_deref().is_some_and(|user| user.contains('@'))
+            || !matches!(form.permissions.as_deref(), Some("rw-" | "--x")))
+    {
+        return failure(
+            &app,
+            StatusCode::BAD_REQUEST,
+            "请填写接收人的跨站账号并选择单个文件的权限。",
+        );
+    }
     let spec = ActionSpec {
-        kind: form.kind.clone(),
+        kind: if form.kind == "remote_active" {
+            "grant".into()
+        } else {
+            form.kind.clone()
+        },
+        sha256: form.sha256.filter(|s| !s.is_empty()),
         visibility: form.visibility,
+        snapshot: form.snapshot,
         share_id: form.share_id,
         directory: form.directory.or_else(|| {
             form.user
@@ -1881,7 +1934,11 @@ async fn resource_action(
                 return failure(
                     &app,
                     StatusCode::BAD_REQUEST,
-                    "检查中继信任、接收账号的可见性和只读权限。",
+                    if form.snapshot == Some(true) {
+                        "快照仅支持单个只读文件。请检查中继的私有对象存储和接收人设置。"
+                    } else {
+                        "请检查中继信任、接收账号的可见性和权限。执行授权还需填写程序的 SHA-256。"
+                    },
                 );
             }
         }

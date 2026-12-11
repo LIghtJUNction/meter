@@ -1036,6 +1036,7 @@ async fn main() -> Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(app.settings.listen).await?;
     eprintln!("meter listening on {}", listener.local_addr()?);
+    access::start_snapshots(app.clone());
     axum::serve(listener, router(app)).await?;
     Ok(())
 }

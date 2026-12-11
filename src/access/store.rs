@@ -149,6 +149,7 @@ struct State {
     visible: BTreeSet<String>,
     rules: BTreeMap<Resource, Policy>,
     exports: BTreeMap<String, Export>,
+    retired: BTreeMap<String, (String, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -160,6 +161,8 @@ struct DiskState {
     rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     exports: BTreeMap<String, Export>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retired: BTreeMap<String, (String, u64)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -312,7 +315,16 @@ impl Store {
                 {
                     return Err(invalid("unsupported or oversized access store"));
                 }
-                if disk.exports.len() > MAX_RULES
+                if disk.retired.len() > 2 * MAX_RULES
+                    || disk.retired.iter().any(|(key, (origin, _))| {
+                        !super::valid_id(key) || !super::snapshot::digest(origin)
+                    })
+                    || disk.exports.values().any(|e| {
+                        e.object
+                            .as_ref()
+                            .is_some_and(|o| disk.retired.contains_key(&o.key))
+                    })
+                    || disk.exports.len() > MAX_RULES
                     || disk.exports.iter().any(|(id, link)| {
                         !super::valid_id(id) || !valid_resource(&link.root) || !link.valid()
                     })
@@ -321,6 +333,7 @@ impl Store {
                 }
                 let mut state = State {
                     exports: disk.exports,
+                    retired: disk.retired,
                     revision: disk.revision,
                     visible: disk.visible,
                     rules: BTreeMap::new(),
@@ -352,6 +365,63 @@ impl Store {
         &self.state.exports
     }
 
+    pub(super) fn stage_object(&mut self, object: &super::snapshot::Object) -> crate::Result<()> {
+        let mut next = self.state.clone();
+        if next.retired.len() >= MAX_RULES
+            || next
+                .exports
+                .values()
+                .any(|e| e.object.as_ref().is_some_and(|o| o.key == object.key))
+            || next
+                .retired
+                // Delay cleanup of uncommitted PUTs so a late write cannot
+                // race an immediate DELETE after a timeout or restart.
+                .insert(
+                    object.key.clone(),
+                    (object.store.clone(), crate::commerce::now() + 600),
+                )
+                .is_some()
+        {
+            return Err(invalid("snapshot cleanup pending"));
+        }
+        self.commit(next)?;
+        Ok(())
+    }
+
+    pub(super) fn retired_objects(
+        &mut self,
+        origin: &str,
+        deleted: impl Fn(&str) -> bool,
+    ) -> crate::Result<Vec<String>> {
+        if self.failed {
+            return Err(invalid("access store unavailable"));
+        }
+        let retire = |x: &Export| x.object.is_some() && (!x.active() || deleted(&x.root.owner));
+        if self.state.exports.values().any(retire) {
+            let mut next = self.state.clone();
+            next.exports.retain(|_, x| !retire(x));
+            self.commit(next)?;
+        }
+        Ok(self
+            .state
+            .retired
+            .iter()
+            .filter(|(_, (store, after))| {
+                store.as_str() == origin && *after <= crate::commerce::now()
+            })
+            .map(|(key, _)| key.clone())
+            .collect())
+    }
+
+    pub(super) fn forget_objects(&mut self, keys: &[String]) -> crate::Result<()> {
+        let mut next = self.state.clone();
+        for key in keys {
+            next.retired.remove(key);
+        }
+        self.commit(next)?;
+        Ok(())
+    }
+
     pub(super) fn change_export(
         &mut self,
         actor: &str,
@@ -370,6 +440,11 @@ impl Store {
                 || !self.export_allowed(&link, root, link.directory)
             {
                 return Err(invalid("resource unavailable for sharing"));
+            }
+            if let Some(obj) = &link.object
+                && next.retired.remove(&obj.key).map(|v| v.0).as_ref() != Some(&obj.store)
+            {
+                return Err(invalid("snapshot not staged"));
             }
             next.exports.retain(|_, x| {
                 x.active()
@@ -394,13 +469,47 @@ impl Store {
     }
 
     pub(super) fn export_allowed(&self, link: &Export, target: &Resource, directory: bool) -> bool {
-        if !link.active()
+        if !link.valid()
+            || !link.active()
             || !same_namespace(&link.root, target)
             || !contains_path(&link.root.path, &target.path)
             || (link.root == *target && directory != link.directory)
             || (!link.directory && target != &link.root)
         {
             return false;
+        }
+        // Active grants never inherit down a directory. The owner must retain
+        // the corresponding permission at use time, including parent access
+        // for atomic file replacement. No create right is delegated to peers.
+        if link.rights() == "--x" {
+            let decision = self.check(&target.owner, "external-share", target, Operation::Exec);
+            return target == &link.root
+                && !directory
+                && decision.allowed
+                && decision.exec_allowed
+                && decision.locked.is_none();
+        }
+        if link.rights() == "rw-" {
+            if target != &link.root || directory {
+                return false;
+            }
+            let Some((base, _)) = target.path.rsplit_once('/') else {
+                return false;
+            };
+            let parent = Resource {
+                path: if base.is_empty() {
+                    "/".into()
+                } else {
+                    base.into()
+                },
+                ..target.clone()
+            };
+            for (node, op) in [(target, Operation::Write), (&parent, Operation::Create)] {
+                let d = self.check(&target.owner, "external-share", node, op);
+                if !d.allowed || d.locked.is_some() {
+                    return false;
+                }
+            }
         }
         let decision = self.check(
             &target.owner,
@@ -1009,11 +1118,24 @@ impl Store {
         Ok(())
     }
 
-    fn commit(&mut self, next: State) -> crate::Result<u64> {
+    fn commit(&mut self, mut next: State) -> crate::Result<u64> {
+        if self.failed {
+            return Err(invalid("access store unavailable"));
+        }
+        for (id, old) in &self.state.exports {
+            if let Some(object) = &old.object
+                && !next.exports.contains_key(id)
+            {
+                next.retired
+                    .insert(object.key.clone(), (object.store.clone(), 0));
+                super::snapshot::notify();
+            }
+        }
         let disk = DiskState {
             schema: 2,
             revision: next.revision,
             exports: next.exports.clone(),
+            retired: next.retired.clone(),
             visible: next.visible.clone(),
             rules: next
                 .rules
@@ -1034,8 +1156,10 @@ impl Store {
             self.failed = true;
             return Err(error);
         }
+        if self.state.revision != next.revision {
+            self.unlocks.clear();
+        }
         self.state = next;
-        self.unlocks.clear();
         Ok(self.state.revision)
     }
 
@@ -1174,6 +1298,67 @@ mod tests {
                 store.revision(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn active_exports_stay_exact_through_restart_chmod_and_revoke() {
+        use serde_json::json;
+        let fixture = TestDirectory::new();
+        let target = resource("/docs/single");
+        for rights in ["rw-", "--x"] {
+            let mut store = fixture.store();
+            let grant: Export = serde_json::from_value(json!({
+                "root":target, "directory":false, "visibility":"restricted",
+                "recipient":"alice@peer.example", "subject":"45@peer.example",
+                "permissions":rights, "expires":0,
+                "sha256":(rights=="--x").then(||"ab".repeat(32))
+            }))
+            .unwrap();
+            let id = crate::random().unwrap();
+            store
+                .change_export("owner", &target, store.revision(), &id, Some(grant))
+                .unwrap();
+            drop(store);
+            let mut store = fixture.store();
+            let link = store.exports().get(&id).unwrap().clone();
+            assert_eq!(link.rights(), rights);
+            assert!(store.export_allowed(&link, &target, false));
+            assert!(!store.export_allowed(&link, &target, true));
+            for path in [
+                "/docs",
+                "/docs/single/child",
+                "/docs/sibling",
+                "/docs/single2",
+            ] {
+                assert!(!store.export_allowed(&link, &resource(path), false));
+            }
+            let mut other = target.clone();
+            other.device = "second".into();
+            assert!(!store.export_allowed(&link, &other, false));
+            for (mode, permitted) in [
+                (0o400, false),
+                (0o600, rights == "rw-"),
+                (0o100, rights == "--x"),
+                (0o700, true),
+            ] {
+                store
+                    .update(
+                        "owner",
+                        &target,
+                        PolicyChange {
+                            mode: Some(mode),
+                            group: None,
+                        },
+                        store.revision(),
+                    )
+                    .unwrap();
+                assert_eq!(store.export_allowed(&link, &target, false), permitted);
+            }
+            store
+                .change_export("owner", &target, store.revision(), &id, None)
+                .unwrap();
+            assert!(fixture.store().exports().get(&id).is_none());
+        }
     }
 
     #[test]
