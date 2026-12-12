@@ -1,5 +1,9 @@
 # Meter
 
+<!-- readmeter:views -->
+![README](https://github.com/LIghtJUNction/gh-readmeter/releases/download/portfolio-readmeters/repo-1487238066.gif)![README views (estimated)](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2FLIghtJUNction%2Fgh-readmeter%2Freleases%2Fassets%2F872163441&query=%24.download_count&label=README%20%E6%9F%A5%E7%9C%8B%E6%AC%A1%E6%95%B0%EF%BC%88%E4%BC%B0%E7%AE%97%EF%BC%89&style=flat-square&labelColor=24292f&color=087f70)
+<!-- /readmeter:views -->
+
 Meter handles GitHub sign-in, OAuth authorization for publishers and remote MCP clients, monthly traffic allowances, and Waffo checkout. It runs as a loopback HTTP service behind a TLS-terminating reverse proxy. The SSMCP receiver handles MCP mounts and transport.
 
 ## Run locally
