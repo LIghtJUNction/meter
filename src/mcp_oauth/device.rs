@@ -1,4 +1,4 @@
-//! RFC 8628 publisher authorization using an existing account browser session.
+//! RFC 8628 resource-bound authorization using an existing account browser session.
 use super::*;
 
 pub(super) const GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
@@ -34,6 +34,8 @@ enum Decision {
 }
 
 struct Request {
+    scope: Scope,
+    terminal_approval: Option<TerminalApprovalV1>,
     client: String,
     client_name: String,
     device_name: String,
@@ -48,6 +50,7 @@ struct Request {
 }
 
 struct BrowserFlow {
+    approval_subject: Option<String>,
     device: String,
     expires: u64,
     verified: Option<VerifiedAccount>,
@@ -121,12 +124,13 @@ impl Devices {
             Decision::Approved(subject) => subject.clone(),
         };
         let grant = Grant {
+            owner_terminal_v1: request.terminal_approval.clone(),
             session_id: String::new(),
             client_label: String::new(),
             management: None,
             subject,
             client: request.client.clone(),
-            scope: Scope::Publish,
+            scope: request.scope,
             resource: request.resource.clone(),
             expires: 0,
         };
@@ -198,11 +202,16 @@ fn entry(prefix: &str, error: bool) -> Response {
 
 #[derive(Deserialize)]
 pub(super) struct Start {
+    owner_terminal: Option<String>,
     client_id: Option<String>,
     client_secret: Option<String>,
     resource: String,
     scope: Option<String>,
     device_name: Option<String>,
+}
+
+pub(super) fn supports_consumer_device_access(app: &App, headers: &HeaderMap) -> bool {
+    app.settings.oauth_issuer_path.is_empty() && app.publisher_frontend(headers).is_none()
 }
 
 pub(super) async fn start(
@@ -237,33 +246,67 @@ pub(super) async fn start(
     else {
         return client_failure(&headers);
     };
-    if Scope::for_resource(&app.settings.public_url, &input.resource) != Some(Scope::Publish) {
+    let Some(scope) = Scope::for_resource(&app.settings.public_url, &input.resource) else {
         return failure("invalid_target");
-    }
-    if input
+    };
+    if scope == Scope::Mcp {
+        // This standalone primary issuer is the only consumer flow implemented here.
+        // Scoped mounts, hosted issuers, publisher-only frontends and terminal intents
+        // retain their separate, existing browser flows.
+        if prefix != "/oauth"
+            || !supports_consumer_device_access(&app, &headers)
+            || input.resource != format!("{origin}/mcp")
+        {
+            return failure("invalid_target");
+        }
+        if input.scope.as_deref() != Some("mcp") || input.owner_terminal.is_some() {
+            return failure("invalid_scope");
+        }
+    } else if input
         .scope
         .as_deref()
-        .is_some_and(|scope| scope != "publish")
+        .is_some_and(|value| value != "publish")
     {
         return failure("invalid_scope");
     }
-    let device_name = input
-        .device_name
-        .unwrap_or_else(|| "SSMCP Publisher".into());
+    let terminal_approval = if let Some(intent) = input.owner_terminal.as_deref() {
+        if scope != Scope::Publish || intent != "1" || input.scope.as_deref() != Some("publish") {
+            return failure("invalid_scope");
+        }
+        let Some(approval) = terminal_approval(
+            &app,
+            Scope::Publish,
+            &input.resource,
+            origin,
+            prefix,
+            &hash(&credentials.client_id),
+        ) else {
+            return failure("invalid_scope");
+        };
+        Some(approval)
+    } else {
+        None
+    };
+    let device_name = input.device_name.unwrap_or_else(|| match scope {
+        Scope::Publish => "SSMCP Publisher".into(),
+        Scope::Mcp => "SSMCP Relay Client".into(),
+    });
     if !bounded(&device_name, 1, 100) {
         return failure("invalid_request");
     }
-    let name = input
-        .resource
-        .rsplit('/')
-        .next()
-        .expect("publisher resource");
-    if !app
-        .directory
-        .lock()
-        .is_ok_and(|directory| directory.connection_name_status(name).0 != "invalid")
-    {
-        return failure("invalid_target");
+    if scope == Scope::Publish {
+        let name = input
+            .resource
+            .rsplit('/')
+            .next()
+            .expect("publisher resource");
+        if !app
+            .directory
+            .lock()
+            .is_ok_and(|directory| directory.connection_name_status(name).0 != "invalid")
+        {
+            return failure("invalid_target");
+        }
     }
     let Ok(mut devices) = app.protocol.devices.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -297,6 +340,8 @@ pub(super) async fn start(
     devices.requests.insert(
         hash(&device_code),
         Request {
+            scope,
+            terminal_approval,
             client: hash(&credentials.client_id),
             client_name: client.client_name,
             device_name,
@@ -386,6 +431,7 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         devices.browsers.insert(
             key.clone(),
             BrowserFlow {
+                approval_subject: None,
                 device,
                 expires,
                 verified: None,
@@ -420,7 +466,7 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         return entry(prefix, false);
     };
     let subject = app.subject(&headers);
-    let Ok(devices) = app.protocol.devices.lock() else {
+    let Ok(mut devices) = app.protocol.devices.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let Some(browser) = devices.browsers.get(&key) else {
@@ -467,11 +513,43 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         .filter(|identity| identity.subject == subject)
         .map(|identity| identity.handle.clone())
         .unwrap_or_else(|| account.name());
-    page(
+    let access = request.scope == Scope::Mcp;
+    if access
+        && browser
+            .approval_subject
+            .as_deref()
+            .is_some_and(|bound| bound != subject)
+    {
+        return failure("invalid_request");
+    }
+    let terminal = request.terminal_approval.is_some();
+    let (capability, approval, label) = if terminal {
+        if browser
+            .approval_subject
+            .as_deref()
+            .is_some_and(|bound| bound != subject)
+        {
+            return failure("invalid_request");
+        }
+        (
+            "发布所选终端，仅允许当前账号访问",
+            "terminal",
+            "允许发布终端",
+        )
+    } else if access {
+        (
+            "访问当前账号获准使用的中继资源；不授权发布资源或管理账号",
+            "access",
+            "允许访问资源",
+        )
+    } else {
+        ("发布此设备配置的资源", "approve", "确认登录")
+    };
+    let response = page(
         prefix,
         "确认设备登录",
         &format!(
-            "<h1>确认设备登录</h1><p>请核对新设备显示的短码，再确认登录。</p><p><strong>{}</strong></p><dl><dt>当前账号</dt><dd>{}</dd><dt>申请设备</dt><dd>{}</dd><dt>应用</dt><dd>{}</dd><dt>连接地址</dt><dd><code>{}</code></dd><dt>权限</dt><dd>发布此设备配置的资源</dd></dl><form method=post action={prefix}/device><input type=hidden name=flow value=\"{}\"><button name=decision value=approve>确认登录</button><button name=decision value=deny>拒绝</button></form>",
+            "<h1>确认设备登录</h1><p>请核对新设备显示的短码，再确认登录。</p><p><strong>{}</strong></p><dl><dt>当前账号</dt><dd>{}</dd><dt>申请设备</dt><dd>{}</dd><dt>应用</dt><dd>{}</dd><dt>连接地址</dt><dd><code>{}</code></dd><dt>权限</dt><dd>{capability}</dd></dl><form method=post action={prefix}/device><input type=hidden name=flow value=\"{}\"><button name=decision value={approval}>{label}</button><button name=decision value=deny>拒绝</button></form>",
             display_code(&request.user_code),
             escape(&account_name),
             escape(&request.device_name),
@@ -479,7 +557,15 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
             escape(&request.resource),
             escape(&key)
         ),
-    )
+    );
+    if access || terminal {
+        devices
+            .browsers
+            .get_mut(&key)
+            .expect("validated device browser")
+            .approval_subject = Some(subject.to_owned());
+    }
+    response
 }
 
 #[derive(Deserialize)]
@@ -508,7 +594,10 @@ pub(super) async fn approve(
     else {
         return failure("invalid_request");
     };
-    if !matches!(input.decision.as_str(), "approve" | "deny") {
+    if !matches!(
+        input.decision.as_str(),
+        "approve" | "access" | "terminal" | "deny"
+    ) {
         return failure("invalid_request");
     }
     let Ok(mut devices) = app.protocol.devices.lock() else {
@@ -523,7 +612,26 @@ pub(super) async fn approve(
     if request.expires <= crate::commerce::now() || !matches!(request.decision, Decision::Pending) {
         return failure("invalid_request");
     }
-    if input.decision == "approve" {
+    let approved = match (
+        request.scope,
+        request.terminal_approval.is_some(),
+        input.decision.as_str(),
+    ) {
+        (Scope::Mcp, false, "access" | "deny")
+            if browser.approval_subject.as_deref() == Some(subject) =>
+        {
+            input.decision == "access"
+        }
+        (Scope::Publish, false, "approve") => true,
+        (Scope::Publish, false, "deny") => false,
+        (Scope::Publish, true, "terminal" | "deny")
+            if browser.approval_subject.as_deref() == Some(subject) =>
+        {
+            input.decision == "terminal"
+        }
+        _ => return failure("access_denied"),
+    };
+    if approved && request.scope == Scope::Publish {
         let Ok(mut directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -562,7 +670,7 @@ pub(super) async fn approve(
         .requests
         .get_mut(&device_key)
         .expect("validated device")
-        .decision = if input.decision == "approve" {
+        .decision = if approved {
         Decision::Approved(subject.to_owned())
     } else {
         Decision::Denied
@@ -570,7 +678,7 @@ pub(super) async fn approve(
     devices
         .browsers
         .retain(|_, browser| browser.device != device_key);
-    let body = if input.decision == "approve" {
+    let body = if approved {
         "<h1>已确认登录</h1><p>新设备将自动继续连接，可以关闭此页。</p>"
     } else {
         "<h1>已拒绝登录</h1><p>此设备码已失效，可以关闭此页。</p>"
@@ -714,6 +822,8 @@ mod tests {
         devices.requests.insert(
             hash(&code),
             Request {
+                scope: Scope::Publish,
+                terminal_approval: None,
                 client: "client".into(),
                 client_name: "SSMCP".into(),
                 device_name: "phone".into(),

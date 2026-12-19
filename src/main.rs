@@ -102,6 +102,8 @@ struct Config {
     publisher_frontend: Option<PublisherFrontendConfig>,
     #[serde(default)]
     oauth_issuer_path: String,
+    #[serde(default)]
+    owner_terminal_consent: mcp_oauth::TerminalConsentClients,
     legacy_mcp_clients_file: Option<PathBuf>,
     wag_file: Option<PathBuf>,
     #[serde(default)]
@@ -1048,6 +1050,14 @@ fn router(app: Arc<App>) -> Router {
         .route("/account/traffic/orders/{id}/reconcile", post(reconcile))
         .route("/payments/waffo/webhook", post(webhook))
         .route("/internal/reserve", post(reserve))
+        .route(
+            "/internal/owner-terminal/consent",
+            post(mcp_oauth::owner_terminal_consent_gate).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/internal/owner-terminal/publication",
+            post(mcp_oauth::owner_terminal_publication_gate).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/healthz", get(|| async { "ok\n" }))
         .layer(DefaultBodyLimit::max(commerce::pancake::MAX_WEBHOOK));
     let router = if let Some(frontend) = frontend {

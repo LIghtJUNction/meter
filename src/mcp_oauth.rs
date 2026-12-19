@@ -1,5 +1,6 @@
 //! Meter authorization server for SSMCP publishers and MCP clients.
 mod device;
+mod terminal_gate;
 use crate::{App, Result, auth, manage::escape, portal, private_file};
 use axum::{
     Form, Json, Router,
@@ -22,6 +23,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+pub(super) use terminal_gate::{owner_terminal_consent_gate, owner_terminal_publication_gate};
 
 const FLOW_COOKIE: &str = "__Host-meter-mcp-flow";
 const MAX_PENDING: usize = 4096;
@@ -177,6 +179,7 @@ struct Registration {
 
 #[derive(Deserialize)]
 struct Authorize {
+    owner_terminal: Option<String>,
     ssmcp_account: Option<String>,
     client_id: String,
     redirect_uri: String,
@@ -189,6 +192,9 @@ struct Authorize {
 }
 
 struct Pending {
+    terminal_approval: Option<TerminalApprovalV1>,
+    terminal_subject: Option<String>,
+    terminal_viewed: bool,
     management: Option<String>,
     client: Client,
     request: Authorize,
@@ -238,8 +244,66 @@ impl Pending {
     }
 }
 
+// Pilot opt-in is per role and configured by the operator using the digest of
+// an already-registered client ID. Neither a label nor a request turns it on.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TerminalConsentClients {
+    #[serde(default)]
+    publisher_client_hashes: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    consumer_client_hashes: std::collections::BTreeSet<String>,
+}
+
+fn terminal_approval(
+    app: &App,
+    scope: Scope,
+    resource: &str,
+    browser_origin: &str,
+    prefix: &str,
+    client_hash: &str,
+) -> Option<TerminalApprovalV1> {
+    let origin = &app.settings.public_url;
+    let issuer_path = &app.settings.oauth_issuer_path;
+    let clients = &app.settings.owner_terminal_consent;
+    let permitted = match scope {
+        Scope::Publish => clients.publisher_client_hashes.contains(client_hash),
+        Scope::Mcp => {
+            clients.consumer_client_hashes.contains(client_hash)
+                && resource == format!("{origin}/mcp")
+        }
+    };
+    let canonical_entry = match prefix {
+        "/oauth" => issuer_path.is_empty(),
+        "/ssmcp/oauth" => issuer_path == "/ssmcp",
+        _ => false,
+    };
+    (permitted
+        && canonical_entry
+        && origin.starts_with("https://")
+        && origin == browser_origin
+        && Scope::for_resource(origin, resource) == Some(scope))
+    .then(|| TerminalApprovalV1 {
+        issuer: format!("{origin}{issuer_path}"),
+        role: scope,
+        access_hash: None,
+    })
+}
+
+// Server-owned, per grant. Existing OAuth grants have no terminal consent.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TerminalApprovalV1 {
+    issuer: String,
+    role: Scope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access_hash: Option<String>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Grant {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_terminal_v1: Option<TerminalApprovalV1>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     session_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -651,6 +715,7 @@ impl Flow {
         })
     }
 
+    #[cfg(test)]
     fn rotate(
         &self,
         old: Option<&str>,
@@ -658,6 +723,18 @@ impl Flow {
         resource: Option<&str>,
         initial: Option<Grant>,
     ) -> Result<Option<(String, Grant)>> {
+        self.rotate_with(old, client, resource, initial, |_, _| Ok(()))
+            .map(|result| result.map(|(token, grant, ())| (token, grant)))
+    }
+
+    fn rotate_with<T>(
+        &self,
+        old: Option<&str>,
+        client: &str,
+        resource: Option<&str>,
+        initial: Option<Grant>,
+        prepare: impl FnOnce(&mut Grant, u64) -> Result<T>,
+    ) -> Result<Option<(String, Grant, T)>> {
         let now = crate::commerce::now();
         let mut current = self
             .refresh
@@ -690,9 +767,10 @@ impl Flow {
                 nonce()?
             };
         }
+        let prepared = prepare(&mut grant, now)?;
         next.insert(hash(&token), grant.clone());
         self.store_refresh(&mut current, next)?;
-        Ok(Some((token, grant)))
+        Ok(Some((token, grant, prepared)))
     }
 
     fn store_refresh(
@@ -1060,6 +1138,31 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
             };
         }
     }
+    let terminal_approval = if let Some(intent) = request.owner_terminal.as_deref() {
+        if intent != "1"
+            || self::client(&app, &request.client_id).is_none()
+            || management.is_some()
+            || request.scope.as_deref() != Some(scope.name())
+            || !native_callback(&request.redirect_uri)
+            || client.redirect_uris.len() != 1
+            || !native_callback(&client.redirect_uris[0])
+        {
+            return failure("invalid_scope");
+        }
+        let Some(approval) = terminal_approval(
+            &app,
+            scope,
+            &resource,
+            browser_origin,
+            prefix,
+            &hash(&request.client_id),
+        ) else {
+            return failure("invalid_scope");
+        };
+        Some(approval)
+    } else {
+        None
+    };
     let frontend = app.publisher_frontend(&headers);
     let verify_handle = frontend.is_some_and(|frontend| frontend.identity.profile_handles());
     // subject() checks the signed session, issuer and current account status.
@@ -1079,6 +1182,9 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
     pending.insert(
         key.clone(),
         Pending {
+            terminal_subject: terminal_approval.as_ref().and(subject.map(str::to_owned)),
+            terminal_viewed: false,
+            terminal_approval,
             management,
             client,
             request,
@@ -1169,6 +1275,22 @@ fn clear_consent(response: &mut Response, headers: &HeaderMap, key: &str, slot: 
     }
 }
 
+const STANDALONE_CONSENT_SCRIPT: &str = include_str!("consent-single-submit.js");
+
+fn consent_script(prefix: &str) -> (String, String) {
+    if prefix != "/oauth" {
+        return (String::new(), String::new());
+    }
+    let checksum = data_encoding::BASE64
+        .encode(digest::digest(&digest::SHA256, STANDALONE_CONSENT_SCRIPT.as_bytes()).as_ref());
+    (
+        format!("; script-src 'sha256-{checksum}'"),
+        format!(
+            "<p id=ssmcp-oauth-consent-status role=status></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
+        ),
+    )
+}
+
 async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
     let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1190,10 +1312,10 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     let Some(key) = key else {
         return failure("invalid_request");
     };
-    let Ok(pending) = app.protocol.pending.lock() else {
+    let Ok(mut pending) = app.protocol.pending.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let Some(flow) = pending.get(key).filter(|flow| {
+    let Some(flow) = pending.get_mut(key).filter(|flow| {
         flow.expires > crate::commerce::now() && flow.browser_origin == browser_origin
     }) else {
         return failure("invalid_request");
@@ -1201,11 +1323,23 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     if !flow.account_matches(&app, subject) {
         return failure("invalid_request");
     }
+    if flow.terminal_approval.is_some() {
+        if flow
+            .terminal_subject
+            .as_deref()
+            .is_some_and(|bound| bound != subject)
+        {
+            return failure("invalid_request");
+        }
+        flow.terminal_subject = Some(subject.to_owned());
+        flow.terminal_viewed = true;
+    }
     let Ok(callback) = Url::parse(&flow.request.redirect_uri) else {
         return failure("invalid_request");
     };
+    let (script_policy, script_html) = consent_script(prefix);
     let Ok(policy) = HeaderValue::from_str(&format!(
-        "default-src 'none'; style-src 'self'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'self'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'{script_policy}",
         callback.origin().ascii_serialization()
     )) else {
         return failure("invalid_request");
@@ -1255,7 +1389,15 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     } else {
         crate::site::Layout::Account
     };
-    let controls = if flow
+    let controls = if flow.terminal_approval.is_some() {
+        let description = match flow.scope {
+            Scope::Publish => "发布所选终端，仅允许当前账号访问。",
+            Scope::Mcp => "访问当前账号亲自发布的终端，并在其设备上执行命令。",
+        };
+        format!(
+            r#"<p>{description}</p><button type=submit name=terminal value=approve>允许终端访问</button> <button type=submit name=terminal value=deny>拒绝</button>"#
+        )
+    } else if flow
         .management
         .as_deref()
         .is_some_and(|a| a.ends_with("#account"))
@@ -1269,7 +1411,8 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     } else {
         format!("<button>{button}</button>")
     };
-    let mut response = crate::site::document("授权连接", layout, &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\">{controls}</form>",
+    let flow_expires = flow.expires;
+    let mut response = crate::site::document("授权连接", layout, &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form id=ssmcp-oauth-consent method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\">{controls}</form>{script_html}",
         escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
     response
         .headers_mut()
@@ -1289,7 +1432,7 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         };
         response.headers_mut().append(
             header::SET_COOKIE,
-            tab_cookie(slot, key, flow.expires.saturating_sub(now)),
+            tab_cookie(slot, key, flow_expires.saturating_sub(now)),
         );
     }
     response
@@ -1298,6 +1441,7 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
 #[derive(Deserialize)]
 struct Approval {
     flow: String,
+    terminal: Option<String>,
     management: Option<String>,
 }
 
@@ -1358,6 +1502,25 @@ async fn approve(
     else {
         return failure("invalid_request");
     };
+    match (flow.terminal_approval.as_ref(), input.terminal.as_deref()) {
+        (None, None) => {}
+        (Some(_), Some("approve" | "deny"))
+            if flow.terminal_viewed && flow.terminal_subject.as_deref() == Some(subject) =>
+        {
+            if input.terminal.as_deref() == Some("deny") {
+                let Some(location) = query_redirect(
+                    &flow.request.redirect_uri,
+                    &[("error", "access_denied"), ("state", &flow.request.state)],
+                ) else {
+                    return failure("access_denied");
+                };
+                let mut response = Redirect::to(&location).into_response();
+                clear_consent(&mut response, &headers, key, slot);
+                return response;
+            }
+        }
+        _ => return failure("access_denied"),
+    }
     match (flow.management.as_deref(), input.management.as_deref()) {
         (None, None) => {}
         (Some(audience), Some("account")) if audience.ends_with("#account") => {}
@@ -1429,6 +1592,7 @@ async fn approve(
         hash(&code),
         Code {
             grant: Grant {
+                owner_terminal_v1: flow.terminal_approval,
                 session_id: String::new(),
                 client_label: flow.client.client_name.clone(),
                 management: flow.management,
@@ -1570,11 +1734,19 @@ async fn exchange(
     let old = (input.grant_type == "refresh_token")
         .then_some(input.refresh_token)
         .flatten();
-    let (refresh, grant) = match app.protocol.rotate(
+    let (refresh, grant, token) = match app.protocol.rotate_with(
         old.as_deref(),
         &client_id,
         input.resource.as_deref(),
         initial,
+        |grant, now| {
+            let lifetime = ACCESS.min(Duration::from_secs(grant.expires.saturating_sub(now)));
+            let token = issue_access(&app, &grant.subject, grant.scope, &grant.resource, lifetime)?;
+            if let Some(approval) = grant.owner_terminal_v1.as_mut() {
+                approval.access_hash = Some(hash(&token));
+            }
+            Ok(token)
+        },
     ) {
         Ok(Some(result)) => result,
         Ok(None) => return failure("invalid_grant"),
@@ -1603,31 +1775,28 @@ async fn exchange(
     if lifetime.is_zero() {
         return failure("invalid_grant");
     }
-    match issue_access(&app, &grant.subject, grant.scope, &grant.resource, lifetime) {
-        Ok(token) => {
-            let mut result = json!({"access_token":token,"token_type":"Bearer","expires_in":lifetime.as_secs(),
+    {
+        let mut result = json!({"access_token":token,"token_type":"Bearer","expires_in":lifetime.as_secs(),
                 "refresh_token":refresh,"scope":grant.scope.name()});
-            // Only the stored browser-approved grant can authorize issuance, never the token request.
-            if let Some(audience) = grant.management.as_deref()
-                && grant.scope == Scope::Mcp
-                && grant.resource == format!("{}/mcp", app.settings.public_url)
-                && input.scope.as_deref() == Some(MOBILE_SCOPE)
-            {
-                let Ok(management) = issue_management(
-                    &app.sessions,
-                    &grant.subject,
-                    audience,
-                    &grant.session_id,
-                    lifetime,
-                ) else {
-                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                };
-                result["management_token"] = json!(management);
-                result["scope"] = json!(MOBILE_SCOPE);
-            }
-            ([(header::PRAGMA, "no-cache")], Json(result)).into_response()
+        // Only the stored browser-approved grant can authorize issuance, never the token request.
+        if let Some(audience) = grant.management.as_deref()
+            && grant.scope == Scope::Mcp
+            && grant.resource == format!("{}/mcp", app.settings.public_url)
+            && input.scope.as_deref() == Some(MOBILE_SCOPE)
+        {
+            let Ok(management) = issue_management(
+                &app.sessions,
+                &grant.subject,
+                audience,
+                &grant.session_id,
+                lifetime,
+            ) else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            result["management_token"] = json!(management);
+            result["scope"] = json!(MOBILE_SCOPE);
         }
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        ([(header::PRAGMA, "no-cache")], Json(result)).into_response()
     }
 }
 
@@ -1792,13 +1961,16 @@ fn advertise_wag(app: &App, document: &mut Value) {
     }
 }
 
-async fn metadata(State(app): State<Arc<App>>) -> Json<Value> {
+async fn metadata(State(app): State<Arc<App>>, headers: HeaderMap) -> Json<Value> {
     let Json(mut document) = authorization_metadata(
         &app.settings.public_url,
         &app.settings.oauth_issuer_path,
         "/oauth",
         &["mcp", "publish"],
     );
+    if device::supports_consumer_device_access(&app, &headers) {
+        document["ssmcp_device_access_supported"] = json!(true);
+    }
     if app.passkeys.is_some() {
         document["ssmcp_passkeys"] = json!(true);
     }
@@ -2212,4 +2384,28 @@ pub(super) fn publisher_routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/ssmcp/oauth/style.css", get(crate::site::stylesheet))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .route_layer(middleware::from_fn_with_state(app, frontend_host))
+}
+
+#[cfg(test)]
+mod consent_submit_policy_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_adds_only_exact_script_hash_and_hosted_keeps_existing_policy() {
+        let (policy, html) = consent_script("/oauth");
+        let script = html
+            .split_once("<script>")
+            .unwrap()
+            .1
+            .strip_suffix("</script>")
+            .unwrap();
+        assert_eq!(script, STANDALONE_CONSENT_SCRIPT);
+        let checksum = data_encoding::BASE64
+            .encode(digest::digest(&digest::SHA256, script.as_bytes()).as_ref());
+        assert_eq!(policy, format!("; script-src 'sha256-{checksum}'"));
+        assert_eq!(
+            consent_script("/ssmcp/oauth"),
+            (String::new(), String::new())
+        );
+    }
 }

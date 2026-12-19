@@ -32,9 +32,20 @@ Updated SSMCP publishers use the advertised RFC 8628 device authorization endpoi
 
 Standalone routes are `POST /oauth/device/code`, `GET/POST /oauth/device` and the existing `POST /oauth/token`. Hosted account routes use `/ssmcp/oauth/`. Forward the corresponding prefix to the same Meter process. Device-only registrations request `urn:ietf:params:oauth:grant-type:device_code`, `refresh_token`, an empty callback list and explicit public client authentication.
 
-Approval requires the existing account session, a host-only browser nonce and a same-origin POST. The requested client, publishing resource and deployment remain fixed. The hosted entry also verifies the account handle. Anonymous code lookup limits are separate from each signed-in account's limit. Pending requests expire after ten minutes and are cleared by a process restart; saved refresh grants retain their existing persistence and rotation.
+Approval requires the existing account session, a host-only browser nonce and a same-origin POST. The requested client, resource, scope and deployment remain fixed. The hosted entry also verifies the account handle. Anonymous code lookup limits are separate from each signed-in account's limit. Pending requests expire after ten minutes and are cleared by a process restart; saved refresh grants retain their existing persistence and rotation.
 
 Run `python3 tests/device_login.py --meter /path/to/meter --ssmcp /path/to/ssmcp` after building both projects. It uses isolated state, synthetic accounts and a local TLS provider to test standalone approval, hosted OIDC continuation, reuse of an existing browser session, rejected cross-account approval, single-use exchange, refresh rotation and real publisher reconnection. Protocol: [RFC 8628](https://www.rfc-editor.org/rfc/rfc8628).
+
+### Optional device-code login for relay access (standalone)
+
+Browser authorization remains the default. Once the standalone issuer advertises
+`ssmcp_device_access_supported: true` in OAuth discovery, a headless client
+can explicitly request `ssmcp route login USER@RELAY --device-code`. On the
+account confirmation page check the code and select **允许访问资源**. This
+authorizes access to the account's permitted resources on the primary
+`/mcp` audience; it does not grant publishing, account management, or
+owner-terminal approval. Publishing has a separate consent and credential.
+The embedded issuer and Worker do not acquire this capability from this change.
 
 ## OAuth connections
 
