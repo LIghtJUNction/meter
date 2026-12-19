@@ -1169,6 +1169,22 @@ fn clear_consent(response: &mut Response, headers: &HeaderMap, key: &str, slot: 
     }
 }
 
+const STANDALONE_CONSENT_SCRIPT: &str = include_str!("consent-single-submit.js");
+
+fn consent_script(prefix: &str) -> (String, String) {
+    if prefix != "/oauth" {
+        return (String::new(), String::new());
+    }
+    let checksum = data_encoding::BASE64
+        .encode(digest::digest(&digest::SHA256, STANDALONE_CONSENT_SCRIPT.as_bytes()).as_ref());
+    (
+        format!("; script-src 'sha256-{checksum}'"),
+        format!(
+            "<p id=ssmcp-oauth-consent-status role=status></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
+        ),
+    )
+}
+
 async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
     let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1204,8 +1220,9 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     let Ok(callback) = Url::parse(&flow.request.redirect_uri) else {
         return failure("invalid_request");
     };
+    let (script_policy, script_html) = consent_script(prefix);
     let Ok(policy) = HeaderValue::from_str(&format!(
-        "default-src 'none'; style-src 'self'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'",
+        "default-src 'none'; style-src 'self'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'{script_policy}",
         callback.origin().ascii_serialization()
     )) else {
         return failure("invalid_request");
@@ -1269,7 +1286,7 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     } else {
         format!("<button>{button}</button>")
     };
-    let mut response = crate::site::document("授权连接", layout, &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\">{controls}</form>",
+    let mut response = crate::site::document("授权连接", layout, &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form id=ssmcp-oauth-consent method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\">{controls}</form>{script_html}",
         escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
     response
         .headers_mut()
@@ -2212,4 +2229,28 @@ pub(super) fn publisher_routes(app: Arc<App>) -> Router<Arc<App>> {
         .route("/ssmcp/oauth/style.css", get(crate::site::stylesheet))
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024))
         .route_layer(middleware::from_fn_with_state(app, frontend_host))
+}
+
+#[cfg(test)]
+mod consent_submit_policy_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_adds_only_exact_script_hash_and_hosted_keeps_existing_policy() {
+        let (policy, html) = consent_script("/oauth");
+        let script = html
+            .split_once("<script>")
+            .unwrap()
+            .1
+            .strip_suffix("</script>")
+            .unwrap();
+        assert_eq!(script, STANDALONE_CONSENT_SCRIPT);
+        let checksum = data_encoding::BASE64
+            .encode(digest::digest(&digest::SHA256, script.as_bytes()).as_ref());
+        assert_eq!(policy, format!("; script-src 'sha256-{checksum}'"));
+        assert_eq!(
+            consent_script("/ssmcp/oauth"),
+            (String::new(), String::new())
+        );
+    }
 }
