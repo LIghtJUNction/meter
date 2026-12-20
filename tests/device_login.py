@@ -265,6 +265,42 @@ def hosted_browser_checks(site, provider, session, keys):
             "wallet-enabled browser tabs submit their own form once, reject account changes and cap cookies"]
 
 
+def consumer_device_checks(site, prefix, client, session, keys):
+    resource = site.origin + "/mcp"
+    def begin(**override):
+        fields = dict(client_id=client, scope="mcp", resource=resource)
+        fields.update(override)
+        code, _, payload = request(site, prefix + "/device/code", fields=fields)
+        return code, json.loads(payload)
+    assert begin(scope="publish")[0] == 400
+    assert begin(scope="mcp ssmcp.manage")[0] == 400
+    assert begin(owner_terminal="1")[0] == 400
+    assert begin(resource=resource + "/private")[0] == 400
+    status, grant = begin()
+    assert status == 200
+    cookies = begin_browser(site, prefix, grant, session)
+    status, _, body = request(site, prefix + "/device", cookie=cookies)
+    assert status == 200 and "允许访问资源" in body and "不授权发布资源或管理账号" in body
+    flow = re.search(r'name=flow value="([^"]+)"', body)[1]
+    assert decision(site, prefix, cookies, flow, "approve")[0] == 400
+    stranger = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-456")
+    assert decision(site, prefix, cookies.replace(session, stranger), flow, "access")[0] == 400
+    assert decision(site, prefix, cookies, flow, "access")[0] == 200
+    assert token(site, prefix, client, grant, resource=site.origin + "/tunnel/test")[0] == 400
+    time.sleep(grant["interval"] + 0.1)
+    status, _, credential = token(site, prefix, client, grant, resource=resource)
+    assert status == 200 and credential["scope"] == "mcp"
+    assert "management_token" not in credential and "owner_terminal_v1" not in credential
+    assert token(site, prefix, client, grant)[0] == 400
+    status, _, refreshed = request(site, prefix + "/token", fields={
+        "grant_type": "refresh_token", "client_id": client, "resource": resource,
+        "refresh_token": credential["refresh_token"]})
+    assert status == 200 and json.loads(refreshed)["scope"] == "mcp"
+    return ["standalone device access: explicit MCP-only consent bound to current account",
+            "no publishing/management/terminal grant or scoped-mount reuse",
+            "single-use exchange and same-scope refresh"]
+
+
 def api_checks(binary, root, provider, keys):
     checked = []
     with contextlib.ExitStack() as stack:
@@ -279,6 +315,8 @@ def api_checks(binary, root, provider, keys):
         grant = start(standalone, prefix, client)
         denied = start(standalone, prefix, client, "denied-device")
         session = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-123")
+        assert metadata["ssmcp_device_access_supported"] is True
+        checked += consumer_device_checks(standalone, prefix, client, session, keys)
         cookies = begin_browser(standalone, prefix, grant, session)
         flow = form(standalone, prefix, cookies)
         assert token(standalone, prefix, other, grant)[2]["error"] == "invalid_grant"
@@ -336,6 +374,10 @@ def api_checks(binary, root, provider, keys):
         stack.callback(hosted.close)
         prefix = "/ssmcp/oauth"
         hosted_client = register(hosted, prefix)
+        hosted_info = json.loads(request(hosted, "/.well-known/oauth-authorization-server/ssmcp")[2])
+        assert "ssmcp_device_access_supported" not in hosted_info
+        assert request(hosted, prefix + "/device/code", fields={
+            "client_id": hosted_client, "scope": "mcp", "resource": hosted.origin + "/mcp"})[0] == 400
         hosted_grant = start(hosted, prefix, hosted_client)
         status, headers, _ = request(hosted, prefix + "/device?" + urlencode({"user_code": hosted_grant["user_code"]}))
         assert status == 303 and headers["Location"].startswith(provider.issuer)
@@ -488,9 +530,28 @@ def cli_checks(binary, client, root, provider, keys):
         assert proxy.publishing.wait(10)
         stop()
         assert len(proxy.grants) == before, "background reconnect requested another login"
+        # Explicit consumer login must obtain a distinct grant, not repurpose the
+        # publisher credential already held for the same account and issuer.
+        process = subprocess.Popen([str(client), "-F", str(config), "route", "login", "fixture-user@localhost", "--device-code"],
+                                   env=env, stdin=subprocess.DEVNULL, stdout=diagnostic, stderr=diagnostic)
+        deadline = time.monotonic() + 12
+        while len(proxy.grants) == before and time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.05)
+        assert len(proxy.grants) == before + 1, ("consumer did not request device access", proxy.paths)
+        access_code = proxy.grants[-1]
+        access_cookie = begin_browser(site, "/oauth", access_code, session)
+        status, _, body = request(site, "/oauth/device", cookie=access_cookie)
+        assert status == 200 and "允许访问资源" in body
+        flow = re.search(r'name=flow value="([^"]+)"', body)[1]
+        assert decision(site, "/oauth", access_cookie, flow, "access")[0] == 200
+        assert process.wait(timeout=15) == 0
+        stored = list((state / "ssmcp/oauth").glob("*.json"))
+        assert len(stored) == 2 and all(file.stat().st_mode & 0o077 == 0 for file in stored)
+        assert len({json.loads(file.read_text())["access_token"] for file in stored}) == 2
         return ["real SSMCP CLI over verified TLS with no callback listener",
                 "private credentials saved without logging secrets",
-                "background reconnect reuses saved device authorization"]
+                "background reconnect reuses saved device authorization",
+                "real route login --device-code gets an independent MCP access grant over TLS"]
 
 
 def main():
