@@ -1,5 +1,5 @@
 //! Meter authorization server for SSMCP publishers and MCP clients.
-mod device;
+pub(super) mod device;
 use crate::{App, Result, auth, manage::escape, portal, private_file};
 use axum::{
     Form, Json, Router,
@@ -1767,6 +1767,9 @@ fn authorization_metadata(
         "grant_types_supported":["authorization_code","refresh_token",device::GRANT_TYPE],"code_challenge_methods_supported":["S256"],
         "scopes_supported":scopes
     });
+    if scopes.contains(&"publish") {
+        metadata["ssmcp_mobile_device_approval"] = json!(true);
+    }
     if scopes.contains(&"mcp") {
         metadata["ssmcp_management_endpoint"] = json!(format!("{origin}{prefix}/mobile"));
         metadata["ssmcp_account_management"] = json!(true);

@@ -37,6 +37,8 @@ struct Request {
     client: String,
     client_name: String,
     device_name: String,
+    owner: Option<String>,
+    mobile: bool,
     user_code: String,
     resource: String,
     origin: String,
@@ -203,6 +205,7 @@ pub(super) struct Start {
     resource: String,
     scope: Option<String>,
     device_name: Option<String>,
+    approval_mode: Option<String>,
 }
 
 pub(super) async fn start(
@@ -258,12 +261,25 @@ pub(super) async fn start(
         .rsplit('/')
         .next()
         .expect("publisher resource");
-    if !app
-        .directory
-        .lock()
-        .is_ok_and(|directory| directory.connection_name_status(name).0 != "invalid")
-    {
+    let mobile = match input.approval_mode.as_deref() {
+        None => false,
+        Some("mobile") => true,
+        Some(_) => return failure("invalid_request"),
+    };
+    let (valid_name, owner) = {
+        let Ok(directory) = app.directory.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        (
+            directory.connection_name_status(name).0 != "invalid",
+            mobile.then(|| directory.resolve_name(name)).flatten(),
+        )
+    };
+    if !valid_name {
         return failure("invalid_target");
+    }
+    if mobile && owner.is_none() {
+        return failure("mobile_confirmation_unavailable");
     }
     let Ok(mut devices) = app.protocol.devices.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -300,6 +316,8 @@ pub(super) async fn start(
             client: hash(&credentials.client_id),
             client_name: client.client_name,
             device_name,
+            owner,
+            mobile,
             user_code,
             resource: input.resource,
             origin: origin.to_owned(),
@@ -321,6 +339,101 @@ pub(super) async fn start(
         })),
     )
         .into_response()
+}
+
+pub(crate) fn mobile_rows(app: &App, subject: &str, origin: &str, prefix: &str) -> Vec<Value> {
+    let Ok(mut devices) = app.protocol.devices.lock() else {
+        return Vec::new();
+    };
+    let now = crate::commerce::now();
+    devices.prune(now);
+    devices
+        .requests
+        .iter()
+        .filter(|(_, request)| {
+            request.mobile
+                && request.owner.as_deref() == Some(subject)
+                && request.origin == origin
+                && request.prefix == prefix
+                && request.expires > now
+                && matches!(request.decision, Decision::Pending)
+        })
+        .map(|(id, request)| {
+            json!({
+                "id": id,
+                "title": "允许新设备登录？",
+                "detail": format!("设备名称「{}」。请确认这是你刚刚发起的登录。", request.device_name),
+                "expires_at": request.expires,
+                "mode": "tap"
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn mobile_decide(
+    app: &App,
+    subject: &str,
+    id: &str,
+    decision: &str,
+    origin: &str,
+    prefix: &str,
+) -> std::result::Result<(), StatusCode> {
+    if id.len() != 43
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        || !matches!(decision, "approve" | "deny")
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Ok(mut devices) = app.protocol.devices.lock() else {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let now = crate::commerce::now();
+    devices.prune(now);
+    let name = {
+        let request = devices
+            .requests
+            .get(id)
+            .filter(|request| {
+                request.mobile
+                    && request.owner.as_deref() == Some(subject)
+                    && request.origin == origin
+                    && request.prefix == prefix
+                    && request.expires > now
+                    && matches!(request.decision, Decision::Pending)
+            })
+            .ok_or(StatusCode::GONE)?;
+        if decision == "approve" {
+            request
+                .resource
+                .rsplit('/')
+                .next()
+                .expect("publisher resource")
+                .to_owned()
+        } else {
+            String::new()
+        }
+    };
+    if decision == "approve" {
+        let Ok(mut directory) = app.directory.lock() else {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        };
+        directory
+            .register_connection(subject, &name)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
+    devices
+        .requests
+        .get_mut(id)
+        .expect("validated device")
+        .decision = if decision == "approve" {
+        Decision::Approved(subject.to_owned())
+    } else {
+        Decision::Denied
+    };
+    devices.browsers.retain(|_, browser| browser.device != id);
+    Ok(())
 }
 
 pub(super) fn browser_key(
@@ -717,6 +830,8 @@ mod tests {
                 client: "client".into(),
                 client_name: "SSMCP".into(),
                 device_name: "phone".into(),
+                owner: None,
+                mobile: false,
                 user_code: "ABCDEFGH".into(),
                 resource: "https://example.com/tunnel/alice".into(),
                 origin: "https://example.com".into(),

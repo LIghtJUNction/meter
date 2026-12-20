@@ -1647,6 +1647,9 @@ pub(super) async fn mobile_list(
         view["sessions_total"] = json!(total);
         return Ok(Json(view));
     }
+    let Some((origin, prefix)) = crate::mcp_oauth::browser_definition(&app, &headers, &uri) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
     let state = app
         .access
         .lock()
@@ -1664,6 +1667,10 @@ pub(super) async fn mobile_list(
         })
         .map(|(id, a)| mobile_row(id, a))
         .collect();
+    drop(state);
+    requests.extend(crate::mcp_oauth::device::mobile_rows(
+        &app, subject, origin, prefix,
+    ));
     requests.sort_by_key(|row| row["expires_at"].as_u64());
     Ok(Json(json!({"account":account,"requests":requests})))
 }
@@ -1731,7 +1738,22 @@ pub(super) async fn mobile_submit(
     }
     let input: MobileDecision =
         serde_json::from_value(input).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let Some((origin, prefix)) = crate::mcp_oauth::browser_definition(&app, &headers, &uri) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    let origin = origin.to_owned();
+    let prefix = prefix.to_owned();
     tokio::task::spawn_blocking(move || {
+        if input.id.len() != 32 {
+            return crate::mcp_oauth::device::mobile_decide(
+                &app,
+                &subject,
+                &input.id,
+                &input.decision,
+                &origin,
+                &prefix,
+            );
+        }
         let mut state = app
             .access
             .lock()
