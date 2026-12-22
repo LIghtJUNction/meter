@@ -136,3 +136,7 @@ routes for any OAuth issuer that the frontend already operates at its root.
 External identities are keyed by issuer and subject. A verified user can
 register an available SSMCP connection name or choose another name. Existing
 GitHub accounts keep their existing names, credentials, and traffic records.
+
+## License
+
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE)
