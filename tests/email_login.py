@@ -48,8 +48,16 @@ def main(binary):
             status, _, html = site.request("/account/email")
             assert status == 200 and "邮箱登录" in html and "用 GitHub 登录" in html
             assert '/oauth/device' in html and '/account/passkeys?login=1' in html
-            assert 'action="/account/email/request"' in html and 'action="/account/email/confirm"' in html
-            assert 'name="purpose" value="login"' in html and 'name="code"' in html
+            assert 'action="/account/email/request"' in html and 'action="/account/email/confirm"' not in html
+            assert 'name="purpose" value="login"' in html and 'name="code"' not in html
+            assert html.count('name="email"') == 1 and 'href="/account/email?verify=1"' in html
+            assert "script" not in html
+            status, _, html = site.request("/account/email?verify=1")
+            assert status == 200 and html.count('name="email"') == 1 and html.count('name="code"') == 1
+            assert 'action="/account/email/confirm"' in html and 'href="/account/email"' in html
+            status, _, html = site.request("/account")
+            assert status == 200 and "欢迎回来" in html and "设备码审批" in html and "手机 App 审批" in html
+            assert 'href="/oauth/device"' in html and 'href="/account/email"' in html
             for path, expected in (("/", "Your devices."), ("/account", "Browser sign-in"),
                                    ("/account/email", "Email sign-in"), ("/oauth/device", "Device code"),
                                    ("/account/passkeys?login=1", "Use passkey")):
@@ -65,10 +73,17 @@ def main(binary):
             assert site.request("/account/email/request", method="POST", body=data, origin="https://wrong.invalid")[0] == 403
             status, _, html = site.request("/account/email/request", method="POST", body=data, origin=site.origin)
             assert status == 200 and "如果邮箱符合条件" in html
-            assert html.count('value="unbound@example.invalid"') == 2
+            assert html.count('value="unbound@example.invalid"') == 1
+            assert html.count('name="email"') == 1 and html.count('name="code"') == 1
+            assert 'action="/account/email/confirm"' in html and 'action="/account/email/request"' not in html
+            assert site.request("/account/email/request", method="POST",
+                body=urlencode({"email":"unbound@example.invalid","purpose":"login","code":"unexpected"}),
+                origin=site.origin)[0] == 422
             data = urlencode({"email": "unbound@example.invalid", "purpose": "login", "code": "012345abcdef"})
             status, headers, html = site.request("/account/email/confirm", method="POST", body=data, origin=site.origin)
             assert status == 200 and "无法核验验证码" in html and "Set-Cookie" not in headers
+            assert html.count('name="email"') == 1 and 'value="unbound@example.invalid"' in html
+            assert '012345abcdef' not in html and html.count('name="code"') == 1
             github = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-123")
             assert site.request("/account", github)[0] == 200
             status, _, html = site.request("/account/email", github)

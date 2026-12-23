@@ -490,12 +490,12 @@ impl App {
 async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let locale = site::Locale::from_headers(&headers);
     let passkey_login = app.passkeys.is_some().then(|| format!(
-        r#"<li><a class="method-link" href="/account/passkeys?login=1"><span><strong>{}</strong><small>{}</small></span><span aria-hidden="true">→</span></a></li>"#,
-        locale.pick("通行密钥", "Passkey"), locale.pick("使用已设置的通行密钥登录。", "Sign in with a passkey you have already set up.")
+        r#"<a class="signin-method" href="/account/passkeys?login=1"><span>{}</span><span aria-hidden="true">→</span></a>"#,
+        locale.pick("通行密钥","Passkey")
     )).unwrap_or_default();
     let email_login = app.email.is_some().then(|| format!(
-        r#"<li><a class="method-link" href="/account/email"><span><strong>{}</strong><small>{}</small></span><span aria-hidden="true">→</span></a></li>"#,
-        locale.pick("邮箱登录", "Email"), locale.pick("使用已经绑定并验证的邮箱。", "Use an email already verified and linked to your account.")
+        r#"<a class="signin-method" href="/account/email"><span>{}</span><span aria-hidden="true">→</span></a>"#,
+        locale.pick("邮箱登录","Email")
     )).unwrap_or_default();
     let email_nav = email_auth::can_manage(&app, &headers)
         .then(|| {
@@ -526,23 +526,25 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     };
     let Some(subject) = app.subject(&headers) else {
         return site::localized_page(locale, locale.pick("账户", "Account"), &format!(
-            r#"<p class="eyebrow">SSMCP / ACCOUNT</p><h1>{title}</h1><p class="intro">{description}</p>
-            <section class="login-methods" aria-labelledby="login-methods-title"><h2 id="login-methods-title">{browser_title}</h2>
-            <ul class="method-list"><li><a class="method-link" href="{github}"><span><strong>{github_text}</strong><small>{github_hint}</small></span><span aria-hidden="true">→</span></a></li>{passkey_login}{email_login}</ul></section>
-            <section class="login-methods" aria-labelledby="device-methods-title"><h2 id="device-methods-title">{device_title}</h2>
-            <ul class="method-list"><li><a class="method-link" href="/oauth/device"><span><strong>{device_text}</strong><small>{device_hint}</small></span><span aria-hidden="true">→</span></a></li>
-            <li class="method-description"><strong>{mobile_title}</strong><p>{mobile_hint}</p></li></ul></section>{announcement}"#,
-            title = locale.pick("登录 SSMCP", "Sign in to SSMCP"),
-            description = locale.pick("查看挂载资源、连接名和流量用量。", "Manage your mounts, connection names and traffic usage."),
-            browser_title = locale.pick("浏览器 OAuth 登录", "Browser sign-in"),
-            github = manage::escape(app.github.login_path()),
-            github_text = locale.pick("用 GitHub 登录", "GitHub OAuth"),
-            github_hint = locale.pick("登录本站账户并管理自己的资源。", "Sign in to your account and manage your resources."),
-            device_title = locale.pick("为其他设备授权", "Authorize another device"),
-            device_text = locale.pick("设备码审批", "Device code"),
-            device_hint = locale.pick("核对并批准另一台设备显示的短码。不是本站账户的登录凭证。", "Review the short code shown by another device. It is not a website sign-in credential."),
-            mobile_title = locale.pick("手机 App 审批", "Mobile app approval"),
-            mobile_hint = locale.pick("在已登录且获授权的 SSMCP Android App 中确认待审批请求。通知取决于系统权限和轮询；需要已有账户和连接名，不能用于首次登录本站。", "Review requests in the authorized SSMCP Android app. Notifications depend on system permissions and polling; an existing account and connection name are required, not a first-time website sign-in."),
+            r#"<div class="signin">
+<header class="signin-heading"><p class="signin-kicker">SSMCP · {account}</p><h1>{title}</h1><p>{description}</p></header>
+<h2 class="signin-label">{browser_title}</h2>
+<div class="signin-methods"><a class="signin-primary" href="{github}">{github_text} <span aria-hidden="true">→</span></a>{passkey_login}{email_login}</div>
+<section class="signin-devices" aria-labelledby="device-approval"><h2 id="device-approval">{device_title}</h2><p>{device_hint}</p>
+<a class="signin-method" href="/oauth/device"><span>{device_text}</span><span aria-hidden="true">→</span></a>
+<div class="signin-device-note"><h3>{mobile_title}</h3><p>{mobile_hint}</p></div></section>
+{announcement}</div>"#,
+            account=locale.pick("账户","Account"),
+            title=locale.pick("欢迎回来","Welcome back"),
+            description=locale.pick("登录后管理设备、挂载资源和流量用量。","Manage devices, mounts and traffic usage."),
+            browser_title=locale.pick("登录账户","Browser sign-in"),
+            github=manage::escape(app.github.login_path()),
+            github_text=locale.pick("用 GitHub 登录","Sign in with GitHub"),
+            device_title=locale.pick("为其他设备授权","Authorize another device"),
+            device_hint=locale.pick("已有账户可核对并批准其他设备显示的短码。","Use an existing account to review and approve a code from another device."),
+            device_text=locale.pick("设备码审批","Device code"),
+            mobile_title=locale.pick("手机 App 审批","Mobile app approval"),
+            mobile_hint=locale.pick("在已登录、已授权的 Android App 内确认待审批请求，需要已有账户和连接名。系统通知和轮询可能影响送达时间。","Review requests in the authorized Android app using an existing account and connection name. Notification permissions and polling affect delivery."),
         )).into_response();
     };
     let lookup = {

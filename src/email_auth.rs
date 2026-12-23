@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     Form, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -479,13 +479,36 @@ struct Confirm {
     code: String,
 }
 
-fn forms(app: &App, binding: bool, locale: site::Locale, notice: &str, email: &str) -> Response {
+#[derive(Clone, Copy)]
+enum EmailStep {
+    Request,
+    Verify,
+}
+
+#[derive(Deserialize)]
+struct EmailView {
+    verify: Option<String>,
+}
+
+fn forms(
+    app: &App,
+    binding: bool,
+    locale: site::Locale,
+    step: EmailStep,
+    notice: &str,
+    email: &str,
+) -> Response {
     let (title, mode, hint) = if binding {
-        (locale.pick("验证并绑定邮箱", "Verify and link email"), "bind", locale.pick("邮箱验证通过后将绑定当前账号。不会迁移或合并账号。", "Verification links this email to your current account. Accounts are never migrated or merged."))
+        (locale.pick("验证并绑定邮箱", "Verify and link email"), "bind", locale.pick("验证邮箱后即可绑定当前账号，现有账户保持独立。", "Verification links this email to your current account. Existing accounts remain separate."))
     } else {
-        (locale.pick("邮箱登录", "Email sign-in"), "login", locale.pick("仅能使用此前绑定并验证过的邮箱。首次设置，请先用 GitHub 或通行密钥登录，再绑定邮箱。", "Use an email that is already linked and verified. First sign in with GitHub or an existing passkey to link an email."))
+        (locale.pick("邮箱登录", "Email sign-in"), "login", locale.pick("使用已绑定的邮箱登录。首次设置请通过 GitHub 或通行密钥登录并绑定邮箱。", "Sign in with a linked, verified email. For first-time setup, sign in with GitHub or a passkey to link your email."))
     };
+    // Only reflect a validated email in a quoted, escaped value. Never reflect a code.
     let email = normalize(email).map_or_else(String::new, |email| crate::manage::escape(&email));
+    let email_input = format!(
+        r#"<label for="signin-email">{}</label><input id="signin-email" required type="email" name="email" maxlength="254" autocomplete="email" inputmode="email" value="{email}">"#,
+        locale.pick("邮箱", "Email address")
+    );
     let github = crate::manage::escape(app.github.login_path());
     let passkey = if app.passkeys.is_some() {
         format!(
@@ -495,54 +518,68 @@ fn forms(app: &App, binding: bool, locale: site::Locale, notice: &str, email: &s
     } else {
         String::new()
     };
+    let notice = if notice.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<p class="signin-notice" role="status">{}</p>"#,
+            crate::manage::escape(notice)
+        )
+    };
+    let content = match step {
+        EmailStep::Request => format!(
+            r#"<form class="signin-form" action="/account/email/request" method="post"><input type="hidden" name="purpose" value="{mode}">
+{email_input}<button class="signin-primary primary" type="submit">{send} <span aria-hidden="true">→</span></button></form>
+<p class="signin-switch"><a href="/account/email?verify=1">{have_code}</a></p>"#,
+            send = locale.pick("发送验证码", "Send code"),
+            have_code = locale.pick("已有验证码？", "Already have a code?")
+        ),
+        EmailStep::Verify => format!(
+            r#"<form class="signin-form" action="/account/email/confirm" method="post"><input type="hidden" name="purpose" value="{mode}">
+{email_input}<label for="signin-code">{code}</label><input id="signin-code" required name="code" minlength="12" maxlength="12" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" placeholder="{placeholder}">
+<button class="signin-primary primary" type="submit">{title} <span aria-hidden="true">→</span></button></form>
+<p class="signin-switch"><a href="/account/email">{change}</a></p>"#,
+            code = locale.pick("验证码", "Verification code"),
+            placeholder = locale.pick("12 位验证码", "12-character code"),
+            change = locale.pick("修改邮箱或重新发送验证码", "Change email or resend code")
+        ),
+    };
     let remove = if binding {
         format!(
-            r#"<details class="secondary-action"><summary>{}</summary><form method="post" action="/account/email/remove"><button>{}</button></form></details>"#,
-            locale.pick("管理已绑定邮箱", "Manage linked email"),
+            r#"<section class="signin-devices"><h2>{}</h2><details class="secondary-action"><summary>{}</summary><form method="post" action="/account/email/remove"><button>{}</button></form></details></section>"#,
+            locale.pick("管理邮箱绑定", "Manage linked email"),
+            locale.pick("移除邮箱绑定", "Remove email link"),
             locale.pick("移除已绑定邮箱", "Remove linked email")
         )
     } else {
         String::new()
     };
-    let notice = if notice.is_empty() {
-        String::new()
-    } else {
-        format!(r#"<p class="form-notice" role="status">{notice}</p>"#)
-    };
     site::localized_page(locale, title, &format!(
-        r#"<p class="eyebrow">SSMCP / EMAIL</p><h1>{title}</h1><p class="intro">{hint}</p>{notice}
-        <nav class="alternate-methods" aria-label="{alternate}"><a href="{github}">{github_text}</a>{passkey}<a href="/oauth/device">{device}</a><a href="/account">{other}</a></nav>
-        <div class="email-flow">
-        <form action="/account/email/request" method="post"><input type="hidden" name="purpose" value="{mode}">
-        <h2><span class="step" aria-hidden="true">01</span> {send_heading}</h2>
-        <label for="email-request">{email_label}</label><input id="email-request" required type="email" name="email" maxlength="254" autocomplete="email" value="{email}">
-        <button>{send}</button></form>
-        <form action="/account/email/confirm" method="post"><input type="hidden" name="purpose" value="{mode}">
-        <h2><span class="step" aria-hidden="true">02</span> {verify_heading}</h2>
-        <label for="email-confirm">{email_label}</label><input id="email-confirm" required type="email" name="email" maxlength="254" autocomplete="email" value="{email}">
-        <label for="email-code">{code_label}</label><input id="email-code" required name="code" minlength="12" maxlength="12" autocomplete="one-time-code" spellcheck="false">
-        <button class="primary">{title}</button></form></div>{remove}
-"#,
-        send_heading=locale.pick("获取验证码", "Request a code"),
-        verify_heading=locale.pick("输入收到的验证码", "Enter the code"),
-        email_label=locale.pick("邮箱", "Email address"),
-        code_label=locale.pick("验证码", "Verification code"),
-        send=locale.pick("发送验证码", "Send code"),
-        alternate=locale.pick("其他登录方式", "Other sign-in methods"),
-        github_text=locale.pick("用 GitHub 登录", "GitHub"),
-        device=locale.pick("设备码审批", "Device code"),
-        other=locale.pick("返回账号 / 手机 App 审批说明", "Account / mobile app approval"),
+        r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker"><a href="/account">← {back}</a></p><h1>{title}</h1><p>{hint}</p></header>
+{notice}{content}<nav class="signin-alternatives" aria-label="{alternate}"><a href="{github}">{github_text}</a>{passkey}<a href="/oauth/device">{device}</a></nav>{remove}</div>"#,
+        back=locale.pick("返回账户","Back to account"), alternate=locale.pick("其他登录方式与设备授权","Other sign-in and device approval"),
+        github_text=locale.pick("用 GitHub 登录","GitHub"),device=locale.pick("设备码审批","Device code"),
     )).into_response()
 }
 
-async fn view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn view(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<EmailView>,
+) -> Response {
     if app.email.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let step = if query.verify.as_deref() == Some("1") {
+        EmailStep::Verify
+    } else {
+        EmailStep::Request
+    };
     forms(
         &app,
         primary(&app, &headers).is_some(),
         site::Locale::from_headers(&headers),
+        step,
         "",
         "",
     )
@@ -570,6 +607,7 @@ async fn request(
             &app,
             binding,
             site::Locale::from_headers(&headers),
+            EmailStep::Verify,
             site::Locale::from_headers(&headers).pick(
                 "如果邮箱符合条件，验证码将会发出。请检查收件箱。",
                 "If the email is eligible, a code will be sent. Check your inbox.",
@@ -659,6 +697,7 @@ async fn confirm(
             &app,
             binding,
             site::Locale::from_headers(&headers),
+            EmailStep::Verify,
             site::Locale::from_headers(&headers).pick(
                 "无法核验验证码。请检查邮箱与验证码，或重新获取。",
                 "Could not verify the code. Check the email and code, or request a new one.",
@@ -693,6 +732,7 @@ async fn confirm(
                 &app,
                 true,
                 site::Locale::from_headers(&headers),
+                EmailStep::Request,
                 site::Locale::from_headers(&headers).pick(
                     "邮箱已验证并绑定当前账号。",
                     "Email verified and linked to your account.",
@@ -757,6 +797,7 @@ async fn remove(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             &app,
             true,
             site::Locale::from_headers(&headers),
+            EmailStep::Request,
             site::Locale::from_headers(&headers).pick("已移除邮箱绑定，原邮箱浏览器会话已失效。已签发的 OAuth 和设备令牌需另行撤销。", "Email link removed; email browser sessions are invalid. Revoke previously issued OAuth and device tokens separately."),
             "",
         );
