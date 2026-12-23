@@ -1206,7 +1206,7 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
         // Start this exact flow, even when an unrelated device login is pending.
         identity_redirect(&app, frontend, &key)
     } else {
-        Redirect::to(app.github.login_path()).into_response()
+        Redirect::to(crate::email_auth::login_path(&app)).into_response()
     };
     response
         .headers_mut()

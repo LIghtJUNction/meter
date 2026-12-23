@@ -293,7 +293,7 @@ fn login(app: &App, destination: &str) -> Response {
     let target = if hosted(app) {
         "/ssmcp/mounts/login"
     } else {
-        app.github.login_path()
+        crate::email_auth::login_path(app)
     };
     let mut response = Redirect::to(target).into_response();
     if safe_return(app, destination)

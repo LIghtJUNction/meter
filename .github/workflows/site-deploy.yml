@@ -45,6 +45,7 @@ jobs:
           cargo fmt --all -- --check
           cargo test --locked --all-targets
           cargo build --locked
+          python3 tests/email_login.py target/debug/meter
           python3 tests/relay_policy.py target/debug/meter
           python3 tests/cloud_context.py target/debug/meter
       - name: Build the complete site at the triggering commit

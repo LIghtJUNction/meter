@@ -60,6 +60,11 @@ impl Credentials {
         Some((kind, value))
     }
 
+    pub(super) fn email_budget_mailbox(&self, address: &str) -> String {
+        let input = format!("meter/email-delivery-budget/v1\0{address}");
+        data_encoding::HEXLOWER.encode(hmac::sign(&self.0, input.as_bytes()).as_ref())
+    }
+
     pub(super) fn issue_github_session(&self, id: u64) -> Result<String> {
         self.sign("gh-web1", &format!("github-{id}"), WEB_SESSION_LIFETIME)
     }

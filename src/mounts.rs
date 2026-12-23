@@ -222,7 +222,7 @@ async fn browse(
         let login = if hosted {
             HOSTED_LOGIN
         } else {
-            app.github.login_path()
+            crate::email_auth::login_path(&app)
         };
         return Redirect::to(login).into_response();
     };

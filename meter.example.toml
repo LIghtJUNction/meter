@@ -57,3 +57,11 @@ environment = "test"
 # require_issuer = true
 # Use the authorized provider's preferred_username as the publisher handle.
 # profile_handles = true
+
+# Optional, for the standalone relay only. Existing non-admin users must sign
+# in with GitHub or a passkey before verifying and binding their email.
+# No existing account is automatically linked by an email address.
+# [email_auth]
+# api_key_env = "METER_SEQUENZY_API_KEY"
+# from_email = "login@auth.example.com"
+# trusted_proxy = "127.0.0.1" # optional: exact trusted loopback proxy; see DEPLOYMENT.md

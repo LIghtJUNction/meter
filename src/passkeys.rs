@@ -105,7 +105,7 @@ pub(super) async fn prefer(State(app): State<Arc<App>>, req: Request, next: Next
         && res
             .headers()
             .get(header::LOCATION)
-            .is_some_and(|v| v.as_bytes() == app.github.login_path().as_bytes())
+            .is_some_and(|v| v.as_bytes() == crate::email_auth::login_path(&app).as_bytes())
     {
         res.headers_mut().insert(
             header::LOCATION,

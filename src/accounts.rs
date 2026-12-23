@@ -35,6 +35,8 @@ pub(super) struct Account {
     pub(super) handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) lmm_user: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_login_email: Option<VerifiedEmail>,
     #[serde(
         default,
         skip_serializing_if = "BTreeSet::is_empty",
@@ -52,6 +54,12 @@ pub(super) struct Account {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+struct VerifiedEmail {
+    address: String,
+    generation: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 struct Renames {
     period: String,
     count: u32,
@@ -60,6 +68,7 @@ struct Renames {
 pub(super) struct Directory {
     root: PathBuf,
     db: Accounts,
+    email_index: BTreeMap<String, String>,
     failed: bool,
 }
 
@@ -98,6 +107,7 @@ impl Directory {
             Err(error) => return Err(error.into()),
         };
         let mut names = BTreeMap::new();
+        let email_index = email_index(&db)?;
         if db
             .deleted_subjects
             .iter()
@@ -122,6 +132,7 @@ impl Directory {
         Ok(Self {
             root,
             db,
+            email_index,
             failed: false,
         })
     }
@@ -193,6 +204,62 @@ impl Directory {
                 },
                 ..Account::default()
             })
+    }
+
+    pub(super) fn email_owner(&self, address: &str) -> Option<(&str, &str)> {
+        if self.failed {
+            return None;
+        }
+        let subject = self.email_index.get(address)?;
+        let binding = self
+            .db
+            .accounts
+            .get(subject)?
+            .verified_login_email
+            .as_ref()?;
+        Some((subject, &binding.generation))
+    }
+
+    pub(super) fn email_generation(&self, subject: &str) -> Option<&str> {
+        if !self.allowed(subject) {
+            return None;
+        }
+        Some(
+            &self
+                .db
+                .accounts
+                .get(subject)?
+                .verified_login_email
+                .as_ref()?
+                .generation,
+        )
+    }
+
+    pub(super) fn set_login_email(&mut self, subject: &str, address: Option<String>) -> Result<()> {
+        if !self.allowed(subject) || !self.db.accounts.contains_key(subject) {
+            return Err("registered account required".into());
+        }
+        if let Some(address) = &address
+            && (crate::email_auth::normalize(address).as_deref() != Some(address)
+                || self
+                    .email_owner(address)
+                    .is_some_and(|(owner, _)| owner != subject))
+        {
+            return Err("email cannot be linked".into());
+        }
+        let mut next = self.db.clone();
+        let account = next
+            .accounts
+            .get_mut(subject)
+            .ok_or("registered account required")?;
+        account.verified_login_email = match address {
+            Some(address) => Some(VerifiedEmail {
+                address,
+                generation: random()?,
+            }),
+            None => None,
+        };
+        self.save(next)
     }
 
     pub(super) fn accounts(&self) -> &BTreeMap<String, Account> {
@@ -384,6 +451,7 @@ impl Directory {
         if self.failed {
             return Err("account directory failed to persist".into());
         }
+        let email_index = email_index(&next)?;
         let bytes = serde_json::to_vec(&next)?;
         if bytes.len() as u64 > MAX_BYTES {
             return Err("account directory exceeds the size limit".into());
@@ -406,8 +474,25 @@ impl Directory {
             return Err(error.into());
         }
         self.db = next;
+        self.email_index = email_index;
         Ok(())
     }
+}
+
+fn email_index(db: &Accounts) -> Result<BTreeMap<String, String>> {
+    let mut index = BTreeMap::new();
+    for (subject, account) in &db.accounts {
+        if let Some(email) = &account.verified_login_email
+            && (crate::email_auth::normalize(&email.address).as_deref() != Some(&email.address)
+                || !crate::email_auth::valid_generation(&email.generation)
+                || index
+                    .insert(email.address.clone(), subject.clone())
+                    .is_some())
+        {
+            return Err("invalid or conflicting verified login email".into());
+        }
+    }
+    Ok(index)
 }
 
 fn valid_saved_name(raw: &str, subject: &str) -> bool {

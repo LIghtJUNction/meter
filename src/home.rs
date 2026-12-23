@@ -26,7 +26,10 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let account_link = if app.subject(&headers).is_some() {
         r#"<a href="/account">账户</a>"#.to_owned()
     } else {
-        format!(r#"<a href="{}">登录</a>"#, app.github.login_path())
+        format!(
+            r#"<a href="{}">登录</a>"#,
+            crate::email_auth::login_path(&app)
+        )
     };
     Html(format!(
         include_str!("home.html"),

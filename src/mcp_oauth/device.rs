@@ -599,7 +599,7 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
             }
             return StatusCode::NOT_FOUND.into_response();
         }
-        return Redirect::to(app.github.login_path()).into_response();
+        return Redirect::to(crate::email_auth::login_path(&app)).into_response();
     };
     let Ok(directory) = app.directory.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();

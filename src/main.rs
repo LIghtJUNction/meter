@@ -5,6 +5,7 @@ mod commerce;
 mod context;
 mod core_wallet;
 mod docs;
+mod email_auth;
 mod home;
 mod http_client;
 mod manage;
@@ -99,6 +100,7 @@ struct Config {
     #[serde(default)]
     unlimited_github_ids: BTreeSet<u64>,
     oauth: oauth::OAuthConfig,
+    email_auth: Option<email_auth::Config>,
     publisher_frontend: Option<PublisherFrontendConfig>,
     #[serde(default)]
     oauth_issuer_path: String,
@@ -137,6 +139,7 @@ struct App {
     settings: Config,
     policy: relay::Policy,
     github: oauth::Github,
+    email: Option<Arc<email_auth::Service>>,
     publisher_frontend: Option<PublisherFrontend>,
     protocol: mcp_oauth::Flow,
     wag: wag::Service,
@@ -310,6 +313,17 @@ impl App {
         } else {
             None
         };
+        let email = settings
+            .email_auth
+            .as_ref()
+            .map(|config| email_auth::Service::open(config, &settings.public_url, &state_dir))
+            .transpose()?
+            .map(Arc::new);
+        if email.is_some()
+            && (publisher_frontend.is_some() || !settings.oauth_issuer_path.is_empty())
+        {
+            return Err("email sign-in is supported only on the standalone relay".into());
+        }
         let receiver = Credentials::load(&settings.receiver_key_env)?;
         let key = token(&settings.metering_key_env)?;
         let usage_key = ring::hmac::Key::new(
@@ -335,6 +349,7 @@ impl App {
             settings,
             policy,
             github,
+            email,
             publisher_frontend,
             protocol,
             wag,
@@ -364,7 +379,8 @@ impl App {
             self.sessions
                 .github_session(session)
                 .and_then(|account| account.name().strip_prefix("github-"))
-                .or_else(|| passkeys::subject(self, session))?
+                .or_else(|| passkeys::subject(self, session))
+                .or_else(|| email_auth::subject(self, session))?
         };
         self.allowed(subject).then_some(subject)
     }
@@ -477,6 +493,14 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         .is_some()
         .then_some(r#" <a href="/account/passkeys?login=1">使用通行密钥</a>"#)
         .unwrap_or("");
+    let email_login = app
+        .email
+        .is_some()
+        .then_some(r#" <a href="/account/email">邮箱登录</a>"#)
+        .unwrap_or("");
+    let email_nav = email_auth::can_manage(&app, &headers)
+        .then_some(r#"<a href="/account/email">绑定或移除邮箱</a>"#)
+        .unwrap_or("");
     let passkey_nav = app
         .passkeys
         .is_some()
@@ -493,7 +517,12 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             "账户",
             &format!(
                 r#"<h1>账户</h1><p class="intro">登录后查看挂载资源、连接名和流量用量。</p>
-<p><a class="button" href="{}">用 GitHub 登录</a>{passkey_login}</p>{announcement}"#,
+<section><h2>浏览器 OAuth 登录</h2><p>登录本站账户并管理自己的资源。</p>
+<p><a class="button" href="{}">用 GitHub 登录</a>{passkey_login}{email_login}</p></section>
+<section><h2>设备码审批</h2><p>已有账号可以核对并批准另一台设备显示的短码。设备码不是本站账户的登录凭证。</p>
+<p><a class="button" href="/oauth/device">打开设备授权页</a></p></section>
+<section><h2>手机 App 审批</h2><p>在已登录且获授权的 SSMCP Android App 中，确认绑定发布设备的待审批请求。通知取决于手机的系统权限和轮询。本方式需要已有账户和连接名，不能用来首次登录本站。</p></section>
+{announcement}"#,
                 app.github.login_path()
             ),
         )
@@ -519,7 +548,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         String::new()
     };
     let mut html = format!(
-        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a><a href="/account/context">云端上下文</a>{passkey_nav}{admin}</nav>
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a><a href="/account/context">云端上下文</a>{passkey_nav}{email_nav}{admin}</nav>
 <p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p>
 {announcement}"#
     );
@@ -1028,6 +1057,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/account/traffic", get(account))
         .route("/account/logout", post(logout))
         .merge(passkeys::routes())
+        .merge(email_auth::routes())
         .merge(manage::routes(&app))
         .merge(relay::routes(&app))
         .merge(mcp_oauth::routes(
@@ -1098,6 +1128,10 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(app.settings.listen).await?;
     eprintln!("meter listening on {}", listener.local_addr()?);
     access::start_snapshots(app.clone());
-    axum::serve(listener, router(app)).await?;
+    axum::serve(
+        listener,
+        router(app).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
