@@ -832,7 +832,10 @@ mod tests {
         assert_eq!(parsed.path(), "/send");
         let _ = rustls::crypto::ring::default_provider().install_default();
         let settings: crate::Config = toml::from_str(&fs::read_to_string(path)?)?;
-        assert_eq!(settings.public_url, "https://relay.example.invalid");
+        assert!(matches!(
+            settings.public_url.as_str(),
+            "https://relay.example.invalid" | "https://other.example.invalid"
+        ));
         assert_eq!(settings.listen.ip().to_string(), "127.0.0.1");
         let listen = settings.listen;
         let mut app = App::open(settings)?;

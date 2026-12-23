@@ -116,6 +116,9 @@ def http_scenario(test_exe, endpoint, delivery, mode):
         launcher.write_text(
             "#!/usr/bin/env python3\n"
             "import os,sys\n"
+            "from pathlib import Path\n"
+            "config_path = Path(sys.argv[1])\n"
+            "config_path.write_text('admin_github_ids = [999]\\n' + config_path.read_text())\n"
             "with open(sys.argv[1], 'a', encoding='utf-8') as config:\n"
             "    config.write('[email_auth]\\napi_key_env = \"METER_EMAIL_FIXTURE_KEY\"\\n"
             "from_email = \"login@auth.example.invalid\"\\nallow_registration = true\\nregistration_daily_limit = 1\\n')\n"
@@ -150,7 +153,7 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             g = "urn:ietf:params:oauth:grant-type:device_code"
             request = {
                 "client_name": "Email fixture " + mode, "redirect_uris": [redirect],
-                "grant_types": ["authorization_code", g], "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token", g], "token_endpoint_auth_method": "none",
             }
             connection = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
             try:
@@ -297,7 +300,73 @@ def http_scenario(test_exe, endpoint, delivery, mode):
                 "grant_type":"urn:ietf:params:oauth:grant-type:device_code",
                 "device_code":device["device_code"], "client_id":client, "resource":site.origin + "/mcp",
             })
-            assert status == 200 and json.loads(body)["access_token"].startswith("gh-oauth1." + subject + "~")
+            credentials = json.loads(body)
+            assert status == 200 and credentials["access_token"].startswith("gh-oauth1." + subject + "~")
+            # Signed access token lifetime remains bounded; revocation stops new issuance
+            # rather than pretending that already issued offline-verifiable tokens vanish.
+            now = int(time.time())
+            expiry = int(credentials["access_token"].rsplit(".", 2)[1])
+            assert 0 < credentials["expires_in"] <= 3600
+            assert abs(expiry - now - credentials["expires_in"]) <= 2
+            session_cookie = "; ".join(f"{k}={v}" for k, v in jars.items() if "email-web1" in v)
+            assert session_cookie
+            # Fresh issuer uses independently generated signing keys and empty state.
+            other_keys = dict(keys)
+            for key in ("MOUNT_TEST_SESSION", "MOUNT_TEST_RECEIVER", "MOUNT_TEST_INTERNAL"):
+                other_keys[key] = os.urandom(32).hex()
+            other = Meter(launcher, root / "other", "https://other.example.invalid", other_keys)
+            try:
+                assert other.request("/account/settings", session_cookie)[0] == 401
+                refresh = {"grant_type":"refresh_token", "client_id":client,
+                           "refresh_token":credentials["refresh_token"], "resource":other.origin + "/mcp"}
+                assert other.request("/oauth/token", method="POST", body=urlencode(refresh), origin=other.origin)[0] == 400
+            finally:
+                other.close()
+            refresh = {"grant_type":"refresh_token", "client_id":client,
+                       "refresh_token":credentials["refresh_token"], "resource":site.origin + "/mcp"}
+            assert web("/oauth/token", dict(refresh, resource=site.origin + "/tunnel/other"))[0] == 400
+            status, _, body = web("/oauth/token", refresh)
+            assert status == 200
+            rotated = json.loads(body)
+            assert rotated["refresh_token"] != credentials["refresh_token"]
+            assert rotated["access_token"].startswith("gh-oauth1." + subject + "~")
+            assert web("/oauth/token", refresh)[0] == 400
+            refresh["refresh_token"] = rotated["refresh_token"]
+            ban = f"/account/admin/users/{subject}/ban"
+            delete = f"/account/admin/users/{subject}/delete"
+            assert web(ban, {"banned":"yes"})[0] == 403
+            assert web(delete, {"confirm":"yes"})[0] == 403
+            admin = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-999")
+            assert site.request("/account/admin", admin)[0] == 200
+            assert site.request(ban, admin, method="POST", body="banned=yes", origin=site.origin)[0] == 303
+            assert site.request("/account/settings", session_cookie)[0] == 401
+            assert web("/oauth/token", refresh)[0] == 400
+            assert site.request(ban, admin, method="POST", body="banned=no", origin=site.origin)[0] == 303
+            assert site.request("/account/settings", session_cookie)[0] == 200
+            # Create a new grant after unban, then verify that deletion rejects
+            # both the old browser session and an unspent authorized device grant.
+            status, _, body = web("/oauth/device/code", {
+                "client_id":client, "resource":site.origin + "/mcp", "scope":"mcp",
+                "device_name":"Deletion fixture",
+            })
+            assert status == 200
+            pending = json.loads(body)
+            assert web("/oauth/device?" + urlencode({"user_code":pending["user_code"]}))[0] == 303
+            status, _, html = web("/oauth/device")
+            assert status == 200
+            flow = re.search(r'name=flow value="([^"]+)"', html)[1]
+            decision = re.search(r'name=decision value=([^>]+)>', html)[1]
+            assert web("/oauth/device", {"flow":flow, "decision":decision})[0] == 200
+            assert site.request(delete, admin, method="POST", body="confirm=yes", origin=site.origin)[0] == 303
+            assert site.request("/account/settings", session_cookie)[0] == 401
+            time.sleep(pending["interval"] + 1)
+            assert web("/oauth/token", {"grant_type":"urn:ietf:params:oauth:grant-type:device_code",
+                "client_id":client, "resource":site.origin + "/mcp",
+                "device_code":pending["device_code"]})[0] == 400
+            assert web("/oauth/token", refresh)[0] == 400
+            state = json.loads((root / "site/state/accounts.json").read_text())
+            assert subject in state["deleted_subjects"] and subject not in state["accounts"]
+            assert "123" in state["accounts"], "independent GitHub account must remain intact"
         finally:
             site.close()
 
