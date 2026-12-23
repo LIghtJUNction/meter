@@ -64,4 +64,6 @@ environment = "test"
 # [email_auth]
 # api_key_env = "METER_SEQUENZY_API_KEY"
 # from_email = "login@auth.example.com"
+# allow_registration = false # opt in only after receiver supports email identities
+# registration_daily_limit = 10 # 1..10 site-wide sends / 24 hours
 # trusted_proxy = "127.0.0.1" # optional: exact trusted loopback proxy; see DEPLOYMENT.md

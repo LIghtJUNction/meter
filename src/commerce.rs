@@ -326,10 +326,20 @@ pub(crate) fn month(timestamp: u64, offset: i32) -> Result<(String, u64), Error>
         .ok_or(Error::Invalid)?;
     Ok((period, u64::try_from(end).map_err(|_| Error::Invalid)?))
 }
+pub(crate) fn email_subject(subject: &str) -> bool {
+    subject.strip_prefix("email-").is_some_and(|hash| {
+        hash.len() == 32
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 pub(crate) fn valid_subject(subject: &str) -> bool {
     subject
         .parse::<u64>()
         .is_ok_and(|n| n > 0 && n.to_string() == subject)
+        || email_subject(subject)
         || subject.strip_prefix("oidc-").is_some_and(|hash| {
             hash.len() == 64
                 && hash

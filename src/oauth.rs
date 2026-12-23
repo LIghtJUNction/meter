@@ -109,6 +109,10 @@ struct GithubUser {
 }
 
 impl Github {
+    pub(super) fn unrestricted_registration(&self) -> bool {
+        self.allowed_user_ids.is_none()
+    }
+
     pub(super) fn allows_passkey_subject(&self, id: u64) -> bool {
         self.allowed_user_ids
             .as_ref()

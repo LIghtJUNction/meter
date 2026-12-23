@@ -75,7 +75,7 @@ pub(super) struct Directory {
 impl Account {
     pub(super) fn name(&self) -> String {
         self.handle.clone().unwrap_or_else(|| {
-            if self.subject.starts_with("oidc-") {
+            if self.subject.starts_with("oidc-") || commerce::email_subject(&self.subject) {
                 "未设置连接名".into()
             } else {
                 format!("github-{}", self.subject)
@@ -190,7 +190,8 @@ impl Directory {
             .cloned()
             .unwrap_or_else(|| Account {
                 subject: subject.to_owned(),
-                previous_fields: if subject.starts_with("oidc-") {
+                previous_fields: if subject.starts_with("oidc-") || commerce::email_subject(subject)
+                {
                     BTreeMap::new()
                 } else {
                     BTreeMap::from([
@@ -260,6 +261,34 @@ impl Directory {
             None => None,
         };
         self.save(next)
+    }
+
+    /// Create a disjoint email-only identity atomically after a registration
+    /// challenge has been verified. Never attach or recover an existing identity.
+    pub(super) fn register_email(&mut self, subject: &str, address: &str) -> Result<String> {
+        if !commerce::email_subject(subject)
+            || !self.allowed(subject)
+            || self.db.accounts.contains_key(subject)
+            || self.email_owner(address).is_some()
+            || crate::email_auth::normalize(address).as_deref() != Some(address)
+        {
+            return Err("email registration unavailable".into());
+        }
+        let name = format!("e-{}", &subject[6..30]);
+        if self.name_taken(subject, &name) {
+            return Err("email registration unavailable".into());
+        }
+        let generation = random()?;
+        let mut next = self.db.clone();
+        let mut account = self.account(subject);
+        account.handle = Some(name);
+        account.verified_login_email = Some(VerifiedEmail {
+            address: address.to_owned(),
+            generation: generation.clone(),
+        });
+        next.accounts.insert(subject.to_owned(), account);
+        self.save(next)?;
+        Ok(generation)
     }
 
     pub(super) fn accounts(&self) -> &BTreeMap<String, Account> {

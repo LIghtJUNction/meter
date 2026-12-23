@@ -18,6 +18,7 @@ const NAME: &str = "email-delivery-budget-v1.json";
 pub(super) struct Budget {
     directory: File,
     root: PathBuf,
+    registration_daily_limit: usize,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -29,22 +30,38 @@ struct Spend {
 }
 
 pub(super) fn daily_site(p: Purpose) -> usize {
-    if p == Purpose::Bind { 15 } else { 60 }
+    match p {
+        Purpose::Bind => 15,
+        Purpose::Login => 60,
+        Purpose::Register => 10,
+    }
 }
 
 pub(super) fn daily_mailbox(p: Purpose) -> usize {
-    if p == Purpose::Bind { 4 } else { 6 }
+    match p {
+        Purpose::Bind => 4,
+        Purpose::Login => 6,
+        Purpose::Register => 2,
+    }
 }
 
 pub(super) fn hourly_mailbox(p: Purpose) -> usize {
-    if p == Purpose::Bind { 2 } else { 3 }
+    match p {
+        Purpose::Bind => 2,
+        Purpose::Login => 3,
+        Purpose::Register => 1,
+    }
 }
 
 impl Budget {
-    pub(super) fn open(directory: &File) -> Result<Self> {
+    pub(super) fn open(directory: &File, registration_daily_limit: usize) -> Result<Self> {
         let directory = directory.try_clone()?;
         let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
-        Ok(Self { directory, root })
+        Ok(Self {
+            directory,
+            root,
+            registration_daily_limit,
+        })
     }
 
     pub(super) fn reserve(&self, purpose: Purpose, mailbox: &str) -> Result<bool> {
@@ -64,7 +81,12 @@ impl Budget {
         }
         entries.retain(|row| now - row.second < DAY.as_secs());
         let buckets = entries.iter().filter(|row| row.purpose == purpose);
-        if buckets.clone().count() >= daily_site(purpose) {
+        let limit = if purpose == Purpose::Register {
+            self.registration_daily_limit
+        } else {
+            daily_site(purpose)
+        };
+        if buckets.clone().count() >= limit {
             return Ok(false);
         }
         let mailbox_rows = buckets.filter(|row| row.mailbox == mailbox);
@@ -120,7 +142,8 @@ fn read(path: &Path) -> Result<Vec<Spend>> {
         return Err("email budget exceeds size limit".into());
     }
     let entries: Vec<Spend> = serde_json::from_slice(&data)?;
-    if entries.len() > daily_site(Purpose::Bind) + daily_site(Purpose::Login)
+    if entries.len()
+        > daily_site(Purpose::Bind) + daily_site(Purpose::Login) + daily_site(Purpose::Register)
         || entries.iter().any(|row| {
             row.mailbox.len() != 64
                 || !row
@@ -140,18 +163,39 @@ mod tests {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     #[test]
+    fn registration_cap_survives_restart_without_spending_login_capacity() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("meter-register-budget-{}", random()?));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let file = File::open(&path)?;
+        let mailbox = "a".repeat(64);
+        let other = "b".repeat(64);
+        let now = 200_000;
+        let budget = Budget::open(&file, 1)?;
+        assert!(budget.reserve_at(Purpose::Register, &mailbox, now)?);
+        drop(budget);
+        let budget = Budget::open(&file, 1)?;
+        assert!(!budget.reserve_at(Purpose::Register, &other, now + 300)?);
+        assert!(budget.reserve_at(Purpose::Login, &other, now + 300)?);
+        assert!(budget.reserve_at(Purpose::Bind, &other, now + 300)?);
+        assert!(budget.reserve_at(Purpose::Register, &other, now + DAY.as_secs())?);
+        drop(budget);
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn spent_capacity_survives_reopen_and_malformed_ledger_fails_closed() -> Result<()> {
         let path = std::env::temp_dir().join(format!("meter-email-budget-test-{}", random()?));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let file = File::open(&path)?;
-        let budget = Budget::open(&file)?;
+        let budget = Budget::open(&file, 10)?;
         let mailbox = "a".repeat(64);
         let now = 200_000;
         for i in 0..3 {
             assert!(budget.reserve_at(Purpose::Login, &mailbox, now + i * 300)?);
         }
         drop(budget);
-        let budget = Budget::open(&file)?;
+        let budget = Budget::open(&file, 10)?;
         assert!(!budget.reserve_at(Purpose::Login, &mailbox, now + 900)?);
         assert!(budget.reserve_at(Purpose::Bind, &mailbox, now + 900)?);
         assert!(budget.reserve_at(Purpose::Login, &mailbox, now + HOUR.as_secs())?);

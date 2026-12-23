@@ -356,7 +356,7 @@ fn verify_form(app: &App, headers: &HeaderMap, token: &str) -> bool {
 }
 
 fn receiver_key(subject: &str) -> String {
-    if subject.starts_with("oidc-") {
+    if subject.starts_with("oidc-") || crate::commerce::email_subject(subject) {
         subject.to_owned()
     } else {
         format!("github:github-{subject}")

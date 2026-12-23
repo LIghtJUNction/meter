@@ -35,6 +35,20 @@ pub(super) struct Config {
     api_key_env: String,
     from_email: String,
     trusted_proxy: Option<IpAddr>,
+    #[serde(default)]
+    allow_registration: bool,
+    #[serde(default = "registration_daily_limit")]
+    registration_daily_limit: usize,
+}
+
+fn registration_daily_limit() -> usize {
+    10
+}
+
+impl Config {
+    pub(super) fn registration_enabled(&self) -> bool {
+        self.allow_registration
+    }
 }
 
 pub(super) struct Service {
@@ -43,6 +57,7 @@ pub(super) struct Service {
     from: String,
     public_url: String,
     trusted_proxy: Option<IpAddr>,
+    allow_registration: bool,
     key: hmac::Key,
     gate: Mutex<Gate>,
     budget: Option<budget::Budget>,
@@ -54,6 +69,7 @@ pub(super) struct Service {
 struct Gate {
     public_requests: VecDeque<Instant>,
     bind_requests: VecDeque<Instant>,
+    register_requests: VecDeque<Instant>,
     by_source: HashMap<(Purpose, IpAddr), VecDeque<Instant>>,
     by_subject: HashMap<String, VecDeque<Instant>>,
     by_mailbox: HashMap<(Purpose, String), VecDeque<Instant>>,
@@ -65,6 +81,7 @@ struct Gate {
 enum Purpose {
     Bind,
     Login,
+    Register,
 }
 
 #[derive(Clone)]
@@ -114,15 +131,13 @@ impl Gate {
             !times.is_empty()
         });
         let binding = index.0 == Purpose::Bind;
-        let queue = if binding {
-            &mut self.bind_requests
-        } else {
-            &mut self.public_requests
+        let (queue, burst, source_limit) = match index.0 {
+            Purpose::Bind => (&mut self.bind_requests, 6, 8),
+            Purpose::Login => (&mut self.public_requests, 12, 4),
+            Purpose::Register => (&mut self.register_requests, 3, 2),
         };
         queue.retain(|t| now.saturating_duration_since(*t) < DAY);
-        if queue.len() >= budget::daily_site(index.0)
-            || recent(queue, now, WINDOW) >= if binding { 6 } else { 12 }
-        {
+        if queue.len() >= budget::daily_site(index.0) || recent(queue, now, WINDOW) >= burst {
             return false;
         }
         let mailbox = self.by_mailbox.get(index);
@@ -134,7 +149,7 @@ impl Gate {
             return false;
         }
         let source_queue = self.by_source.entry((index.0, source)).or_default();
-        if source_queue.len() >= if binding { 8 } else { 4 } {
+        if source_queue.len() >= source_limit {
             return false;
         }
         if binding {
@@ -237,6 +252,9 @@ impl Service {
     ) -> Result<Self> {
         let from = normalize(&config.from_email).ok_or("invalid email authentication sender")?;
         let api_key = token(&config.api_key_env)?;
+        if !(1..=budget::daily_site(Purpose::Register)).contains(&config.registration_daily_limit) {
+            return Err("registration_daily_limit must be between 1 and 10".into());
+        }
         if config.trusted_proxy.is_some_and(|ip| !ip.is_loopback()) {
             return Err("email authentication proxy must be an exact loopback address".into());
         }
@@ -252,9 +270,13 @@ impl Service {
             from,
             public_url: public_url.into(),
             trusted_proxy: config.trusted_proxy,
+            allow_registration: config.allow_registration,
             key: hmac::Key::new(hmac::HMAC_SHA256, &bytes),
             gate: Mutex::default(),
-            budget: Some(budget::Budget::open(directory)?),
+            budget: Some(budget::Budget::open(
+                directory,
+                config.registration_daily_limit,
+            )?),
             #[cfg(test)]
             mock_url: None,
         })
@@ -365,10 +387,16 @@ fn send_body(
     site: &str,
     purpose: Purpose,
 ) -> serde_json::Value {
-    let explanation = if purpose == Purpose::Bind {
-        "This code binds this email address to the SSMCP account currently signed in. Never give it to anyone else."
-    } else {
-        "This code signs you in to your existing SSMCP account. Never give it to anyone else."
+    let explanation = match purpose {
+        Purpose::Bind => {
+            "This code binds this email address to the SSMCP account currently signed in. Never give it to anyone else."
+        }
+        Purpose::Login => {
+            "This code signs you in to your existing SSMCP account. Never give it to anyone else."
+        }
+        Purpose::Register => {
+            "This code creates a new SSMCP account for this email. Never give it to anyone else."
+        }
     };
     json!({
         "to": [address], "from": from, "strictFrom": true,
@@ -435,8 +463,12 @@ pub(super) fn can_manage(app: &App, headers: &HeaderMap) -> bool {
 }
 
 fn permitted(app: &App, id: &str) -> bool {
-    id.parse::<u64>()
-        .is_ok_and(|n| n > 0 && n.to_string() == id && app.github.allows_passkey_subject(n))
+    ((crate::commerce::email_subject(id)
+        && app.github.unrestricted_registration()
+        && app.lmm_wallet.is_none())
+        || id
+            .parse::<u64>()
+            .is_ok_and(|n| n > 0 && n.to_string() == id && app.github.allows_passkey_subject(n)))
         && !app.is_admin(id)
         && app.allowed(id)
 }
@@ -461,7 +493,7 @@ fn primary<'a>(app: &App, headers: &'a HeaderMap) -> Option<&'a str> {
         .github_session(cookie)
         .and_then(|a| a.name().strip_prefix("github-"))
         .or_else(|| passkeys::subject(app, cookie))?;
-    permitted(app, subject).then_some(subject)
+    (!crate::commerce::email_subject(subject) && permitted(app, subject)).then_some(subject)
 }
 
 #[derive(Deserialize)]
@@ -479,17 +511,32 @@ struct Confirm {
     code: String,
 }
 
-fn forms(app: &App, binding: bool, notice: &str) -> Response {
-    let (title, mode) = if binding {
-        ("验证并绑定邮箱", "bind")
-    } else {
-        ("邮箱登录", "login")
+fn forms(app: &App, purpose: Purpose, notice: &str) -> Response {
+    let (title, mode, hint) = match purpose {
+        Purpose::Bind => (
+            "验证并绑定邮箱",
+            "bind",
+            "<p>邮箱验证通过后将绑定当前账号。不会迁移或合并账号。</p><form method=post action=/account/email/remove><button>移除已绑定邮箱</button></form>",
+        ),
+        Purpose::Login => (
+            "邮箱登录",
+            "login",
+            "<p>使用已验证的邮箱登录。已有 GitHub 账号请先登录并绑定邮箱；不会自动合并账号。</p>",
+        ),
+        Purpose::Register => (
+            "邮箱注册",
+            "register",
+            "<p>验证邮箱后创建独立新账号。已有账号请使用原登录方式。注册受站点和邮箱额度限制。</p>",
+        ),
     };
-    let hint = if binding {
-        "<p>邮箱验证通过后将绑定当前账号。不会迁移或合并账号。</p><form method=post action=/account/email/remove><button>移除已绑定邮箱</button></form>"
-    } else {
-        "<p>仅能使用此前绑定并验证过的邮箱。首次设置，请先用 GitHub 或通行密钥登录，再绑定邮箱。</p>"
-    };
+    let register =
+        if purpose == Purpose::Login && app.email.as_ref().is_some_and(|s| s.allow_registration) {
+            r#" · <a href="/account/email/register">邮箱注册</a>"#
+        } else if purpose == Purpose::Register {
+            r#" · <a href="/account/email">邮箱登录</a>"#
+        } else {
+            ""
+        };
     let github = crate::manage::escape(app.github.login_path());
     let passkey = if app.passkeys.is_some() {
         r#" · <a href="/account/passkeys?login=1">通行密钥</a>"#
@@ -500,7 +547,7 @@ fn forms(app: &App, binding: bool, notice: &str) -> Response {
         title,
         &format!(
             r#"<h1>{title}</h1><p>{notice}</p>{hint}
-<p><a href="{github}">用 GitHub 登录</a>{passkey} · <a href="/account">返回账号</a></p>
+<p><a href="{github}">用 GitHub 登录</a>{passkey}{register} · <a href="/account">返回账号</a></p>
 <form action="/account/email/request" method="post"><input type=hidden name=purpose value={mode}>
 <label>邮箱<input required type=email name=email maxlength=254 autocomplete=email></label>
 <button>发送验证码</button></form>
@@ -517,7 +564,22 @@ async fn view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if app.email.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    forms(&app, primary(&app, &headers).is_some(), "")
+    let purpose = if primary(&app, &headers).is_some() {
+        Purpose::Bind
+    } else {
+        Purpose::Login
+    };
+    forms(&app, purpose, "")
+}
+
+async fn registration_view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !app.email.as_ref().is_some_and(|s| s.allow_registration) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if app.subject(&headers).is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    forms(&app, Purpose::Register, "")
 }
 
 async fn request(
@@ -533,6 +595,10 @@ async fn request(
         return StatusCode::FORBIDDEN.into_response();
     }
     let binding = form.purpose == Purpose::Bind;
+    let registration = form.purpose == Purpose::Register;
+    if registration && (!service.allow_registration || app.subject(&headers).is_some()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let primary = primary(&app, &headers);
     if binding && primary.is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -540,7 +606,7 @@ async fn request(
     let generic = || {
         forms(
             &app,
-            binding,
+            form.purpose,
             "如果邮箱符合条件，验证码将会发出。请检查收件箱。",
         )
     };
@@ -560,6 +626,15 @@ async fn request(
             }
             return Some(Target {
                 subject: id.into(),
+                generation: String::new(),
+            });
+        }
+        if registration {
+            if d.email_owner(&email).is_some() {
+                return None;
+            }
+            return Some(Target {
+                subject: format!("email-{}", random().ok()?),
                 generation: String::new(),
             });
         }
@@ -621,10 +696,14 @@ async fn confirm(
         return StatusCode::FORBIDDEN.into_response();
     }
     let binding = form.purpose == Purpose::Bind;
+    let registration = form.purpose == Purpose::Register;
+    if registration && (!service.allow_registration || app.subject(&headers).is_some()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let generic = || {
         forms(
             &app,
-            binding,
+            form.purpose,
             "无法核验验证码。请检查邮箱与验证码，或重新获取。",
         )
     };
@@ -651,21 +730,31 @@ async fn confirm(
             .complete_binding(&app.directory, &index, &code, source, primary)
             .is_ok()
         {
-            return forms(&app, true, "邮箱已验证并绑定当前账号。");
+            return forms(&app, Purpose::Bind, "邮箱已验证并绑定当前账号。");
         }
         return generic();
     }
     let candidate = service.gate.lock().ok().and_then(|mut gate| {
         gate.consume(&index, &code, &service.key, Instant::now(), source, None)
     });
-    let Some(target) = candidate.filter(|t| permitted(&app, &t.subject)) else {
+    let Some(mut target) = candidate.filter(|t| permitted(&app, &t.subject)) else {
         return generic();
     };
-    let valid = app.directory.lock().is_ok_and(|d| {
-        d.email_owner(&email) == Some((target.subject.as_str(), target.generation.as_str()))
-    });
-    if !valid {
-        return generic();
+    if registration {
+        let Ok(mut directory) = app.directory.lock() else {
+            return generic();
+        };
+        let Ok(generation) = directory.register_email(&target.subject, &email) else {
+            return generic();
+        };
+        target.generation = generation;
+    } else {
+        let valid = app.directory.lock().is_ok_and(|d| {
+            d.email_owner(&email) == Some((target.subject.as_str(), target.generation.as_str()))
+        });
+        if !valid {
+            return generic();
+        }
     }
     let Ok(cookie) = app.sessions.sign(
         KIND,
@@ -708,7 +797,7 @@ async fn remove(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     {
         return forms(
             &app,
-            true,
+            Purpose::Bind,
             "已移除邮箱绑定，原邮箱浏览器会话已失效。已签发的 OAuth 和设备令牌需另行撤销。",
         );
     }
@@ -718,6 +807,7 @@ async fn remove(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
         .route(ACCOUNT, get(view))
+        .route("/account/email/register", get(registration_view))
         .route("/account/email/request", post(request))
         .route("/account/email/confirm", post(confirm))
         .route("/account/email/remove", post(remove))
@@ -863,6 +953,7 @@ mod tests {
             from: "login@auth.example.net".into(),
             public_url: "https://relay.example.net".into(),
             trusted_proxy: None,
+            allow_registration: false,
             key: hmac::Key::new(hmac::HMAC_SHA256, b"offline fixture only"),
             gate: Mutex::default(),
             budget: None,
@@ -882,6 +973,38 @@ mod tests {
         let mut dir = crate::accounts::Directory::open(&dir_file, false)?;
         dir.register("42")?;
         Ok((path, dir_file, Mutex::new(dir)))
+    }
+
+    #[test]
+    fn registration_is_atomic_and_never_adopts_a_preexisting_identity() -> Result<()> {
+        let (path, file, directory) = fixture_directory()?;
+        let a = format!("email-{}", "a".repeat(32));
+        let b = format!("email-{}", "b".repeat(32));
+        let mut d = directory.lock().unwrap();
+        d.set_login_email("42", Some("bound@example.net".into()))?;
+        assert!(d.register_email(&a, "bound@example.net").is_err());
+        assert!(!d.accounts().contains_key(&a));
+        assert!(d.register_email("43", "new@example.net").is_err());
+        let generation = d.register_email(&a, "new@example.net")?;
+        assert_eq!(
+            d.email_owner("new@example.net"),
+            Some((a.as_str(), generation.as_str()))
+        );
+        assert!(d.register_email(&b, "new@example.net").is_err());
+        assert!(!d.accounts().contains_key(&b));
+        assert!(d.register_email(&a, "other@example.net").is_err());
+        assert_eq!(d.email_owner("bound@example.net").unwrap().0, "42");
+        assert_ne!(d.account(&a).name(), d.account("42").name());
+        assert!(!d.matches_name(&a, "github-42"));
+        drop(d);
+        drop(directory);
+        let d = crate::accounts::Directory::open(&file, true)?;
+        assert_eq!(
+            d.email_owner("new@example.net"),
+            Some((a.as_str(), generation.as_str()))
+        );
+        fs::remove_dir_all(path)?;
+        Ok(())
     }
 
     #[test]

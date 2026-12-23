@@ -324,6 +324,14 @@ impl App {
         {
             return Err("email sign-in is supported only on the standalone relay".into());
         }
+        if settings
+            .email_auth
+            .as_ref()
+            .is_some_and(|config| config.registration_enabled())
+            && (!github.unrestricted_registration() || settings.lmm_wallet.is_some())
+        {
+            return Err("email registration requires an unrestricted standalone relay without a hosted wallet".into());
+        }
         let receiver = Credentials::load(&settings.receiver_key_env)?;
         let key = token(&settings.metering_key_env)?;
         let usage_key = ring::hmac::Key::new(

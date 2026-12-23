@@ -529,7 +529,8 @@ fn issue_access_token(
 fn access_tokens_have_distinct_nonces_and_keep_their_verified_claims() {
     let receiver = auth::Credentials::new(b"nonce-regression-test-signing-key");
     let oidc_subject = format!("oidc-{}", "a".repeat(64));
-    for subject in ["42", oidc_subject.as_str()] {
+    let email_subject = format!("email-{}", "b".repeat(32));
+    for subject in ["42", oidc_subject.as_str(), email_subject.as_str()] {
         for (scope, resource) in [
             (Scope::Mcp, "https://receiver.example/mcp"),
             (Scope::Publish, "https://receiver.example/tunnel/alice"),

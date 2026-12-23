@@ -47,6 +47,10 @@ def main(binary):
             assert status == 303 and headers["Location"] == "/account/email"
             status, _, html = site.request("/account/email")
             assert status == 200 and "邮箱登录" in html and "用 GitHub 登录" in html
+            assert "邮箱注册" not in html
+            assert site.request("/account/email/register")[0] == 404
+            signup = urlencode({"email":"new@example.invalid","purpose":"register"})
+            assert site.request("/account/email/request", method="POST", body=signup, origin=site.origin)[0] == 403
             data = urlencode({"email": "unbound@example.invalid", "purpose": "login"})
             assert site.request("/account/email/request", method="POST", body=data, origin="https://wrong.invalid")[0] == 403
             status, _, html = site.request("/account/email/request", method="POST", body=data, origin=site.origin)
@@ -80,7 +84,7 @@ def complete_http(test_exe):
             assert self.path == "/send"
             assert self.headers["Authorization"] == "Bearer synthetic-email-fixture-token-test-only"
             message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            assert message["to"] == ["fixture@example.invalid"]
+            assert message["to"] in (["fixture@example.invalid"], ["signup@example.invalid"])
             assert message["strictFrom"] is True
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -114,7 +118,7 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             "import os,sys\n"
             "with open(sys.argv[1], 'a', encoding='utf-8') as config:\n"
             "    config.write('[email_auth]\\napi_key_env = \"METER_EMAIL_FIXTURE_KEY\"\\n"
-            "from_email = \"login@auth.example.invalid\"\\n')\n"
+            "from_email = \"login@auth.example.invalid\"\\nallow_registration = true\\nregistration_daily_limit = 1\\n')\n"
             "os.environ['METER_EMAIL_TEST_CONFIG'] = sys.argv[1]\n"
             f"os.environ['METER_EMAIL_TEST_LOCAL_TRANSPORT'] = {endpoint!r}\n"
             f"os.execv({str(test_exe)!r}, [{str(test_exe)!r}, '--exact',"
@@ -159,16 +163,21 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             finally:
                 connection.close()
 
-        def assert_mail_flow(purpose, cookie=None):
-            data = {"email": "fixture@example.invalid", "purpose": purpose}
+        def assert_mail_flow(purpose, cookie=None, address="fixture@example.invalid"):
+            data = {"email": address, "purpose": purpose}
             status, _, body = web("/account/email/request", data, cookie)
             assert status == 200 and "如果邮箱符合条件" in body, (status, body)
             # A repeated request must not replace the first code or cause another delivery.
             assert web("/account/email/request", data, cookie)[0] == 200
             message = delivery.get(timeout=5)
-            assert ("binds this email" if purpose == "bind" else "signs you in") in message["body"]
+            assert {"bind":"binds this email", "login":"signs you in", "register":"creates a new SSMCP account"}[purpose] in message["body"]
+            assert message["to"] == [address]
             code = re.search(r"(?m)^SSMCP verification code: ([0-9a-f]{12})$", message["body"])[1]
             data["code"] = code
+            if purpose == "register":
+                wrong = dict(data, purpose="login")
+                result = web("/account/email/confirm", wrong)
+                assert result[0] == 200 and "无法核验验证码" in result[2] and not result[1].get("Set-Cookie")
             for attempt in range(30):
                 res = web("/account/email/confirm", data, cookie)
                 if res[0] == 303 or "邮箱已验证并绑定当前账号" in res[2]:
@@ -183,6 +192,11 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             assert_mail_flow("bind", github)
             status, headers, _ = web("/account/logout", {}, github)
             assert status == 303 and "Max-Age=0" in headers["Set-Cookie"]
+            assert web("/account/email/register")[0] == 200
+            duplicate = {"email":"fixture@example.invalid","purpose":"register"}
+            assert web("/account/email/request", duplicate)[0] == 200
+            time.sleep(0.15)
+            assert delivery.empty(), "bound email must not receive registration code"
             redirect = "http://127.0.0.1:54321/callback"
             client = reg(redirect)
             if mode == "browser":
@@ -242,6 +256,48 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             assert status == 200 and "已移除邮箱绑定" in body
             status, headers, _ = web("/account/mounts", cookie=saved_email)
             assert status == 303 and headers["Location"] == "/account/email"
+            # Fresh isolated mailbox, standalone registration; do not use real email.
+            jars.clear()
+            status, _, body = web("/account/email/register")
+            assert status == 200 and "邮箱注册" in body
+            (status, headers, body), registration = assert_mail_flow("register", address="signup@example.invalid")
+            assert status == 303 and headers["Location"] == "/account"
+            cookie = headers["Set-Cookie"]
+            match = re.search(r"email-web1\.(email-[a-f0-9]{32})~", cookie)
+            assert match, "new cookie must contain separate email identity"
+            subject = match[1]
+            assert web("/account")[0] == 200
+            assert web("/account/email/register")[0] == 403
+            assert web("/account/email/remove", {})[0] == 401
+            assert web("/account/logout", {})[0] == 303
+            status, headers, body = web("/account/email/confirm", registration)
+            assert status == 200 and not headers.get("Set-Cookie")
+            assert web("/account/email/request", {"email":"third@example.invalid","purpose":"register"})[0] == 200
+            time.sleep(0.15)
+            assert delivery.empty(), "configured registration cap must block further mail"
+            (status, headers, _), _ = assert_mail_flow("login", address="signup@example.invalid")
+            assert status == 303 and subject in headers["Set-Cookie"]
+            assert web("/account")[0] == 200
+            status, _, body = web("/oauth/device/code", {
+                "client_id": client, "resource": site.origin + "/mcp",
+                "scope": "mcp", "device_name": "Email registration device",
+            })
+            assert status == 200
+            device = json.loads(body)
+            status, headers, _ = web("/oauth/device?" + urlencode({"user_code": device["user_code"]}))
+            assert status == 303 and headers["Location"] == "/oauth/device"
+            status, _, html = web("/oauth/device")
+            assert status == 200
+            flow = re.search(r'name=flow value="([^"]+)"', html)[1]
+            decision = re.search(r'name=decision value=([^>]+)>', html)[1]
+            status, _, _ = web("/oauth/device", {"flow": flow, "decision": decision})
+            assert status == 200
+            time.sleep(device["interval"] + 1)
+            status, _, body = web("/oauth/token", {
+                "grant_type":"urn:ietf:params:oauth:grant-type:device_code",
+                "device_code":device["device_code"], "client_id":client, "resource":site.origin + "/mcp",
+            })
+            assert status == 200 and json.loads(body)["access_token"].startswith("gh-oauth1." + subject + "~")
         finally:
             site.close()
 
