@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     Form, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -479,45 +479,93 @@ struct Confirm {
     code: String,
 }
 
-fn forms(app: &App, binding: bool, notice: &str) -> Response {
+#[derive(Clone, Copy)]
+enum EmailStep {
+    Request,
+    Verify,
+}
+
+#[derive(Deserialize)]
+struct EmailView {
+    verify: Option<String>,
+}
+
+fn forms(app: &App, binding: bool, step: EmailStep, address: &str, notice: &str) -> Response {
     let (title, mode) = if binding {
         ("验证并绑定邮箱", "bind")
     } else {
         ("邮箱登录", "login")
     };
     let hint = if binding {
-        "<p>邮箱验证通过后将绑定当前账号。不会迁移或合并账号。</p><form method=post action=/account/email/remove><button>移除已绑定邮箱</button></form>"
+        "验证邮箱后即可绑定当前账号，现有账户保持独立。"
     } else {
-        "<p>仅能使用此前绑定并验证过的邮箱。首次设置，请先用 GitHub 或通行密钥登录，再绑定邮箱。</p>"
+        "使用已绑定的邮箱登录。首次设置请通过 GitHub 或通行密钥登录并绑定邮箱。"
     };
     let github = crate::manage::escape(app.github.login_path());
     let passkey = if app.passkeys.is_some() {
-        r#" · <a href="/account/passkeys?login=1">通行密钥</a>"#
+        r#"<a href="/account/passkeys?login=1">通行密钥</a>"#
+    } else {
+        ""
+    };
+    // Only reflect a validated email as a quoted, escaped value. Codes are never reflected.
+    let address = normalize(address)
+        .map(|s| crate::manage::escape(&s))
+        .unwrap_or_default();
+    let address = format!(
+        r#"<label for="signin-email">邮箱</label><input id="signin-email" required type=email name=email maxlength=254 autocomplete=email inputmode=email value="{address}">"#
+    );
+    let notice = if notice.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<p class="signin-notice" role="status">{}</p>"#,
+            crate::manage::escape(notice)
+        )
+    };
+    let content = match step {
+        EmailStep::Request => format!(
+            r#"<form class="signin-form" action="/account/email/request" method="post"><input type=hidden name=purpose value={mode}>
+{address}<button class="signin-primary" type="submit">发送验证码 <span aria-hidden="true">→</span></button></form>
+<p class="signin-switch"><a href="/account/email?verify=1">已有验证码？</a></p>"#
+        ),
+        EmailStep::Verify => format!(
+            r#"<form class="signin-form" action="/account/email/confirm" method="post"><input type=hidden name=purpose value={mode}>
+{address}<label for="signin-code">验证码</label><input id="signin-code" required name=code minlength=12 maxlength=12 autocomplete=one-time-code autocapitalize=none spellcheck=false placeholder="12 位验证码">
+<button class="signin-primary" type="submit">{title} <span aria-hidden="true">→</span></button></form>
+<p class="signin-switch"><a href="/account/email">修改邮箱或重新发送验证码</a></p>"#
+        ),
+    };
+    let remove = if binding {
+        r#"<section class="signin-devices"><h2>管理邮箱绑定</h2><form method=post action=/account/email/remove><button class="signin-method" type="submit">移除已绑定邮箱</button></form></section>"#
     } else {
         ""
     };
     site::page(
         title,
         &format!(
-            r#"<h1>{title}</h1><p>{notice}</p>{hint}
-<p><a href="{github}">用 GitHub 登录</a>{passkey} · <a href="/account">返回账号</a></p>
-<form action="/account/email/request" method="post"><input type=hidden name=purpose value={mode}>
-<label>邮箱<input required type=email name=email maxlength=254 autocomplete=email></label>
-<button>发送验证码</button></form>
-<form action="/account/email/confirm" method="post"><input type=hidden name=purpose value={mode}>
-<label>邮箱<input required type=email name=email maxlength=254 autocomplete=email></label>
-<label>验证码<input required name=code minlength=12 maxlength=12 autocomplete=one-time-code></label>
-<button>{title}</button></form>"#
+            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker"><a href="/account">← 返回账户</a></p><h1>{title}</h1><p>{hint}</p></header>
+{notice}{content}
+<nav class="signin-alternatives" aria-label="其他登录方式"><a href="{github}">用 GitHub 登录</a>{passkey}</nav>
+{remove}</div>"#
         ),
     )
     .into_response()
 }
 
-async fn view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn view(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<EmailView>,
+) -> Response {
     if app.email.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    forms(&app, primary(&app, &headers).is_some(), "")
+    let step = if query.verify.as_deref() == Some("1") {
+        EmailStep::Verify
+    } else {
+        EmailStep::Request
+    };
+    forms(&app, primary(&app, &headers).is_some(), step, "", "")
 }
 
 async fn request(
@@ -541,6 +589,8 @@ async fn request(
         forms(
             &app,
             binding,
+            EmailStep::Verify,
+            &form.email,
             "如果邮箱符合条件，验证码将会发出。请检查收件箱。",
         )
     };
@@ -625,6 +675,8 @@ async fn confirm(
         forms(
             &app,
             binding,
+            EmailStep::Verify,
+            &form.email,
             "无法核验验证码。请检查邮箱与验证码，或重新获取。",
         )
     };
@@ -651,7 +703,13 @@ async fn confirm(
             .complete_binding(&app.directory, &index, &code, source, primary)
             .is_ok()
         {
-            return forms(&app, true, "邮箱已验证并绑定当前账号。");
+            return forms(
+                &app,
+                true,
+                EmailStep::Request,
+                "",
+                "邮箱已验证并绑定当前账号。",
+            );
         }
         return generic();
     }
@@ -709,6 +767,8 @@ async fn remove(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return forms(
             &app,
             true,
+            EmailStep::Request,
+            "",
             "已移除邮箱绑定，原邮箱浏览器会话已失效。已签发的 OAuth 和设备令牌需另行撤销。",
         );
     }

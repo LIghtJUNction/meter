@@ -190,3 +190,74 @@ summary { cursor: pointer; }
 }
 .documentation math { font-family: math; }
 .documentation .math-error { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+
+/* Sign-in uses one quiet column. Scope to avoid changing authenticated pages. */
+.signin {
+    --action: #282b27;
+    --action-ink: #fffdf8;
+    --field: #efede7;
+    max-width: 25rem;
+    margin-inline: auto;
+}
+@media (prefers-color-scheme: dark) {
+    .signin { --action: #e8e8df; --action-ink: #242622; --field: #25251f; }
+}
+.account main:has(> .signin) { padding-top: clamp(2.2rem, 7vw, 5.5rem); }
+.signin-heading { margin-bottom: 2rem; }
+.signin .signin-kicker {
+    margin: 0 0 .75rem;
+    font-size: .8rem;
+    letter-spacing: .035em;
+    color: var(--muted);
+}
+.signin h1 { font-family: system-ui, sans-serif; font-size: clamp(1.9rem, 7vw, 2.65rem); letter-spacing: -.05em; line-height: 1.22; }
+.signin-heading > p:last-child { margin-top: .8rem; font-size: .95rem; line-height: 1.7; }
+.signin h2 { font-family: system-ui, sans-serif; font-size: .88rem; font-weight: 650; margin: 0; }
+.signin h3 { margin: 0; font: 600 .94rem/1.4 system-ui, sans-serif; color: var(--ink); }
+.signin .signin-label { color: var(--muted); margin-bottom: .65rem; }
+.signin .signin-methods { display: grid; gap: .25rem; }
+.signin .signin-primary, .signin .signin-method {
+    box-sizing: border-box;
+    min-height: 3rem;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .8rem;
+    padding: .7rem .95rem;
+    border: 0;
+    border-radius: .7rem;
+    font: 600 .95rem/1.4 system-ui, sans-serif;
+    text-align: start;
+    text-decoration: none;
+    color: var(--ink);
+    background: transparent;
+    cursor: pointer;
+}
+.signin .signin-primary { background: var(--action); color: var(--action-ink); }
+.signin .signin-primary:hover { opacity: .88; background: var(--action); }
+.signin .signin-method:hover { background: var(--hover); }
+.signin .signin-primary:focus-visible, .signin .signin-method:focus-visible,
+.signin .signin-form input:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.signin .signin-method span:last-child { color: var(--muted); }
+.signin section { margin-top: 2rem; padding-top: 1.35rem; border-top: 1px solid var(--line); }
+.signin .signin-devices > p, .signin-device-note > p { font-size: .85rem; margin-top: .4rem; line-height: 1.65; }
+.signin .signin-devices > a { margin-top: .45rem; padding-inline: 0; }
+.signin-device-note { margin-top: .65rem; }
+.signin form.signin-form { margin: 0; display: grid; gap: .45rem; }
+.signin .signin-form label { margin: .45rem 0 0; font-size: .85rem; font-weight: 550; }
+.signin .signin-form input:not([type=hidden]) {
+    width: 100%; min-width: 0; min-height: 3rem; font-size: 1rem; padding: .7rem .85rem;
+    border: 1px solid transparent; border-radius: .7rem; background: var(--field); color: var(--ink);
+}
+.signin .signin-form input::placeholder { color: var(--muted); }
+.signin .signin-form button { margin-top: .75rem; }
+.signin .signin-notice { margin: 0 0 1rem; padding-left: .8rem; border-left: 2px solid var(--muted); font-size: .87rem; line-height: 1.6; }
+.signin .signin-switch { font-size: .86rem; text-align: center; margin: 1.05rem 0 0; }
+.signin .signin-alternatives { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem 1.2rem; font-size: .83rem; margin-top: 2rem; }
+.signin .signin-alternatives a { color: var(--muted); }
+@media (max-width: 390px) {
+    .account main:has(> .signin) { padding-inline: 1.15rem; }
+    .signin-heading { margin-bottom: 1.5rem; }
+}
