@@ -10,31 +10,50 @@ use axum::{
     routing::get,
 };
 
-use crate::{App, manage};
+use crate::{App, manage, site::Locale};
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new().route("/", get(index))
 }
 
 async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let locale = Locale::from_headers(&headers);
     let announcement = {
         let Ok(directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        manage::message("服务器公告", directory.announcement())
+        manage::message(
+            locale.pick("服务器公告", "Server notice"),
+            directory.announcement(),
+        )
     };
     let account_link = if app.subject(&headers).is_some() {
-        r#"<a href="/account">账户</a>"#.to_owned()
+        format!(
+            r#"<a href="/account">{}</a>"#,
+            locale.pick("账户", "Account")
+        )
     } else {
         format!(
-            r#"<a href="{}">登录</a>"#,
-            crate::email_auth::login_path(&app)
+            r#"<a href="{}">{}</a>"#,
+            crate::email_auth::login_path(&app),
+            locale.pick("登录", "Sign in")
         )
     };
     Html(format!(
         include_str!("home.html"),
         account_link = account_link,
         announcement = announcement,
+        lang = locale.language(),
+        title = locale.pick("SSMCP", "SSMCP | Self-hosted MCP gateway"),
+        description = locale.pick("通过一个 MCP 地址访问发布端挂载的本地服务、命令、技能和文件。", "Access authorized files, commands, skills and local MCP services from one endpoint."),
+        navigation = locale.pick("网站导航", "Site navigation"),
+        docs = locale.pick("文档", "Docs"),
+        guide_lang = locale.pick("zh", "en"),
+        guide = locale.pick("使用指南", "Guide"),
+        heading = locale.pick("把本机资源<br>挂到同一个入口", "Your devices.<br>One MCP gateway."),
+        intro = locale.pick("用 SSMCP 发布本地 MCP 服务、命令行工具、技能和文件。在 MCP 客户端连接 <code>/mcp</code>，也可以在网页上浏览挂载目录。", "Publish selected files, commands, skills and local MCP services. Connect your MCP client at <code>/mcp</code> or browse the authorized mounts."),
+        browse = locale.pick("浏览挂载资源", "Browse mounts"),
+        quickstart = locale.pick("快速入门", "Quickstart"),
     ))
     .into_response()
 }

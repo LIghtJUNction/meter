@@ -47,10 +47,25 @@ def main(binary):
             assert status == 303 and headers["Location"] == "/account/email"
             status, _, html = site.request("/account/email")
             assert status == 200 and "邮箱登录" in html and "用 GitHub 登录" in html
+            assert '/oauth/device' in html and '/account/passkeys?login=1' in html
+            assert 'action="/account/email/request"' in html and 'action="/account/email/confirm"' in html
+            assert 'name="purpose" value="login"' in html and 'name="code"' in html
+            for path, expected in (("/", "Your devices."), ("/account", "Browser sign-in"),
+                                   ("/account/email", "Email sign-in"), ("/oauth/device", "Device code"),
+                                   ("/account/passkeys?login=1", "Use passkey")):
+                conn = http.client.HTTPConnection("127.0.0.1", site.port, timeout=10)
+                try:
+                    conn.request("GET", path, headers={"Host":urlsplit(site.origin).netloc, "Accept-Language":"en-US,en;q=0.9,zh;q=0.5"})
+                    res = conn.getresponse()
+                    localized = res.read().decode()
+                    assert res.status == 200 and 'lang="en"' in localized and expected in localized, (path, res.status)
+                finally:
+                    conn.close()
             data = urlencode({"email": "unbound@example.invalid", "purpose": "login"})
             assert site.request("/account/email/request", method="POST", body=data, origin="https://wrong.invalid")[0] == 403
             status, _, html = site.request("/account/email/request", method="POST", body=data, origin=site.origin)
             assert status == 200 and "如果邮箱符合条件" in html
+            assert html.count('value="unbound@example.invalid"') == 2
             data = urlencode({"email": "unbound@example.invalid", "purpose": "login", "code": "012345abcdef"})
             status, headers, html = site.request("/account/email/confirm", method="POST", body=data, origin=site.origin)
             assert status == 200 and "无法核验验证码" in html and "Set-Cookie" not in headers

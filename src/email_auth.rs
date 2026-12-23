@@ -479,45 +479,73 @@ struct Confirm {
     code: String,
 }
 
-fn forms(app: &App, binding: bool, notice: &str) -> Response {
-    let (title, mode) = if binding {
-        ("验证并绑定邮箱", "bind")
+fn forms(app: &App, binding: bool, locale: site::Locale, notice: &str, email: &str) -> Response {
+    let (title, mode, hint) = if binding {
+        (locale.pick("验证并绑定邮箱", "Verify and link email"), "bind", locale.pick("邮箱验证通过后将绑定当前账号。不会迁移或合并账号。", "Verification links this email to your current account. Accounts are never migrated or merged."))
     } else {
-        ("邮箱登录", "login")
+        (locale.pick("邮箱登录", "Email sign-in"), "login", locale.pick("仅能使用此前绑定并验证过的邮箱。首次设置，请先用 GitHub 或通行密钥登录，再绑定邮箱。", "Use an email that is already linked and verified. First sign in with GitHub or an existing passkey to link an email."))
     };
-    let hint = if binding {
-        "<p>邮箱验证通过后将绑定当前账号。不会迁移或合并账号。</p><form method=post action=/account/email/remove><button>移除已绑定邮箱</button></form>"
-    } else {
-        "<p>仅能使用此前绑定并验证过的邮箱。首次设置，请先用 GitHub 或通行密钥登录，再绑定邮箱。</p>"
-    };
+    let email = normalize(email).map_or_else(String::new, |email| crate::manage::escape(&email));
     let github = crate::manage::escape(app.github.login_path());
     let passkey = if app.passkeys.is_some() {
-        r#" · <a href="/account/passkeys?login=1">通行密钥</a>"#
+        format!(
+            r#"<a href="/account/passkeys?login=1">{}</a>"#,
+            locale.pick("通行密钥", "Passkey")
+        )
     } else {
-        ""
+        String::new()
     };
-    site::page(
-        title,
-        &format!(
-            r#"<h1>{title}</h1><p>{notice}</p>{hint}
-<p><a href="{github}">用 GitHub 登录</a>{passkey} · <a href="/account">返回账号</a></p>
-<form action="/account/email/request" method="post"><input type=hidden name=purpose value={mode}>
-<label>邮箱<input required type=email name=email maxlength=254 autocomplete=email></label>
-<button>发送验证码</button></form>
-<form action="/account/email/confirm" method="post"><input type=hidden name=purpose value={mode}>
-<label>邮箱<input required type=email name=email maxlength=254 autocomplete=email></label>
-<label>验证码<input required name=code minlength=12 maxlength=12 autocomplete=one-time-code></label>
-<button>{title}</button></form>"#
-        ),
-    )
-    .into_response()
+    let remove = if binding {
+        format!(
+            r#"<details class="secondary-action"><summary>{}</summary><form method="post" action="/account/email/remove"><button>{}</button></form></details>"#,
+            locale.pick("管理已绑定邮箱", "Manage linked email"),
+            locale.pick("移除已绑定邮箱", "Remove linked email")
+        )
+    } else {
+        String::new()
+    };
+    let notice = if notice.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<p class="form-notice" role="status">{notice}</p>"#)
+    };
+    site::localized_page(locale, title, &format!(
+        r#"<p class="eyebrow">SSMCP / EMAIL</p><h1>{title}</h1><p class="intro">{hint}</p>{notice}
+        <nav class="alternate-methods" aria-label="{alternate}"><a href="{github}">{github_text}</a>{passkey}<a href="/oauth/device">{device}</a><a href="/account">{other}</a></nav>
+        <div class="email-flow">
+        <form action="/account/email/request" method="post"><input type="hidden" name="purpose" value="{mode}">
+        <h2><span class="step" aria-hidden="true">01</span> {send_heading}</h2>
+        <label for="email-request">{email_label}</label><input id="email-request" required type="email" name="email" maxlength="254" autocomplete="email" value="{email}">
+        <button>{send}</button></form>
+        <form action="/account/email/confirm" method="post"><input type="hidden" name="purpose" value="{mode}">
+        <h2><span class="step" aria-hidden="true">02</span> {verify_heading}</h2>
+        <label for="email-confirm">{email_label}</label><input id="email-confirm" required type="email" name="email" maxlength="254" autocomplete="email" value="{email}">
+        <label for="email-code">{code_label}</label><input id="email-code" required name="code" minlength="12" maxlength="12" autocomplete="one-time-code" spellcheck="false">
+        <button class="primary">{title}</button></form></div>{remove}
+"#,
+        send_heading=locale.pick("获取验证码", "Request a code"),
+        verify_heading=locale.pick("输入收到的验证码", "Enter the code"),
+        email_label=locale.pick("邮箱", "Email address"),
+        code_label=locale.pick("验证码", "Verification code"),
+        send=locale.pick("发送验证码", "Send code"),
+        alternate=locale.pick("其他登录方式", "Other sign-in methods"),
+        github_text=locale.pick("用 GitHub 登录", "GitHub"),
+        device=locale.pick("设备码审批", "Device code"),
+        other=locale.pick("返回账号 / 手机 App 审批说明", "Account / mobile app approval"),
+    )).into_response()
 }
 
 async fn view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if app.email.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    forms(&app, primary(&app, &headers).is_some(), "")
+    forms(
+        &app,
+        primary(&app, &headers).is_some(),
+        site::Locale::from_headers(&headers),
+        "",
+        "",
+    )
 }
 
 async fn request(
@@ -541,7 +569,12 @@ async fn request(
         forms(
             &app,
             binding,
-            "如果邮箱符合条件，验证码将会发出。请检查收件箱。",
+            site::Locale::from_headers(&headers),
+            site::Locale::from_headers(&headers).pick(
+                "如果邮箱符合条件，验证码将会发出。请检查收件箱。",
+                "If the email is eligible, a code will be sent. Check your inbox.",
+            ),
+            &form.email,
         )
     };
     let Some(email) = normalize(&form.email) else {
@@ -625,7 +658,12 @@ async fn confirm(
         forms(
             &app,
             binding,
-            "无法核验验证码。请检查邮箱与验证码，或重新获取。",
+            site::Locale::from_headers(&headers),
+            site::Locale::from_headers(&headers).pick(
+                "无法核验验证码。请检查邮箱与验证码，或重新获取。",
+                "Could not verify the code. Check the email and code, or request a new one.",
+            ),
+            &form.email,
         )
     };
     let primary = primary(&app, &headers);
@@ -651,7 +689,16 @@ async fn confirm(
             .complete_binding(&app.directory, &index, &code, source, primary)
             .is_ok()
         {
-            return forms(&app, true, "邮箱已验证并绑定当前账号。");
+            return forms(
+                &app,
+                true,
+                site::Locale::from_headers(&headers),
+                site::Locale::from_headers(&headers).pick(
+                    "邮箱已验证并绑定当前账号。",
+                    "Email verified and linked to your account.",
+                ),
+                &form.email,
+            );
         }
         return generic();
     }
@@ -709,7 +756,9 @@ async fn remove(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return forms(
             &app,
             true,
-            "已移除邮箱绑定，原邮箱浏览器会话已失效。已签发的 OAuth 和设备令牌需另行撤销。",
+            site::Locale::from_headers(&headers),
+            site::Locale::from_headers(&headers).pick("已移除邮箱绑定，原邮箱浏览器会话已失效。已签发的 OAuth 和设备令牌需另行撤销。", "Email link removed; email browser sessions are invalid. Revoke previously issued OAuth and device tokens separately."),
+            "",
         );
     }
     StatusCode::SERVICE_UNAVAILABLE.into_response()

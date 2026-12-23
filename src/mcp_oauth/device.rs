@@ -183,17 +183,61 @@ fn page(prefix: &str, title: &str, body: &str) -> Response {
     crate::site::document(title, layout, body).into_response()
 }
 
-fn entry(prefix: &str, error: bool) -> Response {
+fn device_locale(prefix: &str, headers: &HeaderMap) -> crate::site::Locale {
+    if prefix == "/ssmcp/oauth" {
+        crate::site::Locale::Zh
+    } else {
+        crate::site::Locale::from_headers(headers)
+    }
+}
+
+fn localized_page(prefix: &str, locale: crate::site::Locale, title: &str, body: &str) -> Response {
+    if prefix == "/ssmcp/oauth" {
+        page(prefix, title, body)
+    } else {
+        crate::site::localized_page(locale, title, body).into_response()
+    }
+}
+
+fn entry(prefix: &str, error: bool, locale: crate::site::Locale) -> Response {
+    if prefix == "/ssmcp/oauth" {
+        let message = if error {
+            "<p role=alert>设备码无效或已过期，请核对新设备显示的短码。</p>"
+        } else {
+            ""
+        };
+        let mut response = page(
+            prefix,
+            "设备码登录",
+            &format!(
+                "<h1>设备码登录</h1>{message}<p>输入新设备上显示的短码。</p><form method=get action={prefix}/device><label>设备码 <input name=user_code required maxlength=9 autocomplete=off placeholder=ABCD-EFGH></label><button>继续</button></form>"
+            ),
+        );
+        if error {
+            *response.status_mut() = StatusCode::BAD_REQUEST;
+        }
+        return response;
+    }
     let message = if error {
-        "<p role=alert>设备码无效或已过期，请核对新设备显示的短码。</p>"
+        locale.pick("<p class=form-notice role=alert>设备码无效或已过期，请核对新设备显示的短码。</p>", "<p class=form-notice role=alert>The device code is invalid or expired. Check the code on the new device.</p>")
     } else {
         ""
     };
-    let mut response = page(
+    let title = locale.pick("设备码登录", "Device code");
+    let mut response = localized_page(
         prefix,
-        "设备码登录",
+        locale,
+        title,
         &format!(
-            "<h1>设备码登录</h1>{message}<p>输入新设备上显示的短码。</p><form method=get action={prefix}/device><label>设备码 <input name=user_code required maxlength=9 autocomplete=off placeholder=ABCD-EFGH></label><button>继续</button></form>"
+            r#"<p class="eyebrow">SSMCP / DEVICE</p><h1>{title}</h1>{message}<p class="intro">{hint}</p>
+        <form method="get" action="{prefix}/device" class="device-entry"><label for="device-code">{label}</label><input id="device-code" name="user_code" required maxlength="9" autocomplete="off" placeholder="ABCD-EFGH" spellcheck="false"><button class="primary">{continue_label}</button></form><p><a class="text-link" href="/account">{back}</a></p>"#,
+            hint = locale.pick(
+                "输入新设备上显示的短码。",
+                "Enter the short code displayed on the new device."
+            ),
+            label = locale.pick("设备码", "Device code"),
+            continue_label = locale.pick("继续", "Continue"),
+            back = locale.pick("返回账户", "Back to account"),
         ),
     );
     if error {
@@ -533,7 +577,7 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
                 .map(|(key, request)| (key.clone(), request.expires))
         });
         let Some((device, expires)) = found else {
-            return entry(prefix, true);
+            return entry(prefix, true, device_locale(prefix, &headers));
         };
         let Ok(key) = nonce() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -573,17 +617,17 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         return response;
     }
     let Some(key) = browser_key(&app.protocol, &headers, origin, prefix) else {
-        return entry(prefix, false);
+        return entry(prefix, false, device_locale(prefix, &headers));
     };
     let subject = app.subject(&headers);
     let Ok(mut devices) = app.protocol.devices.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let Some(browser) = devices.browsers.get(&key) else {
-        return entry(prefix, true);
+        return entry(prefix, true, device_locale(prefix, &headers));
     };
     let Some(request) = devices.requests.get(&browser.device) else {
-        return entry(prefix, true);
+        return entry(prefix, true, device_locale(prefix, &headers));
     };
     let Some(subject) = subject else {
         if prefix == "/ssmcp/oauth" {
@@ -655,19 +699,59 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
     } else {
         ("发布此设备配置的资源", "approve", "确认登录")
     };
-    let response = page(
-        prefix,
-        "确认设备登录",
-        &format!(
-            "<h1>确认设备登录</h1><p>请核对新设备显示的短码，再确认登录。</p><p><strong>{}</strong></p><dl><dt>当前账号</dt><dd>{}</dd><dt>申请设备</dt><dd>{}</dd><dt>应用</dt><dd>{}</dd><dt>连接地址</dt><dd><code>{}</code></dd><dt>权限</dt><dd>{capability}</dd></dl><form method=post action={prefix}/device><input type=hidden name=flow value=\"{}\"><button name=decision value={approval}>{label}</button><button name=decision value=deny>拒绝</button></form>",
-            display_code(&request.user_code),
-            escape(&account_name),
-            escape(&request.device_name),
-            escape(&request.client_name),
-            escape(&request.resource),
-            escape(&key)
-        ),
-    );
+    let response = if prefix == "/ssmcp/oauth" {
+        page(
+            prefix,
+            "确认设备登录",
+            &format!(
+                "<h1>确认设备登录</h1><p>请核对新设备显示的短码，再确认登录。</p><p><strong>{}</strong></p><dl><dt>当前账号</dt><dd>{}</dd><dt>申请设备</dt><dd>{}</dd><dt>应用</dt><dd>{}</dd><dt>连接地址</dt><dd><code>{}</code></dd><dt>权限</dt><dd>{capability}</dd></dl><form method=post action={prefix}/device><input type=hidden name=flow value=\"{}\"><button name=decision value={approval}>{label}</button><button name=decision value=deny>拒绝</button></form>",
+                display_code(&request.user_code),
+                escape(&account_name),
+                escape(&request.device_name),
+                escape(&request.client_name),
+                escape(&request.resource),
+                escape(&key)
+            ),
+        )
+    } else {
+        let locale = device_locale(prefix, &headers);
+        let title = locale.pick("确认设备登录", "Confirm device access");
+        let label = match approval {
+            "terminal" => locale.pick(label, "Allow terminal publishing"),
+            "access" => locale.pick(label, "Allow resource access"),
+            _ => locale.pick(label, "Confirm"),
+        };
+        let capability = match approval {
+            "terminal" => locale.pick(capability, "Publish the selected terminal, accessible only to this account."),
+            "access" => locale.pick(capability, "Access relay resources permitted for this account; does not authorize publishing or account management."),
+            _ => locale.pick(capability, "Publish the resources configured on this device."),
+        };
+        localized_page(
+            prefix,
+            locale,
+            title,
+            &format!(
+                r#"<p class="eyebrow">SSMCP / DEVICE</p><h1>{title}</h1><p class="intro">{hint}</p><p class="device-code">{code}</p><dl class="device-details"><dt>{account}</dt><dd>{account_name}</dd><dt>{device}</dt><dd>{device_name}</dd><dt>{application}</dt><dd>{client}</dd><dt>{address}</dt><dd><code>{resource}</code></dd><dt>{permission}</dt><dd>{capability}</dd></dl>
+<form method="post" action="{prefix}/device" class="device-decisions"><input type=hidden name=flow value="{flow}"><button class="primary" name=decision value={approval}>{label}</button><button name=decision value=deny>{deny}</button></form>"#,
+                hint = locale.pick(
+                    "请核对新设备显示的短码，再确认登录。",
+                    "Check the short code displayed by the new device before approving."
+                ),
+                code = display_code(&request.user_code),
+                account = locale.pick("当前账号", "Current account"),
+                account_name = escape(&account_name),
+                device = locale.pick("申请设备", "Device"),
+                device_name = escape(&request.device_name),
+                application = locale.pick("应用", "App"),
+                client = escape(&request.client_name),
+                address = locale.pick("连接地址", "Connection"),
+                resource = escape(&request.resource),
+                permission = locale.pick("权限", "Permission"),
+                flow = escape(&key),
+                deny = locale.pick("拒绝", "Deny"),
+            ),
+        )
+    };
     if access || terminal {
         devices
             .browsers
@@ -788,12 +872,18 @@ pub(super) async fn approve(
     devices
         .browsers
         .retain(|_, browser| browser.device != device_key);
+    let locale = device_locale(prefix, &headers);
     let body = if approved {
-        "<h1>已确认登录</h1><p>新设备将自动继续连接，可以关闭此页。</p>"
+        locale.pick("<h1>已确认登录</h1><p>新设备将自动继续连接，可以关闭此页。</p>", "<h1>Device approved</h1><p>The new device will continue connecting. You can close this page.</p>")
     } else {
-        "<h1>已拒绝登录</h1><p>此设备码已失效，可以关闭此页。</p>"
+        locale.pick("<h1>已拒绝登录</h1><p>此设备码已失效，可以关闭此页。</p>", "<h1>Device denied</h1><p>This device code is no longer valid. You can close this page.</p>")
     };
-    let mut response = page(prefix, "设备登录", body);
+    let mut response = localized_page(
+        prefix,
+        locale,
+        locale.pick("设备登录", "Device access"),
+        body,
+    );
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie("", 0));

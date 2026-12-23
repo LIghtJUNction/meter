@@ -190,3 +190,238 @@ summary { cursor: pointer; }
 }
 .documentation math { font-family: math; }
 .documentation .math-error { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Standalone SSMCP portal. Hosted LMM layouts keep the existing stylesheet rules. */
+.standalone {
+    --page: #faf8f2;
+    --ink: #292722;
+    --text: #454139;
+    --muted: #675f54;
+    --line: #ded7cc;
+    --code: #f1ece3;
+    --hover: #eee9df;
+    --accent: #9a432b;
+    --accent-ink: #fffaf3;
+    --serif: "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", serif;
+    --gutter: clamp(1.1rem, 4.2vw, 3rem);
+    font: 1rem/1.7 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+    .standalone {
+        --page: #1e1d19;
+        --ink: #f2eee4;
+        --text: #ded8ca;
+        --muted: #b9b0a3;
+        --line: #48443a;
+        --code: #292720;
+        --hover: #302d25;
+        --accent: #efab8c;
+        --accent-ink: #271d16;
+    }
+}
+.standalone .masthead {
+    max-width: 66rem;
+    padding-top: clamp(1.15rem, 3.5vw, 2.2rem);
+    gap: .5rem 1.5rem;
+    align-items: center;
+}
+.standalone .wordmark {
+    font: 700 clamp(1.2rem, 2vw, 1.45rem)/1.4 var(--serif);
+    letter-spacing: -.055em;
+}
+.standalone .wordmark::after {
+    content: ".";
+    color: var(--accent);
+}
+.standalone .masthead nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    padding-block: 0;
+    font-size: .875rem;
+}
+.standalone main {
+    max-width: 45rem;
+    padding-top: clamp(2.2rem, 7vw, 5.5rem);
+    padding-bottom: clamp(4rem, 8vw, 7rem);
+}
+.standalone.home-page main { max-width: 52rem; padding-top: clamp(3rem, 8vw, 6rem); }
+.standalone h1 {
+    color: var(--ink);
+    font-size: clamp(2.15rem, 5vw, 3.45rem);
+    font-weight: 650;
+    line-height: 1.24;
+    letter-spacing: -.045em;
+    text-wrap: pretty;
+}
+.standalone.home-page h1 { font-size: clamp(2.6rem, 7vw, 4.6rem); }
+.standalone h2 {
+    font-size: clamp(1.2rem, 3vw, 1.45rem);
+    font-weight: 650;
+    line-height: 1.4;
+}
+.standalone .eyebrow {
+    margin: 0 0 .85rem;
+    color: var(--accent);
+    font: 600 .7rem/1.5 var(--mono);
+    letter-spacing: .13em;
+}
+.standalone .intro {
+    font-size: clamp(.98rem, 1.5vw, 1.12rem);
+    margin-top: 1rem;
+    color: var(--text);
+    max-width: 38rem;
+    line-height: 1.8;
+}
+.standalone main section {
+    margin-top: clamp(2rem, 5vw, 3.8rem);
+    padding-top: 0;
+    border-top: 0;
+}
+.standalone main section[aria-labelledby="install-title"] { padding-top: 1.35rem; border-top: 1px solid var(--line); }
+.standalone .hero-actions, .standalone .account-primary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .6rem 1.3rem;
+    margin-top: 1.55rem;
+}
+.standalone .primary, .standalone a.button.primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    border: 0;
+    border-radius: .25rem;
+    font-weight: 650;
+    padding: .65rem 1rem;
+    min-height: 2.75rem;
+    box-sizing: border-box;
+}
+.standalone .primary:hover { opacity: .9; }
+.standalone .text-link { color: var(--accent); text-decoration: underline; text-underline-offset: .25em; }
+.standalone a:focus-visible, .standalone button:focus-visible, .standalone input:focus-visible, .standalone summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 4px;
+}
+.standalone pre {
+    background: var(--code);
+    border: 0;
+    border-radius: .2rem;
+    padding: .85rem 1rem;
+    margin: .5rem 0 1rem;
+    font-size: .84rem;
+}
+.standalone .login-methods { margin-top: clamp(1.6rem, 5vw, 2.8rem); }
+.standalone .method-list {
+    list-style: none;
+    margin: .55rem 0 0;
+    padding: 0;
+}
+.standalone .method-list li + li { border-top: 1px solid var(--line); }
+.standalone .method-link, .standalone .method-description {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: .8rem 0;
+    text-decoration: none;
+    color: var(--ink);
+    min-height: 3.25rem;
+    box-sizing: border-box;
+}
+.standalone .method-description { display: block; }
+.standalone .method-link:hover { color: var(--accent); }
+.standalone .method-link strong, .standalone .method-description strong { font-weight: 650; }
+.standalone .method-link small, .standalone .method-description p {
+    display: block;
+    color: var(--muted);
+    font-size: .9rem;
+    line-height: 1.55;
+    margin-top: .2rem;
+}
+.standalone .method-link > span:last-child { color: var(--accent); font-size: 1.15rem; flex-shrink: 0; }
+.standalone .email-flow {
+    display: grid;
+    grid-template-columns: minmax(0,1fr) minmax(0,1fr);
+    gap: clamp(1.1rem, 4vw, 2.5rem);
+    margin-top: 1.8rem;
+}
+.standalone .email-flow > form { margin: 0; min-width: 0; }
+.standalone .email-flow h2 { margin: 0 0 .8rem; }
+.standalone .step {
+    color: var(--accent);
+    font: 600 .72rem/1 var(--mono);
+    margin-inline-end: .35rem;
+}
+.standalone .email-flow input {
+    display: block;
+    width: 100%;
+    min-height: 2.75rem;
+    margin-bottom: .9rem;
+    font-size: 1rem;
+}
+.standalone.account input:not([type=checkbox], [type=hidden]),
+.standalone.account textarea {
+    border: 0;
+    border-bottom: 1px solid var(--muted);
+    border-radius: .14rem .14rem 0 0;
+    background: var(--code);
+    color: var(--ink);
+    padding: .52rem .68rem;
+}
+.standalone.account input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.standalone.account button:not(.primary),
+.standalone a.button:not(.primary) {
+    border: 0;
+    color: var(--ink);
+    background: var(--code);
+    border-radius: .25rem;
+    padding: .58rem .85rem;
+    min-height: 2.75rem;
+    box-sizing: border-box;
+}
+.standalone.account button:not(.primary):hover,
+.standalone a.button:not(.primary):hover { background: var(--hover); }
+.standalone.account button:disabled { opacity: .65; cursor: not-allowed; }
+.standalone .form-notice { color: var(--ink); border-inline-start: 2px solid var(--accent); padding-inline-start: .75rem; margin: 1.3rem 0; }
+.standalone .alternate-methods {
+    display: flex; flex-wrap: wrap; gap: .65rem 1.25rem;
+    color: var(--muted);
+    font-size: .9rem;
+    margin-top: 2.2rem;
+}
+.standalone .alternate-methods a { padding-block: .25rem; }
+.standalone .secondary-action { margin-top: 2rem; color: var(--muted); }
+.standalone .usage-value { font: 650 clamp(1.5rem, 4vw, 2.35rem)/1.3 var(--serif); color: var(--ink); overflow-wrap: anywhere; }
+.standalone .muted { font-size: .86rem; color: var(--muted); }
+.standalone .account-footer { margin-top: 2.7rem; gap: .8rem 1.4rem; align-items: baseline; }
+.standalone .account-footer details, .standalone .account-footer form { margin: 0; }
+.standalone .account-footer > form button { background: transparent; min-height: 2.75rem; }
+.standalone .account-footer > details { min-width: min(100%, 14rem); flex: 1; }
+.standalone .account-footer > details nav { margin-top: .45rem; }
+.standalone .table-scroll { max-width: 100%; }
+.standalone.mounts main { max-width: 66rem; }
+.standalone.mounts h1 { margin-bottom: 1rem; }
+.standalone.mounts .toolbar { border-bottom-color: var(--line); padding-bottom: .65rem; }
+.standalone .documentation article h1 { font-size: clamp(1.9rem, 4vw, 3rem); }
+.standalone .documentation article h2 { margin-top: 2rem; }
+html[lang="en"] .copy-zh, html[lang^="zh"] .copy-en { display: none; }
+@media (max-width: 42rem) {
+    .standalone .masthead { align-items: flex-start; }
+    .standalone .masthead nav { gap: 0 .95rem; }
+    .standalone .masthead nav a { font-size: .8rem; }
+    .standalone .email-flow { grid-template-columns: minmax(0,1fr); }
+    .standalone .email-flow > form + form { padding-top: 1rem; border-top: 1px solid var(--line); }
+    .standalone .method-link { min-height: 3.25rem; }
+    .standalone .hero-actions, .standalone .account-primary { gap: .7rem 1.25rem; }
+    .standalone .alternate-methods a { min-height: 2.75rem; display: inline-flex; align-items: center; }
+}
+
+.standalone .device-entry { margin-top: 1.6rem; display: flex; flex-wrap: wrap; align-items: center; gap: .65rem; }
+.standalone .device-entry label { flex: 1 0 100%; margin: 0; }
+.standalone .device-entry input { font: 1.1rem var(--mono); min-height: 2.75rem; width: 12rem; }
+.standalone .device-code { font: 650 clamp(1.65rem, 5vw, 3rem)/1.4 var(--mono); letter-spacing: .08em; color: var(--accent); margin: 1.5rem 0; }
+.standalone .device-details { display: grid; grid-template-columns: minmax(5rem, 9rem) minmax(0, 1fr); gap: .65rem 1.4rem; margin-block: 1.5rem; }
+.standalone .device-details dt { color: var(--muted); font-size: .88rem; }
+.standalone .device-details dd { margin: 0; overflow-wrap: anywhere; }
+.standalone .device-decisions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.75rem; }
+.standalone .intro + .alternate-methods, .standalone .form-notice + .alternate-methods { margin-top: .8rem; }

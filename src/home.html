@@ -1,26 +1,28 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="{lang}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="通过一个 MCP 地址访问发布端挂载的本地服务、命令、技能和文件。">
-  <title>SSMCP</title>
+  <meta name="description" content="{description}">
+  <title>{title}</title>
   <link rel="stylesheet" href="/site.css">
 </head>
-<body>
+<body class="standalone home-page">
   <header class="masthead">
     <a class="wordmark" href="/" aria-current="page">SSMCP</a>
-    <nav aria-label="网站导航">
-      <a href="/docs">文档</a>
-      <a href="/guide/zh">使用指南</a>
+    <nav aria-label="{navigation}">
+      <a href="/docs">{docs}</a>
+      <a href="/guide/{guide_lang}">{guide}</a>
       <a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a>
       {account_link}
     </nav>
   </header>
   <main>
     <article aria-labelledby="home-title">
-      <h1 id="home-title">把本机资源<br>挂到同一个入口</h1>
-      <p class="intro">用 SSMCP 发布本地 MCP 服务、命令行工具、技能和文件。在 MCP 客户端连接 <code>/mcp</code>，也可以在网页上<a href="/account/mounts">浏览挂载目录</a>。</p>
+      <p class="eyebrow">OPEN SOURCE / MCP</p>
+      <h1 id="home-title">{heading}</h1>
+      <p class="intro">{intro}</p>
+      <div class="hero-actions"><a class="button primary" href="/account/mounts">{browse}</a><a class="text-link" href="/guide/{guide_lang}">{quickstart} →</a></div>
       {announcement}
     </article>
   </main>

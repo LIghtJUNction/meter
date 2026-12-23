@@ -503,7 +503,8 @@ fn page(locale: &str, base: &str, title: &str, body: &str) -> Response {
     } else {
         site::Layout::Account
     };
-    let mut response = site::document(
+    let mut response = site::localized_document(
+        site::Locale::from_tag(locale),
         title,
         layout,
         &format!(
@@ -648,12 +649,22 @@ fn denied(app: &App, locale: &str, base: &str, status: StatusCode) -> Response {
     response
 }
 
-async fn start(State(app): State<Arc<App>>, uri: Uri) -> Response {
+async fn start(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
     let base = base(&uri);
     let Some(repo) = &app.docs else {
         return unavailable(base);
     };
-    Redirect::to(&format!("{base}/{}", repo.config.default_locale)).into_response()
+    let locale = if base == "/docs" && headers.contains_key(header::ACCEPT_LANGUAGE) {
+        let preferred = site::Locale::from_headers(&headers);
+        repo.config
+            .locales
+            .iter()
+            .find(|candidate| candidate.starts_with(preferred.pick("zh", "en")))
+            .unwrap_or(&repo.config.default_locale)
+    } else {
+        &repo.config.default_locale
+    };
+    Redirect::to(&format!("{base}/{locale}")).into_response()
 }
 
 async fn index(
