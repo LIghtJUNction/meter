@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     Form, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -511,56 +511,112 @@ struct Confirm {
     code: String,
 }
 
-fn forms(app: &App, purpose: Purpose, notice: &str) -> Response {
-    let (title, mode, hint) = match purpose {
+#[derive(Clone, Copy)]
+enum EmailStep {
+    Request,
+    Verify,
+}
+
+#[derive(Deserialize)]
+struct EmailView {
+    verify: Option<String>,
+}
+
+impl EmailView {
+    fn step(&self) -> EmailStep {
+        if self.verify.as_deref() == Some("1") {
+            EmailStep::Verify
+        } else {
+            EmailStep::Request
+        }
+    }
+}
+
+fn forms(app: &App, purpose: Purpose, step: EmailStep, address: &str, notice: &str) -> Response {
+    let (title, mode, hint, base_path) = match purpose {
         Purpose::Bind => (
             "验证并绑定邮箱",
             "bind",
-            "<p>邮箱验证通过后将绑定当前账号。不会迁移或合并账号。</p><form method=post action=/account/email/remove><button>移除已绑定邮箱</button></form>",
+            "验证邮箱后即可绑定当前账号，现有账户保持独立。",
+            "/account/email",
         ),
         Purpose::Login => (
             "邮箱登录",
             "login",
-            "<p>使用已验证的邮箱登录。已有 GitHub 账号请先登录并绑定邮箱；不会自动合并账号。</p>",
+            "使用已验证的邮箱登录。首次设置请通过 GitHub 或通行密钥登录并绑定邮箱；已有账号保持独立。",
+            "/account/email",
         ),
         Purpose::Register => (
             "邮箱注册",
             "register",
-            "<p>验证邮箱后创建独立新账号。已有账号请使用原登录方式。注册受站点和邮箱额度限制。</p>",
+            "验证邮箱后创建独立新账号。已有账号请使用原登录方式。注册受站点和邮箱额度限制。",
+            "/account/email/register",
         ),
     };
     let register =
         if purpose == Purpose::Login && app.email.as_ref().is_some_and(|s| s.allow_registration) {
-            r#" · <a href="/account/email/register">邮箱注册</a>"#
+            r#"<a href="/account/email/register">邮箱注册</a>"#
         } else if purpose == Purpose::Register {
-            r#" · <a href="/account/email">邮箱登录</a>"#
+            r#"<a href="/account/email">邮箱登录</a>"#
         } else {
             ""
         };
     let github = crate::manage::escape(app.github.login_path());
     let passkey = if app.passkeys.is_some() {
-        r#" · <a href="/account/passkeys?login=1">通行密钥</a>"#
+        r#"<a href="/account/passkeys?login=1">通行密钥</a>"#
+    } else {
+        ""
+    };
+    // Only reflect a validated email as a quoted, escaped value. Codes are never reflected.
+    let address = normalize(address)
+        .map(|s| crate::manage::escape(&s))
+        .unwrap_or_default();
+    let address = format!(
+        r#"<label for="signin-email">邮箱</label><input id="signin-email" required type=email name=email maxlength=254 autocomplete=email inputmode=email value="{address}">"#
+    );
+    let notice = if notice.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<p class="signin-notice" role="status">{}</p>"#,
+            crate::manage::escape(notice)
+        )
+    };
+    let content = match step {
+        EmailStep::Request => format!(
+            r#"<form class="signin-form" action="/account/email/request" method="post"><input type=hidden name=purpose value={mode}>
+{address}<button class="signin-primary" type="submit">发送验证码 <span aria-hidden="true">→</span></button></form>
+<p class="signin-switch"><a href="{base_path}?verify=1">已有验证码？</a></p>"#
+        ),
+        EmailStep::Verify => format!(
+            r#"<form class="signin-form" action="/account/email/confirm" method="post"><input type=hidden name=purpose value={mode}>
+{address}<label for="signin-code">验证码</label><input id="signin-code" required name=code minlength=12 maxlength=12 autocomplete=one-time-code autocapitalize=none spellcheck=false placeholder="12 位验证码">
+<button class="signin-primary" type="submit">{title} <span aria-hidden="true">→</span></button></form>
+<p class="signin-switch"><a href="{base_path}">修改邮箱或重新发送验证码</a></p>"#
+        ),
+    };
+    let remove = if purpose == Purpose::Bind {
+        r#"<section class="signin-devices"><h2>管理邮箱绑定</h2><form method=post action=/account/email/remove><button class="signin-method" type="submit">移除已绑定邮箱</button></form></section>"#
     } else {
         ""
     };
     site::page(
         title,
         &format!(
-            r#"<h1>{title}</h1><p>{notice}</p>{hint}
-<p><a href="{github}">用 GitHub 登录</a>{passkey}{register} · <a href="/account">返回账号</a></p>
-<form action="/account/email/request" method="post"><input type=hidden name=purpose value={mode}>
-<label>邮箱<input required type=email name=email maxlength=254 autocomplete=email></label>
-<button>发送验证码</button></form>
-<form action="/account/email/confirm" method="post"><input type=hidden name=purpose value={mode}>
-<label>邮箱<input required type=email name=email maxlength=254 autocomplete=email></label>
-<label>验证码<input required name=code minlength=12 maxlength=12 autocomplete=one-time-code></label>
-<button>{title}</button></form>"#
+            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker"><a href="/account">← 返回账户</a></p><h1>{title}</h1><p>{hint}</p></header>
+{notice}{content}
+<nav class="signin-alternatives" aria-label="其他登录方式"><a href="{github}">用 GitHub 登录</a>{passkey}{register}</nav>
+{remove}</div>"#
         ),
     )
     .into_response()
 }
 
-async fn view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn view(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<EmailView>,
+) -> Response {
     if app.email.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -569,17 +625,21 @@ async fn view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     } else {
         Purpose::Login
     };
-    forms(&app, purpose, "")
+    forms(&app, purpose, query.step(), "", "")
 }
 
-async fn registration_view(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+async fn registration_view(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<EmailView>,
+) -> Response {
     if !app.email.as_ref().is_some_and(|s| s.allow_registration) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if app.subject(&headers).is_some() {
         return StatusCode::FORBIDDEN.into_response();
     }
-    forms(&app, Purpose::Register, "")
+    forms(&app, Purpose::Register, query.step(), "", "")
 }
 
 async fn request(
@@ -607,6 +667,8 @@ async fn request(
         forms(
             &app,
             form.purpose,
+            EmailStep::Verify,
+            &form.email,
             "如果邮箱符合条件，验证码将会发出。请检查收件箱。",
         )
     };
@@ -704,6 +766,8 @@ async fn confirm(
         forms(
             &app,
             form.purpose,
+            EmailStep::Verify,
+            &form.email,
             "无法核验验证码。请检查邮箱与验证码，或重新获取。",
         )
     };
@@ -730,7 +794,13 @@ async fn confirm(
             .complete_binding(&app.directory, &index, &code, source, primary)
             .is_ok()
         {
-            return forms(&app, Purpose::Bind, "邮箱已验证并绑定当前账号。");
+            return forms(
+                &app,
+                Purpose::Bind,
+                EmailStep::Request,
+                "",
+                "邮箱已验证并绑定当前账号。",
+            );
         }
         return generic();
     }
@@ -798,6 +868,8 @@ async fn remove(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return forms(
             &app,
             Purpose::Bind,
+            EmailStep::Request,
+            "",
             "已移除邮箱绑定，原邮箱浏览器会话已失效。已签发的 OAuth 和设备令牌需另行撤销。",
         );
     }
@@ -1006,6 +1078,53 @@ mod tests {
             d.email_owner("new@example.net"),
             Some((a.as_str(), generation.as_str()))
         );
+        fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn simultaneous_registration_and_linking_allow_only_one_email_owner() -> Result<()> {
+        let (path, file, directory) = fixture_directory()?;
+        directory.lock().unwrap().register("43")?;
+        let email_a = format!("email-{}", "a".repeat(32));
+        let email_b = format!("email-{}", "b".repeat(32));
+        let barrier = std::sync::Barrier::new(4);
+        let address = "race@example.net";
+        let contenders = ["42", "43", email_a.as_str(), email_b.as_str()];
+        let outcomes = std::thread::scope(|scope| {
+            contenders
+                .iter()
+                .map(|&subject| {
+                    let barrier = &barrier;
+                    let directory = &directory;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let mut d = directory.lock().unwrap();
+                        let success = if crate::commerce::email_subject(subject) {
+                            d.register_email(subject, address).is_ok()
+                        } else {
+                            d.set_login_email(subject, Some(address.into())).is_ok()
+                        };
+                        (subject, success)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let winners: Vec<_> = outcomes.iter().filter(|(_, ok)| *ok).collect();
+        assert_eq!(winners.len(), 1);
+        let winner = winners[0].0;
+        {
+            let d = directory.lock().unwrap();
+            assert_eq!(d.email_owner(address).unwrap().0, winner);
+            assert_eq!(d.accounts().contains_key(&email_a), winner == email_a);
+            assert_eq!(d.accounts().contains_key(&email_b), winner == email_b);
+        }
+        drop(directory);
+        let d = crate::accounts::Directory::open(&file, true)?;
+        assert_eq!(d.email_owner(address).unwrap().0, winner);
         fs::remove_dir_all(path)?;
         Ok(())
     }

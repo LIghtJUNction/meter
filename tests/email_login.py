@@ -49,15 +49,36 @@ def main(binary):
             assert status == 200 and "邮箱登录" in html and "用 GitHub 登录" in html
             assert "邮箱注册" not in html
             assert site.request("/account/email/register")[0] == 404
+            assert site.request("/account/email/register?verify=1")[0] == 404
             signup = urlencode({"email":"new@example.invalid","purpose":"register"})
             assert site.request("/account/email/request", method="POST", body=signup, origin=site.origin)[0] == 403
+            assert html.count('name=email') == 1 and 'action="/account/email/request"' in html
+            assert 'name=code' not in html and 'href="/account/email?verify=1"' in html
+            assert "script" not in html
+            status, _, html = site.request("/account/email?verify=1")
+            assert status == 200 and html.count('name=email') == 1 and html.count('name=code') == 1
+            assert 'action="/account/email/confirm"' in html and 'href="/account/email"' in html
+            status, _, html = site.request("/account")
+            assert status == 200 and "欢迎回来" in html and "设备码审批" in html and "手机 App 审批" in html
+            assert 'href="/oauth/device"' in html and 'href="/account/email"' in html
+
             data = urlencode({"email": "unbound@example.invalid", "purpose": "login"})
             assert site.request("/account/email/request", method="POST", body=data, origin="https://wrong.invalid")[0] == 403
             status, _, html = site.request("/account/email/request", method="POST", body=data, origin=site.origin)
             assert status == 200 and "如果邮箱符合条件" in html
+            assert html.count('name=email') == 1 and html.count('name=code') == 1
+            assert 'value="unbound@example.invalid"' in html and 'action="/account/email/confirm"' in html
+            assert 'action="/account/email/request"' not in html and "script" not in html
+            assert site.request("/account/email/request", method="POST",
+                body=urlencode({"email": "unbound@example.invalid", "purpose": "login", "code":"unexpected"}),
+                origin=site.origin)[0] == 422
+
             data = urlencode({"email": "unbound@example.invalid", "purpose": "login", "code": "012345abcdef"})
             status, headers, html = site.request("/account/email/confirm", method="POST", body=data, origin=site.origin)
             assert status == 200 and "无法核验验证码" in html and "Set-Cookie" not in headers
+            assert html.count('name=email') == 1 and 'value="unbound@example.invalid"' in html
+            assert '012345abcdef' not in html and html.count('name=code') == 1
+
             github = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-123")
             assert site.request("/account", github)[0] == 200
             status, _, html = site.request("/account/email", github)
@@ -170,6 +191,11 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             data = {"email": address, "purpose": purpose}
             status, _, body = web("/account/email/request", data, cookie)
             assert status == 200 and "如果邮箱符合条件" in body, (status, body)
+            assert body.count('name=email') == 1 and body.count('name=code') == 1
+            assert f'value="{address}"' in body and f'name=purpose value={purpose}' in body
+            assert 'action="/account/email/confirm"' in body
+            base = "/account/email/register" if purpose == "register" else "/account/email"
+            assert f'href="{base}">修改邮箱或重新发送验证码' in body
             # A repeated request must not replace the first code or cause another delivery.
             assert web("/account/email/request", data, cookie)[0] == 200
             message = delivery.get(timeout=5)
@@ -263,6 +289,11 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             jars.clear()
             status, _, body = web("/account/email/register")
             assert status == 200 and "邮箱注册" in body
+            assert body.count('name=email') == 1 and 'name=code' not in body
+            assert 'href="/account/email/register?verify=1"' in body
+            status, _, body = web("/account/email/register?verify=1")
+            assert status == 200 and body.count('name=email') == 1 and body.count('name=code') == 1
+            assert 'name=purpose value=register' in body and 'href="/account/email/register"' in body
             (status, headers, body), registration = assert_mail_flow("register", address="signup@example.invalid")
             assert status == 303 and headers["Location"] == "/account"
             cookie = headers["Set-Cookie"]
@@ -271,6 +302,7 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             subject = match[1]
             assert web("/account")[0] == 200
             assert web("/account/email/register")[0] == 403
+            assert web("/account/email/register?verify=1")[0] == 403
             assert web("/account/email/remove", {})[0] == 401
             assert web("/account/logout", {})[0] == 303
             status, headers, body = web("/account/email/confirm", registration)

@@ -499,12 +499,12 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let passkey_login = app
         .passkeys
         .is_some()
-        .then_some(r#" <a href="/account/passkeys?login=1">使用通行密钥</a>"#)
+        .then_some(r#"<a class="signin-method" href="/account/passkeys?login=1"><span>通行密钥</span><span aria-hidden="true">→</span></a>"#)
         .unwrap_or("");
     let email_login = app
         .email
         .is_some()
-        .then_some(r#" <a href="/account/email">邮箱登录</a>"#)
+        .then_some(r#"<a class="signin-method" href="/account/email"><span>邮箱登录</span><span aria-hidden="true">→</span></a>"#)
         .unwrap_or("");
     let email_nav = email_auth::can_manage(&app, &headers)
         .then_some(r#"<a href="/account/email">绑定或移除邮箱</a>"#)
@@ -524,13 +524,18 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         return page(
             "账户",
             &format!(
-                r#"<h1>账户</h1><p class="intro">登录后查看挂载资源、连接名和流量用量。</p>
-<section><h2>浏览器 OAuth 登录</h2><p>登录本站账户并管理自己的资源。</p>
-<p><a class="button" href="{}">用 GitHub 登录</a>{passkey_login}{email_login}</p></section>
-<section><h2>设备码审批</h2><p>已有账号可以核对并批准另一台设备显示的短码。设备码不是本站账户的登录凭证。</p>
-<p><a class="button" href="/oauth/device">打开设备授权页</a></p></section>
-<section><h2>手机 App 审批</h2><p>在已登录且获授权的 SSMCP Android App 中，确认绑定发布设备的待审批请求。通知取决于手机的系统权限和轮询。本方式需要已有账户和连接名，不能用来首次登录本站。</p></section>
-{announcement}"#,
+                r#"<div class="signin">
+<header class="signin-heading"><p class="signin-kicker">SSMCP · 账户</p><h1>欢迎回来</h1><p>登录后管理设备、挂载资源和流量用量。</p></header>
+<h2 class="signin-label">登录账户</h2>
+<div class="signin-methods">
+<a class="signin-primary" href="{}">用 GitHub 登录 <span aria-hidden="true">→</span></a>
+{passkey_login}{email_login}
+</div>
+<section class="signin-devices" aria-labelledby="device-approval"><h2 id="device-approval">为其他设备授权</h2><p>已有账号可批准新设备连接。</p>
+<a class="signin-method" href="/oauth/device"><span>设备码审批</span><span aria-hidden="true">→</span></a>
+<div class="signin-device-note"><h3>手机 App 审批</h3><p>在已登录、已授权的 Android App 内确认待审批请求。系统通知与轮询可能影响送达时间。</p></div>
+</section>
+{announcement}</div>"#,
                 app.github.login_path()
             ),
         )
