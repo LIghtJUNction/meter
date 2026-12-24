@@ -65,13 +65,13 @@ def main(args):
                     verb,raw=request["params"]["arguments"]["command"].split(" ",1)
                     path=json.loads(raw)["path"]
                     observed.append((subject,verb,path))
-                    if verb=="ls" and path=="/docs":
+                    if verb=="ls" and path in ("/docs","/_hosts/light/docs"):
                         entries=[{"name":"report.txt","kind":"file","mode":"0444","size":12},
                                  {"name":"sub","kind":"directory","mode":"0555"},
                                  {"name":"locked.txt","kind":"file","mode":"0000","locked":True}]
                         if subject=="42": entries.append({"name":"owner-only.txt","kind":"file","mode":"0400"})
                         result={"structuredContent":{"path":path,"entries":entries}}
-                    elif verb=="read" and path=="/docs/report.txt":
+                    elif verb=="read" and path in ("/docs/report.txt","/_hosts/light/docs/report.txt"):
                         result={"structuredContent":{"path":path,"text":"<script>not executable</script>"}}
                     elif verb=="read" and path=="/docs/oversized.txt":
                         result={"structuredContent":{"path":path,"text":"a"*(256*1024+1)}}
@@ -120,8 +120,8 @@ enabled = false
                 time.sleep(.05)
             else:raise AssertionError("fixture server did not start")
             route="/account/mounts?path=%2Fdocs"
-            def page(subject):
-                status,headers,body=request(route,subject)
+            def page(subject, path=route):
+                status,headers,body=request(path,subject)
                 assert status==200,(status,body[:300])
                 html=body.decode()
                 ids=re.findall(r'data-local-id="([a-f0-9]{64})"',html)
@@ -142,9 +142,16 @@ enabled = false
             assert status==200 and b"&lt;script&gt;not executable&lt;/script&gt;" in body and b"<script>" not in body
             assert request("/account/mounts?path=%2Fdocs%2Foversized.txt&preview=true","42")[0]==422
             assert observed[:3]==[("42","ls","/docs"),("43","ls","/docs"),("42","ls","/docs")]
-            print("PASS actual authenticated mount route: account-bound opaque IDs, gated preview, size bound, CSP and no-store")
+            fhs = "/account/mounts?layout=fhs&path=%2Fmnt%2Flight%2Fdocs"
+            legacy = "/account/mounts?path=%2F_hosts%2Flight%2Fdocs"
+            projected, projected_ids, projected_key = page("42", fhs)
+            old, old_ids, old_key = page("42", legacy)
+            assert projected_ids == old_ids and projected_key == old_key
+            assert "layout=fhs" in projected and "preview=true" in projected
+            assert "/mnt/light/docs" in projected or "docs</" in projected
+            print("PASS actual authenticated mount route: canonical aliases, account-bound opaque IDs, gated preview, size bound, CSP and no-store")
             if args.screenshots:
-                browser_check(args.screenshots,request,route,observed)
+                browser_check(args.screenshots,request,fhs,observed)
         finally:
             process.terminate();process.wait(timeout=5)
             receiver.shutdown();receiver.server_close();runner.join(timeout=2)
