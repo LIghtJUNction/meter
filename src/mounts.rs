@@ -223,14 +223,14 @@ fn link(page: &str, canonical: &str) -> String {
     link_opts(page, canonical, true)
 }
 
-fn link_opts(page: &str, canonical: &str, show_special: bool) -> String {
+fn link_opts(page: &str, canonical: &str, hide_special: bool) -> String {
     let display = to_display(canonical);
     let mut ser = form_urlencoded::Serializer::new(String::new());
     if display != "/" {
         ser.append_pair("path", &display);
     }
-    if !show_special {
-        ser.append_pair("special", "0");
+    if !hide_special {
+        ser.append_pair("special", "1");
     }
     let query = ser.finish();
     if query.is_empty() {
@@ -241,7 +241,7 @@ fn link_opts(page: &str, canonical: &str, show_special: bool) -> String {
 }
 
 fn is_special_entry(entry: &Entry) -> bool {
-    entry.name.starts_with('_') || entry.name.starts_with('.')
+    entry.name.starts_with('_')
 }
 
 fn raw_link(page: &str, canonical: &str) -> String {
@@ -337,9 +337,9 @@ async fn browse(
     } else {
         View::Directory
     };
-    let show_special = query.special != Some(0);
+    let hide_special = query.special != Some(1);
     let contents = load(&app.mounts_client, &endpoint, &token, &canonical, view).await;
-    render_with_options(origin, page, &canonical, view, show_special, contents)
+    render_with_options(origin, page, &canonical, view, hide_special, contents)
 }
 
 /// Only the signed-in owner sees this selection. Reuse the normal permission-filtered listing.
@@ -759,15 +759,15 @@ fn render_with_options(
     page: &str,
     path: &str,
     view: View,
-    show_special: bool,
+    hide_special: bool,
     contents: std::result::Result<Contents, BrowseError>,
 ) -> Response {
     let l = crate::site::Locale::current();
     let display = to_display(path);
     let current = if matches!(view, View::File) {
-        preview_link(page, path, show_special)
+        preview_link(page, path, hide_special)
     } else {
-        escape(&link_opts(page, path, show_special))
+        escape(&link_opts(page, path, hide_special))
     };
     let parent_canonical = if path == DEVICES || path == "/" {
         DEVICES.to_owned()
@@ -815,26 +815,26 @@ fn render_with_options(
         r#"<div class="toolbar"><nav aria-label="{}">"#,
         l.pick("当前路径", "Current path")
     );
-    push_breadcrumbs(&mut html, path, page, show_special, l);
+    push_breadcrumbs(&mut html, path, page, hide_special, l);
     html.push_str(r#"</nav><div class="actions">"#);
     if matches!(view, View::Directory) {
-        let toggle_href = escape(&link_opts(page, path, !show_special));
-        let toggle_icon = if show_special {
+        let toggle_href = escape(&link_opts(page, path, !hide_special));
+        let toggle_icon = if hide_special {
             ICON_CHECK_BOX
         } else {
             ICON_EMPTY_BOX
         };
         let _ = write!(
             html,
-            r#"<a class="toggle-check" href="{toggle_href}" role="checkbox" aria-checked="{show_special}">{toggle_icon}<span>{}</span></a>"#,
-            l.pick("显示特殊文件夹", "Show special folders")
+            r#"<a class="toggle-check" href="{toggle_href}" role="checkbox" aria-checked="{hide_special}">{toggle_icon}<span>{}</span></a>"#,
+            l.pick("隐藏特殊文件夹", "Hide special folders")
         );
     }
     if display != "/" {
         let _ = write!(
             html,
             r#"<a href="{}">{}</a>"#,
-            escape(&link_opts(page, &parent_canonical, show_special)),
+            escape(&link_opts(page, &parent_canonical, hide_special)),
             l.pick("上一级", "Up")
         );
     }
@@ -862,14 +862,14 @@ fn render_with_options(
         ),
         Ok(Contents::Listing(listing)) => {
             let total_entries = listing.entries.len();
-            let visible_entries: Vec<Entry> = if show_special {
-                listing.entries
-            } else {
+            let visible_entries: Vec<Entry> = if hide_special {
                 listing
                     .entries
                     .into_iter()
                     .filter(|entry| !is_special_entry(entry))
                     .collect()
+            } else {
+                listing.entries
             };
             let hidden_count = total_entries.saturating_sub(visible_entries.len());
             let count = visible_entries.len();
@@ -877,7 +877,7 @@ fn render_with_options(
                 format!(
                     " · {} {hidden_count} {}",
                     l.pick("已隐藏", "Hidden"),
-                    l.pick("个特殊项", "special items")
+                    l.pick("个下划线特殊项", "underscore items")
                 )
             } else {
                 String::new()
@@ -899,8 +899,8 @@ fn render_with_options(
                     html,
                     r#"<p class="status">{}</p>"#,
                     l.pick(
-                        "当前目录仅包含特殊文件夹，可勾选「显示特殊文件夹」查看。",
-                        "Only special folders exist here. Check “Show special folders” to view them."
+                        "当前目录仅包含下划线开头的特殊文件夹，取消勾选「隐藏特殊文件夹」即可查看。",
+                        "Only underscore-prefixed special folders exist here. Uncheck “Hide special folders” to view them."
                     )
                 );
                 (StatusCode::OK, "")
@@ -954,13 +954,13 @@ fn render_with_options(
                         Kind::Directory if valid_path(&target) => {
                             format!(
                                 r#"<a class="entry-name" href="{}"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></a>"#,
-                                escape(&link_opts(page, &target, show_special))
+                                escape(&link_opts(page, &target, hide_special))
                             )
                         }
                         Kind::File if valid_path(&target) => {
                             format!(
                                 r#"<a class="entry-name" href="{}"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></a>"#,
-                                preview_link(page, &target, show_special)
+                                preview_link(page, &target, hide_special)
                             )
                         }
                         _ => format!(
