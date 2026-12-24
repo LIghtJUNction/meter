@@ -1137,6 +1137,8 @@ mod tests {
             flow.commit(&mut reg, &unavailable, nonce, None, 133)
                 .is_err()
         );
+        // The target still exists, but its source key changed after proof.
+        // A stale proof must never become a fresh receipt on that same lease.
         let challenge = offer(&mut flow, &reg, &renamed, 134);
         let nonce = &challenge.challenge.nonce;
         let m = packet(&challenge, &source, Some(id.clone()));
@@ -1150,7 +1152,29 @@ mod tests {
             135,
         )
         .unwrap();
-        let new_lease = flow.commit(&mut reg, &renamed, nonce, None, 136).unwrap();
+        let mut swapped = live("renamed");
+        swapped.identity = renamed.identity.clone();
+        swapped
+            .declared_targets
+            .insert("/docs".into(), random().unwrap());
+        let revision = reg.revision();
+        assert!(flow.commit(&mut reg, &swapped, nonce, None, 136).is_err());
+        assert_eq!(reg.revision(), revision);
+        assert!(flow.commit(&mut reg, &renamed, nonce, None, 136).is_err());
+        let challenge = offer(&mut flow, &reg, &renamed, 137);
+        let nonce = &challenge.challenge.nonce;
+        let m = packet(&challenge, &source, Some(id.clone()));
+        let sig = sign(&challenge, &m, &install);
+        flow.submit(
+            &renamed,
+            nonce,
+            m,
+            install.public_key().as_ref(),
+            sig.as_ref(),
+            138,
+        )
+        .unwrap();
+        let new_lease = flow.commit(&mut reg, &renamed, nonce, None, 139).unwrap();
         assert_eq!(new_lease.route_id, id);
         assert!(
             reg.resolve_owner_live("42", "~/docs", &first, &registered)
