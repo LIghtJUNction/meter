@@ -60,7 +60,7 @@ def main(binary):
                 status, _, html = site.request(route, pref)
                 assert status == 200 and 'lang="en"' in html and 'data-theme="dark"' in html and text in html, route
             assert site.request("/account/mounts", pref)[0] == 303
-            fake = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-appearance")
+            fake = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-923")
             assert site.request("/account", fake)[0] == 200
             authenticated = fake + "; " + pref
             for route, text in (("/account", "Browse mounts"),
