@@ -1572,7 +1572,7 @@ async fn approve(
     if !same_origin_form(&headers, browser_origin) {
         return (
             StatusCode::FORBIDDEN,
-            "请从 SSMCP 授权页面提交，或返回终端重新发起连接。",
+            crate::site::Locale::current().pick("请从 SSMCP 授权页面提交，或返回终端重新发起连接。","Submit from the SSMCP authorization page, or return to the terminal and reconnect."),
         )
             .into_response();
     }

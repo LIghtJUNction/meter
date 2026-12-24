@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const source = fs.readFileSync(path.join(__dirname, "../src/consent-single-submit.js"), "utf8");
-function fixture() {
+function fixture(lang = "zh-CN") {
     const listeners = new Map();
     const attrs = new Map();
     const status = {textContent: ""};
@@ -21,7 +21,7 @@ function fixture() {
         clearTimeout() { timer = undefined; },
         addEventListener(type, fn) { listeners.set(type, fn); },
     };
-    vm.runInNewContext(source, {window, document: {getElementById: id => nodes[id]}});
+    vm.runInNewContext(source, {window, document: {documentElement: {lang}, getElementById: id => nodes[id]}});
     const submitter = {name:"terminal", value:"deny", disabled:false};
     const submit = () => {
         const event = {submitter, prevented:false, preventDefault() { this.prevented=true; }};
@@ -54,4 +54,10 @@ const untouched=fixture();
 untouched.event("pageshow",{persisted:true});
 assert.equal(untouched.recovery.hidden,true);
 assert.equal(untouched.submit(),false);
+const english=fixture("en");
+assert.equal(english.submit(),false);
+assert.match(english.status.textContent,/Submitting authorization/);
+english.fire();
+assert.match(english.status.textContent,/return is not confirmed/);
+assert.equal(english.submit(),true);
 console.log("PASS standalone consent: native submitter, single POST, timeout, BFCache recovery");

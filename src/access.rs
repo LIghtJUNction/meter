@@ -184,6 +184,43 @@ fn document(app: &App, title: &str, body: &str) -> Response {
     .into_response()
 }
 
+// Only source-owned browser messages are translated. User-provided content
+// and protocol summary/error identifiers keep their original representation.
+fn browser_message<'a>(message: &'a str, l: crate::site::Locale) -> &'a str {
+    if l == crate::site::Locale::Zh {
+        return message;
+    }
+    match message {
+        "确认来源校验未通过。请通过本站重新打开请求。" => {
+            "The confirmation origin could not be verified. Reopen the request on this site."
+        }
+        "未发布快照。请检查设备是否在线、文件是否超过 32 MiB、权限、流量余额和私有存储配置。" => {
+            "Snapshot not published. Check device connectivity, the 32 MiB file limit, permissions, traffic balance and private storage settings."
+        }
+        "提交未通过。请检查口令、两次输入是否一致或选择项；连续失败请稍后再试。" => {
+            "Submission could not be verified. Check the password, the repeated password or selected option. Retry later after repeated failures."
+        }
+        "此请求不可执行。它可能已完成、已过期或资源权限已变化。" => {
+            "This request cannot be executed. It may be completed, expired or affected by permission changes."
+        }
+        "暂时无法保存，请稍后重试。" => "Cannot save right now. Try again later.",
+        "请填写接收人的跨站账号并选择单个文件的权限。" => {
+            "Enter the recipient’s cross-site account and select permission for one file."
+        }
+        "快照仅支持单个只读文件。请检查中继的私有对象存储和接收人设置。" => {
+            "Snapshots support one read-only file. Check relay private storage and recipient settings."
+        }
+        "请检查中继信任、接收账号的可见性和权限。执行授权还需填写程序的 SHA-256。" => {
+            "Check relay trust, recipient visibility and permissions. Execute grants also require the program’s SHA-256."
+        }
+        "无法创建请求。请检查资源、接收人和权限。" => {
+            "Cannot create the request. Check the resource, recipient and permissions."
+        }
+        "无法创建请求，请稍后重试。" => "Cannot create the request. Try again later.",
+        _ => message,
+    }
+}
+
 fn failure(app: &App, status: StatusCode, message: &str) -> Response {
     let l = crate::site::Locale::current();
     let mut response = document(
@@ -193,7 +230,7 @@ fn failure(app: &App, status: StatusCode, message: &str) -> Response {
             l,
             "<h1>操作未完成</h1><p>{}</p><p><a href=\"{}\">返回挂载资源</a></p>",
             "<h1>Operation incomplete</h1><p>{}</p><p><a href=\"{}\">Back to mounts</a></p>",
-            escape(message),
+            escape(browser_message(message, l)),
             browser_page(app)
         ),
     );
@@ -1339,7 +1376,7 @@ fn render_form(
         let _ = write!(
             body,
             "<p class=\"status\" role=\"alert\">{}</p>",
-            escape(error)
+            escape(browser_message(error, l))
         );
     }
     if !action
