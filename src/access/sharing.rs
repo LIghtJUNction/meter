@@ -735,7 +735,7 @@ pub(super) async fn manage(
     };
     let mut body = crate::ui_format!(
         l,
-        r#"<h1>我的分享</h1><p><a href="{}">挂载资源</a> · <a href="{}">收到的跨站分享</a> · <a href="/mcp/_shares/">公开目录</a></p>"#,
+        r#"<h1>我的分享</h1><p><a href="{}">我的资源</a> · <a href="{}">收到的跨站分享</a> · <a href="/mcp/_shares/">公开目录</a></p>"#,
         r#"<h1>My shares</h1><p><a href="{}">Mounts</a> · <a href="{}">Incoming cross-site shares</a> · <a href="/mcp/_shares/">Public directory</a></p>"#,
         browser_page(&app),
         crate::mounts::system_directory_link(browser_page(&app), "/_shared")
@@ -790,7 +790,7 @@ pub(super) async fn manage(
         );
     }
     if count == 0 {
-        body.push_str(l.pick("<p>暂无有效分享。打开挂载资源，选择文件或目录的权限即可创建。</p>", "<p>No active shares. Browse mounts and open a file or directory’s permissions to create one.</p>"));
+        body.push_str(l.pick("<p>暂无有效分享。打开我的资源，选择文件或目录的权限即可创建。</p>", "<p>No active shares. Open My Resources and choose a file or directory’s permissions to create one.</p>"));
     }
     document(&app, l.pick("我的分享", "My shares"), &body)
 }

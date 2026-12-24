@@ -579,7 +579,7 @@ fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, l: crate::si
         let _ = write!(
             html,
             r#"<span aria-current="page">{}</span>"#,
-            l.pick("我的云盘", "My Drive")
+            l.pick("我的资源", "My Resources")
         );
         return;
     }
@@ -587,7 +587,7 @@ fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, l: crate::si
         html,
         r#"<a href="{}">{}</a>"#,
         escape(page),
-        l.pick("我的云盘", "My Drive")
+        l.pick("我的资源", "My Resources")
     );
     let mut built_canonical = if canonical.starts_with("/_hosts/") {
         DEVICES.to_owned()
@@ -613,6 +613,18 @@ fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, l: crate::si
         }
     }
 }
+
+// Official Lucide Icons (MIT) monochrome 24x24 SVG paths, matching the host console aesthetic under strict CSP.
+const ICON_DRIVE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#;
+const ICON_SHARED: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>"#;
+const ICON_USERS: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>"#;
+const ICON_TEAMS: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>"#;
+const ICON_INBOX: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>"#;
+const ICON_LINK: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>"#;
+const ICON_GLOBE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>"#;
+const ICON_HOST: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>"#;
+const ICON_FILE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>"#;
+const ICON_LOCK: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"#;
 
 fn render(
     origin: &str,
@@ -669,33 +681,33 @@ fn render(
     let _ = write!(
         html,
         r#"<h1>{}</h1><div class="drive-shell"><aside class="drive-sidebar" aria-label="{}">"#,
-        l.pick("我的云盘", "My Drive"),
+        l.pick("我的资源", "My Resources"),
         l.pick("资源导航", "Resource navigation")
     );
     let _ = write!(
         html,
-        r#"<a class="drive-nav-item"{} href="{}">📁 {}</a>"#,
+        r#"<a class="drive-nav-item"{} href="{}">{ICON_DRIVE}<span>{}</span></a>"#,
         active(is_my_drive),
         escape(page),
-        l.pick("我的资源", "My Drive")
+        l.pick("我的资源", "My Resources")
     );
     let _ = write!(
         html,
-        r#"<a class="drive-nav-item"{} href="{}">🤝 {}</a>"#,
+        r#"<a class="drive-nav-item"{} href="{}">{ICON_SHARED}<span>{}</span></a>"#,
         active(is_shared),
         escape(&link(page, "/_shared")),
         l.pick("与我共享", "Shared with me")
     );
     let _ = write!(
         html,
-        r#"<a class="drive-nav-item"{} href="{}">👤 {}</a>"#,
+        r#"<a class="drive-nav-item"{} href="{}">{ICON_USERS}<span>{}</span></a>"#,
         active(is_users),
         escape(&link(page, "/_users")),
         l.pick("用户目录", "Users")
     );
     let _ = write!(
         html,
-        r#"<a class="drive-nav-item"{} href="{}">👥 {}</a>"#,
+        r#"<a class="drive-nav-item"{} href="{}">{ICON_TEAMS}<span>{}</span></a>"#,
         active(is_teams),
         escape(&link(page, "/_teams")),
         l.pick("团队空间", "Teams")
@@ -703,17 +715,17 @@ fn render(
     html.push_str(r#"<div class="drive-nav-sep" role="separator"></div>"#);
     let _ = write!(
         html,
-        r#"<a class="drive-nav-item" href="{srv_prefix}/collaboration">🔔 {}</a>"#,
+        r#"<a class="drive-nav-item" href="{srv_prefix}/collaboration">{ICON_INBOX}<span>{}</span></a>"#,
         l.pick("协作审批", "Collaboration")
     );
     let _ = write!(
         html,
-        r#"<a class="drive-nav-item" href="{srv_prefix}/shares">🔗 {}</a>"#,
+        r#"<a class="drive-nav-item" href="{srv_prefix}/shares">{ICON_LINK}<span>{}</span></a>"#,
         l.pick("我的分享", "My shares")
     );
     let _ = write!(
         html,
-        r#"<a class="drive-nav-item" href="{account_prefix}/profile">🌐 {}</a>"#,
+        r#"<a class="drive-nav-item" href="{account_prefix}/profile">{ICON_GLOBE}<span>{}</span></a>"#,
         l.pick("可见性设置", "Visibility")
     );
     html.push_str(r#"</aside>"#);
@@ -809,11 +821,11 @@ fn render(
                 let empty_modified = modified == "—";
                 let empty_detail = entry.size.is_none();
                 let icon = if path == DEVICES {
-                    "🖥"
+                    ICON_HOST
                 } else if entry.kind == Kind::Directory {
-                    "📁"
+                    ICON_DRIVE
                 } else {
-                    "📄"
+                    ICON_FILE
                 };
                 let name = match entry.kind {
                     Kind::Directory if valid_path(&target) => {
@@ -862,7 +874,7 @@ fn render(
                             l.pick("查看访问权限", "View access permissions")
                         };
                         let mark = if entry.locked {
-                            "🔒"
+                            ICON_LOCK
                         } else {
                             l.pick("权限", "Permissions")
                         };
@@ -877,11 +889,10 @@ fn render(
                     })
                     .unwrap_or_else(|| {
                         if entry.locked {
-                            l.pick(
-                                r#"<span class="lock-control" aria-label="已锁定">🔒</span>"#,
-                                r#"<span class="lock-control" aria-label="Locked">🔒</span>"#,
+                            format!(
+                                r#"<span class="lock-control" aria-label="{}">{ICON_LOCK}</span>"#,
+                                l.pick("已锁定", "Locked")
                             )
-                            .into()
                         } else {
                             String::new()
                         }
@@ -968,7 +979,7 @@ fn render(
     (
         status,
         crate::site::document(
-            l.pick("我的云盘", "My Drive"),
+            l.pick("我的资源", "My Resources"),
             if page == HOSTED_PAGE {
                 crate::site::Layout::HostedMounts
             } else {

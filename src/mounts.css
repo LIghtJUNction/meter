@@ -29,6 +29,18 @@
     transition: background .15s ease;
 }
 
+.icon {
+    width: 1rem;
+    height: 1rem;
+    flex: 0 0 auto;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.6;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    opacity: .82;
+}
+
 .drive-nav-item:hover {
     background: var(--hover);
     text-decoration: none;
@@ -190,7 +202,17 @@ td code { display: block; overflow-wrap: anywhere; }
     border-radius: 999px;
 }
 .row-action:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
-.lock-control { flex: 0 0 auto; color: var(--muted); font: .76rem system-ui, sans-serif; text-decoration: none; padding: .28rem .55rem; border-radius: 999px; }
+.lock-control {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    color: var(--muted);
+    font: .76rem system-ui, sans-serif;
+    text-decoration: none;
+    padding: .28rem .55rem;
+    border-radius: 999px;
+}
 .lock-control:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
 
 .access-details { display: grid; grid-template-columns: 5rem minmax(0,1fr); gap: .5rem 1rem; margin-block: 2rem; }

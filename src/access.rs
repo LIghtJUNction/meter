@@ -246,7 +246,7 @@ fn failure(app: &App, status: StatusCode, message: &str) -> Response {
         l.pick("操作未完成", "Operation incomplete"),
         &crate::ui_format!(
             l,
-            "<h1>操作未完成</h1><p>{}</p><p><a href=\"{}\">返回挂载资源</a></p>",
+            "<h1>操作未完成</h1><p>{}</p><p><a href=\"{}\">返回我的资源</a></p>",
             "<h1>Operation incomplete</h1><p>{}</p><p><a href=\"{}\">Back to mounts</a></p>",
             escape(browser_message(message, l)),
             browser_page(app)
@@ -1442,7 +1442,7 @@ fn render_form(
             l.pick("操作结果", "Operation result"),
             &crate::ui_format!(
                 l,
-                "<h1>操作结果</h1><p>{message}</p>{shared}<p><a href=\"{}\">返回挂载资源</a></p>",
+                "<h1>操作结果</h1><p>{message}</p>{shared}<p><a href=\"{}\">返回我的资源</a></p>",
                 "<h1>Operation result</h1><p>{message}</p>{shared}<p><a href=\"{}\">Back to mounts</a></p>",
                 browser_page(app)
             ),
@@ -2342,7 +2342,7 @@ async fn resource_page(
     let _ = crate::ui_write!(
         l,
         body,
-        "<p><a href=\"{}\">返回挂载资源</a></p>",
+        "<p><a href=\"{}\">返回我的资源</a></p>",
         "<p><a href=\"{}\">Back to mounts</a></p>",
         browser_page(&app)
     );
@@ -2537,7 +2537,7 @@ async fn profile_page(ExtractState(app): ExtractState<Arc<App>>, headers: Header
     };
     let label = l.pick("公开显示我的连接名", "Show my connection name publicly");
     let confirm = l.pick("查看确认", "Review confirmation");
-    let back = l.pick("返回挂载资源", "Back to mounts");
+    let back = l.pick("返回我的资源", "Back to My Resources");
     let body = format!(
         "<h1>{title}</h1><p class=\"intro\">{intro}</p><p>{handle_note}</p><form method=\"post\" action=\"{}/profile\" class=\"access-form\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"visible\" value=\"yes\" {}>{label}</label><button>{confirm}</button></form><p><a href=\"{}\">{back}</a></p>",
         prefix(&app),
@@ -2571,7 +2571,7 @@ async fn profile_action(
         return failure(
             &app,
             StatusCode::FORBIDDEN,
-            "表单来源或会话校验未通过。请返回挂载资源，重新打开可见性设置。",
+            "表单来源或会话校验未通过。请返回我的资源，重新打开可见性设置。",
         );
     }
     let visible = match form.visible.as_deref() {

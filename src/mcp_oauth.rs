@@ -480,16 +480,9 @@ fn basic_client_credentials_decode_form_components_and_reject_ambiguity() {
     ));
 }
 
-struct CompletedApproval {
-    subject: String,
-    location: String,
-    expires: u64,
-}
-
 pub(super) struct Flow {
     devices: Mutex<device::Devices>,
     pending: Mutex<BTreeMap<String, Pending>>,
-    completed: Mutex<BTreeMap<String, CompletedApproval>>,
     codes: Mutex<BTreeMap<String, Code>>,
     refresh: Mutex<BTreeMap<String, Grant>>,
     root: PathBuf,
@@ -698,7 +691,6 @@ impl Flow {
         Ok(Self {
             devices: Mutex::default(),
             pending: Mutex::default(),
-            completed: Mutex::default(),
             codes: Mutex::default(),
             refresh: Mutex::new(refresh),
             root,
@@ -1261,7 +1253,11 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
         },
     );
     drop(pending);
-    if !needs_login && browser_navigation(&headers) {
+    if !needs_login
+        && headers
+            .get("sec-fetch-dest")
+            .is_some_and(|v| v == "document")
+    {
         if let Some(active_subject) = subject {
             let mut response = render_consent_for_key(
                 &app,
@@ -1682,20 +1678,6 @@ async fn approve(
     let slot = (prefix == "/ssmcp/oauth")
         .then(|| (0..CONSENT_SLOTS).find(|&i| tab_key(&headers, i) == Some(input.flow.as_str())))
         .flatten();
-    let now = crate::commerce::now();
-    // Idempotently replay the exact callback redirect if the same signed-in user
-    // accidentally double-submits or the browser retries the consent POST.
-    if let Ok(mut completed) = app.protocol.completed.lock() {
-        completed.retain(|_, entry| entry.expires > now);
-        if let Some(entry) = completed
-            .get(input.flow.as_str())
-            .filter(|entry| entry.subject == subject && entry.expires > now)
-        {
-            let mut response = Redirect::to(&entry.location).into_response();
-            clear_consent(&mut response, &headers, input.flow.as_str(), slot);
-            return response;
-        }
-    }
     let Some(key) = slot
         .and_then(|i| tab_key(&headers, i))
         .or_else(|| portal::cookie(&headers, FLOW_COOKIE))
@@ -1705,6 +1687,7 @@ async fn approve(
     if key != input.flow {
         return failure("invalid_request");
     }
+    let now = crate::commerce::now();
     let Ok(mut pending) = app.protocol.pending.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -1824,19 +1807,6 @@ async fn approve(
             expires: now + 60,
         },
     );
-    if let Ok(mut completed) = app.protocol.completed.lock() {
-        completed.retain(|_, entry| entry.expires > now);
-        if completed.len() < MAX_PENDING {
-            completed.insert(
-                key.to_owned(),
-                CompletedApproval {
-                    subject: subject.to_owned(),
-                    location: location.clone(),
-                    expires: now + 60,
-                },
-            );
-        }
-    }
     // The code, state, target and expiration are exactly those of the
     // original redirect. The explicitly selected browser presentation only
     // makes the user choose the validated callback link themselves.
