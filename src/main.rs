@@ -488,50 +488,64 @@ impl App {
 }
 
 async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let passkey_login = app
-        .passkeys
-        .is_some()
-        .then_some(r#"<a class="signin-method" href="/account/passkeys?login=1"><span>通行密钥</span><span aria-hidden="true">→</span></a>"#)
-        .unwrap_or("");
-    let email_login = app
-        .email
-        .is_some()
-        .then_some(r#"<a class="signin-method" href="/account/email"><span>邮箱登录</span><span aria-hidden="true">→</span></a>"#)
-        .unwrap_or("");
+    let locale = site::Locale::current();
+    let passkey_login = app.passkeys.is_some().then(|| format!(
+        r#"<a class="signin-method" href="/account/passkeys?login=1"><span>{}</span><span aria-hidden="true">→</span></a>"#,
+        locale.pick("通行密钥","Passkey")
+    )).unwrap_or_default();
+    let email_login = app.email.is_some().then(|| format!(
+        r#"<a class="signin-method" href="/account/email"><span>{}</span><span aria-hidden="true">→</span></a>"#,
+        locale.pick("邮箱登录","Email")
+    )).unwrap_or_default();
     let email_nav = email_auth::can_manage(&app, &headers)
-        .then_some(r#"<a href="/account/email">绑定或移除邮箱</a>"#)
-        .unwrap_or("");
+        .then(|| {
+            format!(
+                r#"<a href="/account/email">{}</a>"#,
+                locale.pick("绑定或移除邮箱", "Link or remove email")
+            )
+        })
+        .unwrap_or_default();
     let passkey_nav = app
         .passkeys
         .is_some()
-        .then_some(r#"<a href="/account/passkeys">通行密钥</a>"#)
-        .unwrap_or("");
+        .then(|| {
+            format!(
+                r#"<a href="/account/passkeys">{}</a>"#,
+                locale.pick("通行密钥", "Passkeys")
+            )
+        })
+        .unwrap_or_default();
     let announcement = {
         let Ok(directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        manage::message("服务器公告", directory.announcement())
+        manage::message(
+            locale.pick("服务器公告", "Server notice"),
+            directory.announcement(),
+        )
     };
     let Some(subject) = app.subject(&headers) else {
-        return page(
-            "账户",
-            &format!(
-                r#"<div class="signin">
-<header class="signin-heading"><p class="signin-kicker">SSMCP · 账户</p><h1>欢迎回来</h1><p>登录后管理设备、挂载资源和流量用量。</p></header>
-<h2 class="signin-label">登录账户</h2>
-<div class="signin-methods">
-<a class="signin-primary" href="{}">用 GitHub 登录 <span aria-hidden="true">→</span></a>
-{passkey_login}{email_login}
-</div>
-<section class="signin-devices" aria-labelledby="device-approval"><h2 id="device-approval">为其他设备授权</h2><p>已有账号可批准新设备连接。</p>
-<a class="signin-method" href="/oauth/device"><span>设备码审批</span><span aria-hidden="true">→</span></a>
-<div class="signin-device-note"><h3>手机 App 审批</h3><p>在已登录、已授权的 Android App 内确认待审批请求。系统通知与轮询可能影响送达时间。</p></div>
-</section>
+        return site::localized_page(locale, locale.pick("账户", "Account"), &format!(
+            r#"<div class="signin">
+<header class="signin-heading"><p class="signin-kicker">SSMCP · {account}</p><h1>{title}</h1><p>{description}</p></header>
+<h2 class="signin-label">{browser_title}</h2>
+<div class="signin-methods"><a class="signin-primary" href="{github}">{github_text} <span aria-hidden="true">→</span></a>{passkey_login}{email_login}</div>
+<section class="signin-devices" aria-labelledby="device-approval"><h2 id="device-approval">{device_title}</h2><p>{device_hint}</p>
+<a class="signin-method" href="/oauth/device"><span>{device_text}</span><span aria-hidden="true">→</span></a>
+<div class="signin-device-note"><h3>{mobile_title}</h3><p>{mobile_hint}</p></div></section>
 {announcement}</div>"#,
-                app.github.login_path()
-            ),
-        )
-        .into_response();
+            account=locale.pick("账户","Account"),
+            title=locale.pick("欢迎回来","Welcome back"),
+            description=locale.pick("登录后管理设备、挂载资源和流量用量。","Manage devices, mounts and traffic usage."),
+            browser_title=locale.pick("登录账户","Browser sign-in"),
+            github=manage::escape(app.github.login_path()),
+            github_text=locale.pick("用 GitHub 登录","Sign in with GitHub"),
+            device_title=locale.pick("为其他设备授权","Authorize another device"),
+            device_hint=locale.pick("已有账户可核对并批准其他设备显示的短码。","Use an existing account to review and approve a code from another device."),
+            device_text=locale.pick("设备码审批","Device code"),
+            mobile_title=locale.pick("手机 App 审批","Mobile app approval"),
+            mobile_hint=locale.pick("在已登录、已授权的 Android App 内确认待审批请求，需要已有账户和连接名。系统通知和轮询可能影响送达时间。","Review requests in the authorized Android app using an existing account and connection name. Notification permissions and polling affect delivery."),
+        )).into_response();
     };
     let lookup = {
         let app = app.clone();
@@ -548,26 +562,33 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     };
     let account_name = manage::escape(&account.name());
     let admin = if app.is_admin(subject) {
-        format!(r#"<a href="{}">用户管理</a>"#, app.admin_path())
+        format!(
+            r#"<a href="{}">{}</a>"#,
+            app.admin_path(),
+            locale.pick("用户管理", "Administration")
+        )
     } else {
         String::new()
     };
     let mut html = format!(
-        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a><a href="/account/context">云端上下文</a>{passkey_nav}{email_nav}{admin}</nav>
-<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p>
-{announcement}"#
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{passkey_nav}{email_nav}{admin}</nav><p>{instructions}</p>{announcement}"#,
+        navigation=locale.pick("账户导航","Account navigation"), mounts=locale.pick("挂载资源","Browse mounts"),
+        settings=locale.pick("个人设置","Profile settings"), context=locale.pick("云端上下文","Cloud context"),
+        instructions=locale.pick("发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。","Run <code>ssmcp login</code> with the connection name and host on the publishing device. Authorize the mount in your MCP client."),
     );
-    const ACCOUNT_FOOTER: &str = r#"<footer class="account-footer">
-<form method="post" action="/account/logout"><button>退出登录</button></form></footer>"#;
+    let account_footer = format!(
+        r#"<footer class="account-footer"><form method="post" action="/account/logout"><button>{}</button></form></footer>"#,
+        locale.pick("退出登录", "Sign out")
+    );
     if app.policy.billing == relay::Billing::Free {
-        html.push_str("<section><h2>完全免费</h2><p>中继流量不限量，不扣费。</p></section>");
-        html.push_str(ACCOUNT_FOOTER);
-        return page("账户", &html).into_response();
+        html.push_str(locale.pick("<section><h2>完全免费</h2><p>中继流量不限量，不扣费。</p></section>", "<section><h2>Free relay</h2><p>Unlimited relay traffic, with no charges.</p></section>"));
+        html.push_str(&account_footer);
+        return page(locale.pick("账户", "Account"), &html).into_response();
     }
     if app.lmm_wallet.is_some() {
-        html.push_str("<section><h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p></section>");
-        html.push_str(ACCOUNT_FOOTER);
-        return page("账户", &html).into_response();
+        html.push_str(locale.pick("<section><h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p></section>", "<section><h2>MCP relay traffic</h2><p>Usage is charged to the linked LMM API personal wallet.</p></section>"));
+        html.push_str(&account_footer);
+        return page(locale.pick("账户", "Account"), &html).into_response();
     }
     let Ok((period, end)) = app.period() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -580,13 +601,16 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Some(quota) = quota else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let remaining = quota
-        .remaining_bytes
-        .map_or_else(|| "不限".to_owned(), |n| format!("剩余 {n} 字节"));
+    let remaining = quota.remaining_bytes.map_or_else(
+        || locale.pick("不限", "Unlimited").to_owned(),
+        |n| crate::ui_format!(locale, "剩余 {n} 字节", "{n} bytes remaining"),
+    );
     use std::fmt::Write as _;
-    let _ = write!(
+    let _ = crate::ui_write!(
+        locale,
         html,
-        "<section><h2>流量用量</h2><p><code>{period}</code> · {remaining}</p></section>"
+        "<section><h2>流量用量</h2><p><code>{period}</code> · {remaining}</p></section>",
+        "<section><h2>Traffic usage</h2><p><code>{period}</code> · {remaining}</p></section>"
     );
     if let Some(billing) = &app.commerce {
         let can_purchase = app.can_purchase_traffic(subject);
@@ -605,13 +629,11 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             .find(|order| order.period == period && order.state == OrderState::Reserved)
         {
             if timestamp < pending.checkout_deadline {
-                html.push_str(&format!(
-                    "<h2>待付款订单</h2><p>你已预留 {} GB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>",
+                html.push_str(&crate::ui_format!(locale, "<h2>待付款订单</h2><p>你已预留 {} GB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>", "<h2>Orders awaiting payment</h2><p>You reserved {} GB. <a href=\"/account/traffic/orders/{}\">View order</a></p>",
                     pending.quantity_gb, pending.id
                 ));
             } else {
-                html.push_str(&format!(
-                    "<h2>待核对订单</h2><p>这笔 {} GB 订单已超过付款窗口，付款结果仍待核对。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>",
+                html.push_str(&crate::ui_format!(locale, "<h2>待核对订单</h2><p>这笔 {} GB 订单已超过付款窗口，付款结果仍待核对。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>", "<h2>Order awaiting reconciliation</h2><p>This {} GB order is past its payment window. The payment result still needs verification. <a href=\"/account/traffic/orders/{}\">View order</a></p>",
                     pending.quantity_gb, pending.id
                 ));
             }
@@ -628,9 +650,9 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             );
             let currency = &billing.config.currency;
             let expiry = commerce::expiry_label(end, offset).unwrap_or_else(|_| period.clone());
-            html.push_str(&format!("<h2>购买流量</h2><p>每 GB {price} {currency}（税前），到期时间 {expiry}。</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>我确认流量在本月末到期。</label><button>创建订单</button></form>"));
+            html.push_str(&crate::ui_format!(locale, "<h2>购买流量</h2><p>每 GB {price} {currency}（税前），到期时间 {expiry}。</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>我确认流量在本月末到期。</label><button>创建订单</button></form>", "<h2>Purchase traffic</h2><p>{price} {currency} per GB before tax; expires {expiry}.</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>I confirm traffic expires at the end of this month.</label><button>Create order</button></form>"));
         }
-        html.push_str("<h2>订单记录</h2><ul>");
+        html.push_str(locale.pick("<h2>订单记录</h2><ul>", "<h2>Order history</h2><ul>"));
         for order in orders {
             use std::fmt::Write;
             let _ = write!(
@@ -643,8 +665,8 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         }
         html.push_str("</ul>");
     }
-    html.push_str(ACCOUNT_FOOTER);
-    page("账户", &html).into_response()
+    html.push_str(&account_footer);
+    page(locale.pick("账户", "Account"), &html).into_response()
 }
 
 async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Response {
@@ -767,24 +789,25 @@ async fn order_action(
 }
 
 fn checkout_link(url: &str, detail: &str) -> Response {
+    let l = crate::site::Locale::current();
     let url = manage::escape(url);
-    page("付款", &format!(
-        r#"<h1>付款</h1><p><a href="{url}" rel="noreferrer">前往 Waffo 收银台</a></p><p><a href="{detail}">返回订单</a></p>"#
+    page(l.pick("付款", "Payment"), &crate::ui_format!(l, r#"<h1>付款</h1><p><a href="{url}" rel="noreferrer">前往 Waffo 收银台</a></p><p><a href="{detail}">返回订单</a></p>"#, r#"<h1>Payment</h1><p><a href="{url}" rel="noreferrer">Go to Waffo checkout</a></p><p><a href="{detail}">Back to order</a></p>"#
     )).into_response()
 }
 
 fn order_failure(error: Error, detail: &str) -> Response {
+    let l = crate::site::Locale::current();
     let message = match error {
-        Error::Expired => "付款链接已过期。若已经付款，请等待到账；若已取消，可在订单页核对。",
+        Error::Expired => l.pick("付款链接已过期。若已经付款，请等待到账；若已取消，可在订单页核对。", "The payment link expired. If you paid, wait for the balance to arrive; if cancelled, verify on the order page."),
         Error::CancellationUnconfirmed => {
-            "支付平台还没有确认订单已取消。请在收银台取消后，再回到订单页核对。"
+            l.pick("支付平台还没有确认订单已取消。请在收银台取消后，再回到订单页核对。", "The payment provider has not confirmed cancellation. Cancel at checkout, then return here to verify.")
         }
-        Error::Conflict => "订单状态已变化，请返回订单页查看。",
-        _ => "暂时无法打开收银台，订单仍可在订单页查看。",
+        Error::Conflict => l.pick("订单状态已变化，请返回订单页查看。", "The order status changed. Return to the order page."),
+        _ => l.pick("暂时无法打开收银台，订单仍可在订单页查看。", "Cannot open checkout right now. The order remains available on its page."),
     };
     let mut reply = page(
-        "订单暂未完成",
-        &format!(r#"<h1>订单暂未完成</h1><p>{message}</p><p><a href="{detail}">返回订单</a></p>"#),
+        l.pick("订单暂未完成", "Order not complete"),
+        &crate::ui_format!(l, r#"<h1>订单暂未完成</h1><p>{message}</p><p><a href="{detail}">返回订单</a></p>"#, r#"<h1>Order not complete</h1><p>{message}</p><p><a href="{detail}">Back to order</a></p>"#),
     )
     .into_response();
     *reply.status_mut() = failure(error).status();
@@ -792,21 +815,28 @@ fn order_failure(error: Error, detail: &str) -> Response {
 }
 
 fn order_state(order: &Order, timestamp: u64) -> &'static str {
+    let l = crate::site::Locale::current();
     match order.state {
-        OrderState::Reserved if timestamp >= order.checkout_deadline => "付款窗口已结束，待核对",
-        OrderState::Reserved => "待付款",
-        OrderState::Paid => "已付款",
-        OrderState::Granted => "已到账",
-        OrderState::PaidExpired => "已付款，流量已过期",
-        OrderState::Cancelled => "已取消",
+        OrderState::Reserved if timestamp >= order.checkout_deadline => l.pick(
+            "付款窗口已结束，待核对",
+            "Payment window closed; verification pending",
+        ),
+        OrderState::Reserved => l.pick("待付款", "Awaiting payment"),
+        OrderState::Paid => l.pick("已付款", "Paid"),
+        OrderState::Granted => l.pick("已到账", "Credited"),
+        OrderState::PaidExpired => l.pick("已付款，流量已过期", "Paid, traffic expired"),
+        OrderState::Cancelled => l.pick("已取消", "Cancelled"),
     }
 }
 
 fn order_page(order: &Order, detail: &str) -> Response {
+    let l = crate::site::Locale::current();
     let timestamp = commerce::now();
     let base = commerce::amount(order.base_minor, order.currency_decimals);
-    let mut html = format!(
+    let mut html = crate::ui_format!(
+        l,
         "<h1>订单</h1><p>{} GB，{} {}（税前），{}</p>",
+        "<h1>Order</h1><p>{} GB，{} {} (before tax)，{}</p>",
         order.quantity_gb,
         base,
         order.currency,
@@ -816,28 +846,33 @@ fn order_page(order: &Order, detail: &str) -> Response {
         if let Ok(deadline) =
             commerce::expiry_label(order.checkout_deadline, order.utc_offset_minutes)
         {
-            html.push_str(&format!("<p>付款入口截止：{deadline}</p>"));
+            html.push_str(&crate::ui_format!(
+                l,
+                "<p>付款入口截止：{deadline}</p>",
+                "<p>Checkout deadline: {deadline}</p>"
+            ));
         }
         if timestamp < order.checkout_deadline {
-            html.push_str(&format!(
-                r#"<form method="post" action="{detail}/checkout"><button>打开收银台</button></form>"#
+            html.push_str(&crate::ui_format!(l, r#"<form method="post" action="{detail}/checkout"><button>打开收银台</button></form>"#, r#"<form method="post" action="{detail}/checkout"><button>Open checkout</button></form>"#
             ));
         } else {
-            html.push_str("<p>本订单已超过付款窗口，付款结果仍待支付平台确认。若已付款但迟迟未到账，请联系管理员并提供本订单链接与支付凭证。</p>");
+            html.push_str(l.pick("<p>本订单已超过付款窗口，付款结果仍待支付平台确认。若已付款但迟迟未到账，请联系管理员并提供本订单链接与支付凭证。</p>", "<p>The payment window has closed and the payment provider still needs to confirm the result. If paid but not credited, contact the administrator with this order link and payment receipt.</p>"));
             if order.session_id.is_none() || order.session_expires_at.is_none() {
-                html.push_str("<p>此订单暂时无法自动核对，请联系管理员并提供订单链接。</p>");
+                html.push_str(l.pick("<p>此订单暂时无法自动核对，请联系管理员并提供订单链接。</p>", "<p>This order cannot currently be reconciled automatically. Contact the administrator with the order link.</p>"));
             } else if order
                 .session_expires_at
                 .is_some_and(|expiry| timestamp >= expiry.saturating_add(60))
             {
-                html.push_str(&format!(
-                    r#"<form method="post" action="{detail}/reconcile"><button>核对已取消订单</button></form>"#
+                html.push_str(&crate::ui_format!(l, r#"<form method="post" action="{detail}/reconcile"><button>核对已取消订单</button></form>"#, r#"<form method="post" action="{detail}/reconcile"><button>Verify cancelled order</button></form>"#
                 ));
             }
         }
     }
-    html.push_str(r#"<p><a href="/account/traffic">返回流量与订单</a></p>"#);
-    page("订单", &html).into_response()
+    html.push_str(l.pick(
+        r#"<p><a href="/account/traffic">返回流量与订单</a></p>"#,
+        r#"<p><a href="/account/traffic">Back to traffic and orders</a></p>"#,
+    ));
+    page(l.pick("订单", "Order"), &html).into_response()
 }
 
 async fn order(
@@ -1095,6 +1130,11 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/healthz", get(|| async { "ok\n" }))
         .layer(DefaultBodyLimit::max(commerce::pancake::MAX_WEBHOOK));
+    let router = if site::standalone(&app) {
+        router.route("/appearance", get(site::appearance))
+    } else {
+        router
+    };
     let router = if let Some(frontend) = frontend {
         router.merge(frontend)
     } else {
@@ -1104,6 +1144,10 @@ fn router(app: Arc<App>) -> Router {
         .layer(middleware::from_fn_with_state(
             app.clone(),
             passkeys::prefer,
+        ))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            site::appearance_scope,
         ))
         .layer(middleware::from_fn(response_headers))
         .with_state(app)

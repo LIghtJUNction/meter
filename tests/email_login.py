@@ -43,6 +43,37 @@ def main(binary):
         launcher.chmod(0o700)
         site = Meter(launcher, root / "site", "https://relay.example.invalid", keys)
         try:
+            # Presentation-only preference: no identity creation, auth, or consent.
+            status, headers, _ = site.request("/appearance?language=en&theme=dark")
+            assert status == 303 and headers["Location"] == "/appearance"
+            cookies = headers.get_all("Set-Cookie")
+            assert len(cookies) == 1 and cookies[0].startswith("ssmcp_appearance=en.dark;")
+            assert "Secure" in cookies[0] and "HttpOnly" in cookies[0] and "SameSite=Strict" in cookies[0]
+            pref = cookies[0].split(";", 1)[0]
+            assert site.request("/appearance?language=unexpected&theme=dark")[0] == 400
+            assert site.request("/appearance?language=en&theme=unexpected")[0] == 400
+            for route, text in (("/", "Your devices."),
+                                ("/account", "Welcome back"),
+                                ("/account/email", "Email sign-in"),
+                                ("/account/email?verify=1", "Verification code"),
+                                ("/appearance", "Appearance and language")):
+                status, _, html = site.request(route, pref)
+                assert status == 200 and 'lang="en"' in html and 'data-theme="dark"' in html and text in html, route
+            assert site.request("/account/mounts", pref)[0] == 303
+            fake = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-923")
+            assert site.request("/account", fake)[0] == 200
+            authenticated = fake + "; " + pref
+            for route, text in (("/account", "Browse mounts"),
+                                ("/_/profile", "Profile visibility"),
+                                ("/_/collaboration", "Collaboration"),
+                                ("/_/shares", "My shares")):
+                status, _, html = site.request(route, authenticated)
+                assert status == 200 and text in html and 'lang="en"' in html, route
+            status, _, html = site.request("/_/profile", fake)
+            assert status == 200 and "用户可见性" in html and 'data-theme="system"' in html
+            status, _, html = site.request("/account", "ssmcp_appearance=zh.light")
+            assert status == 200 and "欢迎回来" in html and 'data-theme="light"' in html
+
             status, headers, _ = site.request("/account/mounts")
             assert status == 303 and headers["Location"] == "/account/email"
             status, _, html = site.request("/account/email")

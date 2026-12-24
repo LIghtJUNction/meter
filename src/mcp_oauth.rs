@@ -1281,12 +1281,14 @@ fn consent_script(prefix: &str) -> (String, String) {
     if prefix != "/oauth" {
         return (String::new(), String::new());
     }
+    let recovery = crate::site::Locale::current()
+        .pick("检查当前授权请求", "Check current authorization request");
     let checksum = data_encoding::BASE64
         .encode(digest::digest(&digest::SHA256, STANDALONE_CONSENT_SCRIPT.as_bytes()).as_ref());
     (
         format!("; script-src 'sha256-{checksum}'"),
         format!(
-            "<p id=ssmcp-oauth-consent-status role=status></p><p id=ssmcp-oauth-consent-recovery hidden><a href=\"/oauth/consent?check=1\">检查当前授权请求</a></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
+            "<p id=ssmcp-oauth-consent-status role=status></p><p id=ssmcp-oauth-consent-recovery hidden><a href=\"/oauth/consent?check=1\">{recovery}</a></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
         ),
     )
 }
@@ -1299,11 +1301,12 @@ fn consent_check_unavailable(check: bool, status: StatusCode) -> Response {
             failure("invalid_request")
         };
     }
+    let l = crate::site::Locale::current();
     let mut response = (
         status,
         crate::site::page(
-            "检查授权请求",
-            "<h1>当前授权请求已结束或不可用</h1><p>请求可能已完成、过期或会话已失效。请返回发起连接的 App 查看连接状态；若仍未连接，请在 App 重新发起授权。</p><p>此页面不会重新提交授权或发放凭证。</p>",
+            l.pick("检查授权请求","Check authorization"),
+            l.pick("<h1>当前授权请求已结束或不可用</h1><p>请求可能已完成、过期或会话已失效。请返回发起连接的 App 查看连接状态；若仍未连接，请在 App 重新发起授权。</p><p>此页面不会重新提交授权或发放凭证。</p>", "<h1>Authorization request ended or unavailable</h1><p>The request may have completed or expired, or the session may no longer be valid. Return to the requesting app to check the connection. If it is still disconnected, start authorization again in the app.</p><p>This page does not resubmit authorization or issue credentials.</p>"),
         ),
     )
         .into_response();
@@ -1332,10 +1335,12 @@ fn manual_callback_available(prefix: &str, headers: &HeaderMap, flow: &Pending) 
 }
 
 fn manual_callback_page(location: &str) -> Response {
+    let l = crate::site::Locale::current();
     let mut response = crate::site::page(
-        "授权已确认",
-        &format!(
+        l.pick("授权已确认", "Authorization confirmed"),
+        &crate::ui_format!(l,
             "<h1>授权已确认</h1><p>请点击下方链接返回发起连接的 App，完成剩余连接步骤。此链接短时有效；过期后请从 App 重新发起授权。</p><p><a id=ssmcp-oauth-return-app href=\"{}\" rel=\"noreferrer\" referrerpolicy=\"no-referrer\">返回 App</a></p>",
+            "<h1>Authorization confirmed</h1><p>Return to the requesting app using the link below to finish connecting. This link expires shortly; after expiration, start authorization again in the app.</p><p><a id=ssmcp-oauth-return-app href=\"{}\" rel=\"noreferrer\" referrerpolicy=\"no-referrer\">Return to app</a></p>",
             escape(location)
         ),
     )
@@ -1414,7 +1419,10 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
     let mut detail = String::new();
-    let mut button = "授权";
+    let l = crate::site::Locale::current();
+    let title = l.pick("授权连接", "Authorize connection");
+    let requests = l.pick("请求访问", "requests access to");
+    let mut button = l.pick("授权", "Authorize");
     if flow.scope == Scope::Publish {
         let name = flow
             .resource
@@ -1434,21 +1442,24 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
             match directory.connection_name_status(name) {
                 ("available", _) => {
                     detail = format!(
-                        "<p>连接名 <code>{}</code> 尚未注册。可以注册到当前账号，或关闭此页后换一个名字重新连接。</p>",
-                        escape(name)
+                        "<p>{} <code>{}</code> {}</p>",
+                        l.pick("连接名", "Connection name"),
+                        escape(name),
+                        l.pick("尚未注册。可以注册到当前账号，或关闭此页后换一个名字重新连接。", "is not registered. Register it to this account, or close this page and reconnect with another name.")
                     );
-                    button = "注册并授权";
+                    button = l.pick("注册并授权", "Register and authorize");
                 }
                 ("registered" | "verify", _) => {
-                    detail = "<p>此连接名不属于当前账号，请关闭此页并换一个名字。</p>".into();
-                    button = "返回 SSMCP";
+                    detail = l.pick("<p>此连接名不属于当前账号，请关闭此页并换一个名字。</p>", "<p>This connection name does not belong to this account. Close this page and choose another name.</p>").into();
+                    button = l.pick("返回 SSMCP", "Return to SSMCP");
                 }
                 (_, reason) => {
                     detail = format!(
-                        "<p>连接名无效。{}</p>",
+                        "<p>{} {}</p>",
+                        l.pick("连接名无效。", "Invalid connection name."),
                         escape(reason.as_deref().unwrap_or_default())
                     );
-                    button = "返回 SSMCP";
+                    button = l.pick("返回 SSMCP", "Return to SSMCP");
                 }
             }
         }
@@ -1460,32 +1471,43 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     };
     let controls = if flow.terminal_approval.is_some() {
         let description = match flow.scope {
-            Scope::Publish => "发布所选终端，仅允许当前账号访问。",
-            Scope::Mcp => "访问当前账号亲自发布的终端，并在其设备上执行命令。",
+            Scope::Publish => l.pick(
+                "发布所选终端，仅允许当前账号访问。",
+                "Publish the selected terminal; only this account may access it.",
+            ),
+            Scope::Mcp => l.pick(
+                "访问当前账号亲自发布的终端，并在其设备上执行命令。",
+                "Access terminals published by this account and execute commands on their devices.",
+            ),
         };
+        let allow_terminal = l.pick("允许终端访问", "Allow terminal access");
+        let deny = l.pick("拒绝", "Deny");
         format!(
-            r#"<p>{description}</p><button type=submit name=terminal value=approve>允许终端访问</button> <button type=submit name=terminal value=deny>拒绝</button>"#
+            r#"<p>{description}</p><button type=submit name=terminal value=approve>{allow_terminal}</button> <button type=submit name=terminal value=deny>{deny}</button>"#
         )
     } else if flow
         .management
         .as_deref()
         .is_some_and(|a| a.ends_with("#account"))
     {
-        r#"<p>允许此应用访问挂载资源、调用允许的工具，查看和批准或拒绝授权请求、资源共享与权限变更。</p>
+        l.pick(r#"<p>允许此应用访问挂载资源、调用允许的工具，查看和批准或拒绝授权请求、资源共享与权限变更。</p>
         <p>应用还可以查看账户、修改用户名、查看流量和订单、预订流量、打开收银台、查看会话并撤销其他客户端的续期权限。实际付款需单独确认。</p>
         <p>如果你是管理员，应用还能查看用户列表、封禁或解封用户、调整额度和编辑服务器公告。授权最长持续 30 天。</p>
-        <button type=submit name=management value=account>允许访问 MCP 并管理审批与账户</button> <button type=submit name=management value=deny>拒绝</button>"#.to_owned()
+        <button type=submit name=management value=account>允许访问 MCP 并管理审批与账户</button> <button type=submit name=management value=deny>拒绝</button>"#, r#"<p>Allow this app to access mounted resources, call permitted tools, and view, approve or deny authorization requests, resource sharing and permission changes.</p>
+        <p>It may also view the account, change the username, view traffic and orders, reserve traffic, open checkout, view sessions and revoke other clients’ renewal permissions. Payment requires separate confirmation.</p>
+        <p>If you are an administrator, the app may also list users, block or unblock users, adjust quotas and edit server announcements. Authorization lasts up to 30 days.</p>
+        <button type=submit name=management value=account>Allow MCP access, approvals and account management</button> <button type=submit name=management value=deny>Deny</button>"#).to_owned()
     } else if flow.management.is_some() {
-        r#"<p>应用可访问挂载资源、调用允许的工具，并能查看、批准或拒绝确认请求、资源共享和权限变更。授权最长持续 30 天。</p><button type=submit name=management value=yes>允许访问 MCP 并管理审批</button> <button type=submit name=management value=deny>拒绝</button>"#.to_owned()
+        l.pick(r#"<p>应用可访问挂载资源、调用允许的工具，并能查看、批准或拒绝确认请求、资源共享和权限变更。授权最长持续 30 天。</p><button type=submit name=management value=yes>允许访问 MCP 并管理审批</button> <button type=submit name=management value=deny>拒绝</button>"#, r#"<p>The app may access mounted resources, call permitted tools, and view, approve or deny confirmation requests, resource sharing and permission changes. Authorization lasts up to 30 days.</p><button type=submit name=management value=yes>Allow MCP access and approval management</button> <button type=submit name=management value=deny>Deny</button>"#).to_owned()
     } else if manual_callback_available(prefix, &headers, flow) {
         // Default is unchanged. This second button explicitly selects a
         // manual handoff for browsers that cannot follow a callback chain.
-        "<button type=submit>授权</button> <button type=submit name=return_mode value=manual>授权并手动返回 App</button><p>若自动返回卡住，可以在 App 重新发起连接并选择手动返回。</p>".to_owned()
+        l.pick("<button type=submit>授权</button> <button type=submit name=return_mode value=manual>授权并手动返回 App</button><p>若自动返回卡住，可以在 App 重新发起连接并选择手动返回。</p>", "<button type=submit>Authorize</button> <button type=submit name=return_mode value=manual>Authorize and return manually</button><p>If the automatic return stalls, start the connection again in the app and choose manual return.</p>").to_owned()
     } else {
         format!("<button>{button}</button>")
     };
     let flow_expires = flow.expires;
-    let mut response = crate::site::document("授权连接", layout, &format!("<h1>授权连接</h1><p>{} 请求访问 <code>{}</code></p>{detail}<form id=ssmcp-oauth-consent method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\">{controls}</form>{script_html}",
+    let mut response = crate::site::document(title, layout, &format!("<h1>{title}</h1><p>{} {requests} <code>{}</code></p>{detail}<form id=ssmcp-oauth-consent method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\">{controls}</form>{script_html}",
         escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
     response
         .headers_mut()

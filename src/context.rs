@@ -281,6 +281,7 @@ fn index(app: &App, actor: &str, base: &str, out: &mut String) -> Result<()> {
 }
 
 fn page(app: &App, actor: &str, path: &str, draft: Option<&str>) -> Result<Response> {
+    let l = crate::site::Locale::current();
     let doc = Document::parse(path)?;
     let current = doc.read(app, actor)?;
     let revision = skills::revision(current.as_deref().unwrap_or(""));
@@ -293,14 +294,25 @@ fn page(app: &App, actor: &str, path: &str, draft: Option<&str>) -> Result<Respo
         "/account/mounts"
     };
     let admin = if app.is_admin(actor) {
-        format!(r#"<a href="{}">用户管理</a>"#, app.admin_path())
+        crate::ui_format!(
+            l,
+            r#"<a href="{}">用户管理</a>"#,
+            r#"<a href="{}">User administration</a>"#,
+            app.admin_path()
+        )
     } else {
         String::new()
     };
     let scope = match base {
-        "" => "服务器 · 对本站用户生效",
-        USER => "个人 · 仅当前账号",
-        _ => "设备 · 仅当前账号的这台设备",
+        "" => l.pick(
+            "服务器 · 对本站用户生效",
+            "Server · applies to users of this site",
+        ),
+        USER => l.pick("个人 · 仅当前账号", "Personal · this account only"),
+        _ => l.pick(
+            "设备 · 仅当前账号的这台设备",
+            "Device · this device of the current account only",
+        ),
     };
     let mut links = String::new();
     if app.is_admin(actor) || doc.base.is_empty() {
@@ -312,12 +324,12 @@ fn page(app: &App, actor: &str, path: &str, draft: Option<&str>) -> Result<Respo
         index(app, actor, &format!("/_hosts/{device}"), &mut links)?;
     }
     let remove = if current.is_some() && path != "/AGENTS.md" {
-        r#"<details><summary>移除文件</summary><button name="action" value="remove">确认移除</button></details>"#
+        l.pick(r#"<details><summary>移除文件</summary><button name="action" value="remove">确认移除</button></details>"#, r#"<details><summary>Remove file</summary><button name="action" value="remove">Confirm removal</button></details>"#)
     } else {
         ""
     };
     let message = if draft.is_some() {
-        "<p role=alert>文件已变更。下方保留了你的草稿，请在新标签中打开当前版本，合并后再保存。</p>"
+        l.pick("<p role=alert>文件已变更。下方保留了你的草稿，请在新标签中打开当前版本，合并后再保存。</p>", "<p role=alert>The file changed. Your draft remains below; open the current version in a new tab, merge and save.</p>")
     } else {
         ""
     };
@@ -326,7 +338,8 @@ fn page(app: &App, actor: &str, path: &str, draft: Option<&str>) -> Result<Respo
     } else {
         site::Layout::Account
     };
-    let body = format!(
+    let body = crate::ui_format!(
+        l,
         r#"<h1>云端上下文</h1>
 <p>先读服务器规则，再读个人和设备规则。技能按需读取，文件内容不会授予权限。</p>
 <nav class="account-nav" aria-label="上下文入口"><a href="{devices}">选择在线设备</a>{admin}</nav>
@@ -341,14 +354,33 @@ fn page(app: &App, actor: &str, path: &str, draft: Option<&str>) -> Result<Respo
 <button>打开 SKILL.md</button></form></details>
 <details><summary>按路径打开或新建</summary>
 <form method="get" action="{route}"><label>规则或技能的完整路径 <input name="path" size="48" required value="{path}"></label><button>打开</button></form>
-<p>离线设备也可以预先配置，例如 <code>/_hosts/light/AGENTS.md</code>。</p></details>"#
+<p>离线设备也可以预先配置，例如 <code>/_hosts/light/AGENTS.md</code>。</p></details>"#,
+        r#"<h1>Cloud context</h1>
+<p>Read server rules first, followed by personal and device rules. Skills are read on demand; file contents do not grant permissions.</p>
+<nav class="account-nav" aria-label="Context navigation"><a href="{devices}">Select online device</a>{admin}</nav>
+<nav class="account-nav context-files" aria-label="Rules and skills">{links}</nav>
+<h2 class="context-title">{path}</h2><p>{scope}</p>{message}<form method="post" action="{route}">
+<input type="hidden" name="path" value="{path}"><input type="hidden" name="revision" value="{revision}">
+<label for="body">Markdown · Up to 64 KiB</label><br><textarea id="body" name="markdown" rows="18" cols="80">
+{markdown}</textarea><button name="action" value="save">Save</button>{remove}</form>
+<details><summary>Add skill at this level</summary>
+<form method="get" action="{route}"><input type="hidden" name="base" value="{base}">
+<label>Skill name <input name="skill" placeholder="demo" required maxlength="64" pattern="[A-Za-z0-9_][A-Za-z0-9_.\\-]*"></label>
+<button>Open SKILL.md</button></form></details>
+<details><summary>Open or create by path</summary>
+<form method="get" action="{route}"><label>Full path to rule or skill <input name="path" size="48" required value="{path}"></label><button>Open</button></form>
+<p>Offline devices can be configured in advance, for example <code>/_hosts/light/AGENTS.md</code>。</p></details>"#
     );
     let status = if draft.is_some() {
         StatusCode::CONFLICT
     } else {
         StatusCode::OK
     };
-    Ok((status, site::document("云端上下文", layout, &body)).into_response())
+    Ok((
+        status,
+        site::document(l.pick("云端上下文", "Cloud context"), layout, &body),
+    )
+        .into_response())
 }
 
 async fn edit(

@@ -261,3 +261,21 @@ summary { cursor: pointer; }
     .account main:has(> .signin) { padding-inline: 1.15rem; }
     .signin-heading { margin-bottom: 1.5rem; }
 }
+
+/* Explicit preferences override OS colors without scripts or auth state. */
+:root[data-theme="light"] {
+    color-scheme: light;
+    --page: #faf9f6; --ink: #25241f; --text: #4e4b43; --muted: #6b685e;
+    --line: #dedbd2; --code: #f0eee8; --hover: #f1efe9;
+}
+:root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #191917; --ink: #e9e7e1; --text: #d0cdc3; --muted: #aba79c;
+    --line: #3d3b35; --code: #23231f; --hover: #22221e;
+}
+:root[data-theme="light"] .signin { --action: #282b27; --action-ink: #fffdf8; --field: #efede7; }
+:root[data-theme="dark"] .signin { --action: #e8e8df; --action-ink: #242622; --field: #25251f; }
+.masthead > a[href="/appearance"] { color: var(--muted); font-size: .84rem; text-decoration: none; }
+.appearance-form { display: grid; max-width: 25rem; gap: .6rem; }
+.appearance-form select { font: inherit; padding: .65rem; border: 1px solid var(--line); background: var(--page); color: var(--ink); border-radius: .5rem; }
+.appearance-form button { justify-self: start; margin-top: .9rem; }

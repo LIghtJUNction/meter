@@ -91,10 +91,10 @@ enum Kind {
 }
 
 impl Entry {
-    fn label(&self) -> &'static str {
+    fn label(&self, l: crate::site::Locale) -> &'static str {
         match self.kind {
-            Kind::Directory => "目录",
-            Kind::File => "文件",
+            Kind::Directory => l.pick("目录", "Directory"),
+            Kind::File => l.pick("文件", "File"),
         }
     }
 }
@@ -249,6 +249,7 @@ async fn browse(
 
 /// Only the signed-in owner sees this selection. Reuse the normal permission-filtered listing.
 pub(super) async fn selection(app: &App, token: &str, path: &str, action: &str) -> Option<String> {
+    let l = crate::site::Locale::current();
     if !valid_path(path) || (path != DEVICES && publisher_target(path).is_none()) {
         return None;
     }
@@ -259,12 +260,17 @@ pub(super) async fn selection(app: &App, token: &str, path: &str, action: &str) 
     else {
         return None;
     };
-    let mut html = String::from("<fieldset><legend>勾选本次授权的资源</legend>");
+    let mut html = String::from(l.pick(
+        "<fieldset><legend>勾选本次授权的资源</legend>",
+        "<fieldset><legend>Select resources for this grant</legend>",
+    ));
     if path != DEVICES {
         let parent = path.rsplit_once('/')?.0;
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             html,
             r#"<p><a href="{}">上一级</a> · <code>{}</code></p>"#,
+            r#"<p><a href="{}">Up one level</a> · <code>{}</code></p>"#,
             link(action, parent),
             escape(path)
         );
@@ -280,13 +286,15 @@ pub(super) async fn selection(app: &App, token: &str, path: &str, action: &str) 
                 html,
                 r#"<label><input type="checkbox" name="scope" value="{}"> {label} · {}</label>"#,
                 escape(&full),
-                entry.label()
+                entry.label(l)
             );
         }
         if entry.kind == Kind::Directory {
-            let _ = write!(
+            let _ = crate::ui_write!(
+                l,
                 html,
                 r#"<a href="{}">进入 {label}</a>"#,
+                r#"<a href="{}">Open {label}</a>"#,
                 link(action, &full)
             );
         }
@@ -523,6 +531,7 @@ fn render(
     view: View,
     contents: std::result::Result<Contents, BrowseError>,
 ) -> Response {
+    let l = crate::site::Locale::current();
     let current = match view {
         View::Directory => link(page, path),
         View::File => preview_link(page, path),
@@ -531,12 +540,21 @@ fn render(
         "/",
         |(parent, _)| if parent.is_empty() { "/" } else { parent },
     );
-    let mut html = r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
+    let mut html = l.pick(r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#,r#"<h1>Mounts</h1><div class="browser" aria-label="Mount directory" role="region"><div class="toolbar"><nav aria-label="Current path">"#).to_owned();
     if path == DEVICES || path == "/" {
-        html.push_str(r#"<span aria-current="page">设备</span>"#);
+        html.push_str(l.pick(
+            r#"<span aria-current="page">设备</span>"#,
+            r#"<span aria-current="page">Device</span>"#,
+        ));
     } else {
         let mut prefix = String::new();
-        let _ = write!(html, r#"<a href="{}">设备</a>"#, link(page, DEVICES));
+        let _ = crate::ui_write!(
+            l,
+            html,
+            r#"<a href="{}">设备</a>"#,
+            r#"<a href="{}">Device</a>"#,
+            link(page, DEVICES)
+        );
         if let Some(device_path) = path.strip_prefix("/_hosts/") {
             prefix.push_str(DEVICES);
             push_breadcrumbs(&mut html, &mut prefix, device_path, page);
@@ -546,9 +564,21 @@ fn render(
     }
     html.push_str(r#"</nav><div class="actions">"#);
     if path != DEVICES && path != "/" {
-        let _ = write!(html, r#"<a href="{}">上一级</a>"#, link(page, parent));
+        let _ = crate::ui_write!(
+            l,
+            html,
+            r#"<a href="{}">上一级</a>"#,
+            r#"<a href="{}">Up one level</a>"#,
+            link(page, parent)
+        );
         if parent != DEVICES {
-            let _ = write!(html, r#"<a href="{}">所有设备</a>"#, link(page, DEVICES));
+            let _ = crate::ui_write!(
+                l,
+                html,
+                r#"<a href="{}">所有设备</a>"#,
+                r#"<a href="{}">All devices</a>"#,
+                link(page, DEVICES)
+            );
         }
     }
     if let Some((device, "/")) = publisher_target(path)
@@ -560,16 +590,23 @@ fn render(
             "/account/context"
         };
         let href = link(editor, &format!("{device}/AGENTS.md"));
-        let _ = write!(html, r#"<a href="{href}">设备规则</a>"#);
+        let _ = crate::ui_write!(
+            l,
+            html,
+            r#"<a href="{href}">设备规则</a>"#,
+            r#"<a href="{href}">Device rules</a>"#
+        );
     }
     let access_prefix = if page == HOSTED_PAGE {
         "/ssmcp/_"
     } else {
         "/_"
     };
-    let _ = write!(
+    let _ = crate::ui_write!(
+        l,
         html,
         r#"<a href="{}">用户</a><a href="{page}?path=%2F_teams">团队</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/shares">分享</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
+        r#"<a href="{}">Users</a><a href="{page}?path=%2F_teams">Teams</a><a href="{access_prefix}/collaboration">Collaboration</a><a href="{access_prefix}/shares">Shares</a><a href="{access_prefix}/profile">Visibility</a><a href="{current}">Refresh</a></div></div>"#,
         link(page, "/_users")
     );
 
@@ -584,24 +621,37 @@ fn render(
         }
         Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == DEVICES => (
             StatusCode::OK,
-            "这个账号目前没有在线的设备。请确认发布端已连接。",
+            l.pick(
+                "这个账号目前没有在线的设备。请确认发布端已连接。",
+                "No online devices for this account. Check the publisher connection.",
+            ),
         ),
         Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == "/" => (
             StatusCode::OK,
-            "当前没有可浏览的挂载。发布端可能离线，也可能尚未挂载资源。",
+            l.pick(
+                "当前没有可浏览的挂载。发布端可能离线，也可能尚未挂载资源。",
+                "No browsable mounts. The publisher may be offline or have no mounted resources.",
+            ),
         ),
-        Ok(Contents::Listing(listing)) if listing.entries.is_empty() => {
-            (StatusCode::OK, "此目录为空。")
-        }
+        Ok(Contents::Listing(listing)) if listing.entries.is_empty() => (
+            StatusCode::OK,
+            l.pick("此目录为空。", "This directory is empty."),
+        ),
         Ok(Contents::Listing(listing)) => {
             let count = listing.entries.len();
             let summary = if path == DEVICES {
-                format!("{count} 台在线设备 · 选择设备查看挂载")
+                format!(
+                    "{count} {}",
+                    l.pick(
+                        "台在线设备 · 选择设备查看挂载",
+                        "online devices · Select a device to browse mounts"
+                    )
+                )
             } else {
-                format!("{count} 项")
+                format!("{count} {}", l.pick("项", "items"))
             };
             let _ = write!(html, r#"<p class="summary">{summary}</p>"#);
-            html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#);
+            html.push_str(l.pick(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#,r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#));
             for entry in listing.entries {
                 let target = child(path, &entry.name);
                 let device_label = (entry.kind == Kind::Directory)
@@ -618,9 +668,9 @@ fn render(
                     &entry.name
                 });
                 let label = if path == DEVICES || device_label.is_some() {
-                    "设备"
+                    l.pick("设备", "Device")
                 } else {
-                    entry.label()
+                    entry.label(l)
                 };
                 let modified = modified_time(entry.modified_at);
                 let permissions = escape(&entry.mode);
@@ -655,13 +705,17 @@ fn render(
                     && !target.starts_with("/_users/me/")
                     && target != "/_users/me"
                 {
-                    format!(
+                    crate::ui_format!(
+                        l,
                         r#"<a href="{}">申请</a>"#,
+                        r#"<a href="{}">Request</a>"#,
                         link(&format!("{access_prefix}/collaboration"), &target)
                     )
                 } else if target.starts_with("/_hosts/") {
-                    format!(
+                    crate::ui_format!(
+                        l,
                         r#"<a href="{}">邀请</a>"#,
+                        r#"<a href="{}">Invite</a>"#,
                         link(&format!("{access_prefix}/collaboration"), &target)
                     )
                 } else {
@@ -670,40 +724,69 @@ fn render(
                 let access = entry.access_url.as_deref().filter(|url| {
                     url.starts_with(&format!("{origin}{access_prefix}/resource?"))
                 }).map(|url| {
-                    let label = if entry.locked { "资源已锁定，打开访问设置" } else if entry.can_manage { "管理访问权限" } else { "查看访问权限" };
-                    let mark = if entry.locked { "🔒" } else { "权限" };
+                    let label = if entry.locked { l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings") } else if entry.can_manage { l.pick("管理访问权限", "Manage access permissions") } else { l.pick("查看访问权限", "View access permissions") };
+                    let mark = if entry.locked { "🔒" } else { l.pick("权限", "Permissions") };
                     format!(r#"<a class="lock-control" href="{}" aria-label="{label}" title="{label}">{mark}</a>"#, escape(url))
-                }).unwrap_or_else(|| if entry.locked { "<span class=\"lock-control\" aria-label=\"已锁定\">🔒</span>".into() } else { String::new() });
-                let _ = write!(
+                }).unwrap_or_else(|| if entry.locked { l.pick("<span class=\"lock-control\" aria-label=\"已锁定\">🔒</span>", "<span class=\"lock-control\" aria-label=\"Locked\">🔒</span>").into() } else { String::new() });
+                let _ = crate::ui_write!(
+                    l,
                     html,
-                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
+                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#,
+                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">Modified</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">Permissions</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
                 );
             }
             html.push_str("</tbody></table>");
             (StatusCode::OK, "")
         }
         Err(BrowseError::HumanAction(url)) => {
-            let _ = write!(
+            let _ = crate::ui_write!(
+                l,
                 html,
                 r#"<section class="status"><p>资源已锁定。请在本站输入口令，完成后返回并刷新。</p><p><a class="button" href="{}">打开解锁页面</a></p></section>"#,
+                r#"<section class="status"><p>Resource locked. Enter the password on this site, then return and refresh.</p><p><a class="button" href="{}">Open unlock page</a></p></section>"#,
                 escape(&url)
             );
             (StatusCode::OK, "")
         }
-        Err(BrowseError::Denied) => (StatusCode::FORBIDDEN, "此资源未授权访问。"),
+        Err(BrowseError::Denied) => (
+            StatusCode::FORBIDDEN,
+            l.pick(
+                "此资源未授权访问。",
+                "Access to this resource is not authorized.",
+            ),
+        ),
         Err(BrowseError::TextUnavailable) => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "无法预览此文件。仅支持不超过 256 KiB 的 UTF-8 文本。",
+            l.pick(
+                "无法预览此文件。仅支持不超过 256 KiB 的 UTF-8 文本。",
+                "Cannot preview this file. Only UTF-8 text up to 256 KiB is supported.",
+            ),
         ),
-        Err(BrowseError::Quota) => (StatusCode::PAYMENT_REQUIRED, "流量额度不足。"),
-        Err(BrowseError::DirectoryMissing) => (StatusCode::NOT_FOUND, "目录已移除或发布端离线。"),
+        Err(BrowseError::Quota) => (
+            StatusCode::PAYMENT_REQUIRED,
+            l.pick("流量额度不足。", "Insufficient traffic quota."),
+        ),
+        Err(BrowseError::DirectoryMissing) => (
+            StatusCode::NOT_FOUND,
+            l.pick(
+                "目录已移除或发布端离线。",
+                "The directory was removed or the publisher is offline.",
+            ),
+        ),
         Err(BrowseError::Unavailable) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "暂时无法读取挂载目录。请稍后刷新。",
+            l.pick(
+                "暂时无法读取挂载目录。请稍后刷新。",
+                "Cannot read mounts right now. Refresh later.",
+            ),
         ),
-        Err(BrowseError::InvalidReply) => {
-            (StatusCode::BAD_GATEWAY, "接收端未返回可识别的挂载目录。")
-        }
+        Err(BrowseError::InvalidReply) => (
+            StatusCode::BAD_GATEWAY,
+            l.pick(
+                "接收端未返回可识别的挂载目录。",
+                "The receiver returned an unrecognized directory listing.",
+            ),
+        ),
     };
     if !message.is_empty() {
         let _ = write!(html, r#"<p class="status">{message}</p>"#);
@@ -712,7 +795,7 @@ fn render(
     (
         status,
         crate::site::document(
-            "挂载资源",
+            l.pick("挂载资源", "Mounts"),
             if page == HOSTED_PAGE {
                 crate::site::Layout::HostedMounts
             } else {

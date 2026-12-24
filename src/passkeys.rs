@@ -168,6 +168,7 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Resp
     if app.passkeys.is_none() || app.publisher_frontend(&headers).is_some() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let locale = crate::site::Locale::current();
     let github = crate::manage::escape(app.github.login_path());
     let login = uri.query().is_some_and(|q| {
         form_urlencoded::parse(q.as_bytes()).any(|(k, v)| k == "login" && v == "1")
@@ -183,29 +184,51 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Resp
             .as_ref()
             .map_or(0, |keys| keys.credentials.len());
         let reset = if count > 0 {
-            r#"<p><button id="remove">移除全部通行密钥</button></p>"#
+            locale.pick(
+                r#"<p><button id="remove">移除全部通行密钥</button></p>"#,
+                r#"<p><button id="remove">Remove all passkeys</button></p>"#,
+            )
         } else {
             ""
         };
         format!(
-            r#"<h1>通行密钥</h1><p>{name} · 已添加 {count} 个</p>
-            <button id="enroll">添加通行密钥</button>{reset}<p><a href="/account">返回账户</a></p>"#
+            r#"<h1>{}</h1><p>{name} · {count} {}</p>
+            <button id="enroll" class="primary">{}</button>{reset}<p><a href="/account">{}</a></p>"#,
+            locale.pick("通行密钥", "Passkeys"),
+            locale.pick("个已添加", "enrolled"),
+            locale.pick("添加通行密钥", "Add passkey"),
+            locale.pick("返回账户", "Back to account"),
         )
     } else if !login && app.subject(&headers).is_some() {
         format!(
-            r#"<h1>管理通行密钥</h1><p>添加或移除通行密钥前，请通过 GitHub 验证账户。</p>
-            <p><a class="button" href="{github}">验证 GitHub 账户</a></p>"#
+            r#"<h1>{}</h1><p class="intro">{}</p>
+            <p><a class="button primary" href="{github}">{}</a></p>"#,
+            locale.pick("管理通行密钥", "Manage passkeys"),
+            locale.pick(
+                "添加或移除通行密钥前，请通过 GitHub 验证账户。",
+                "Verify with GitHub before adding or removing passkeys."
+            ),
+            locale.pick("验证 GitHub 账户", "Verify GitHub account"),
         )
     } else {
         format!(
-            r#"<h1>登录 SSMCP</h1><button id="login">使用通行密钥</button>
-            <p><a href="{github}">用 GitHub 登录</a></p><p>首次使用请先登录 GitHub，在账户中添加通行密钥。</p>"#
+            r#"<h1>{}</h1><p class="intro">{}</p><p><button id="login" class="primary">{}</button></p>
+            <nav class="alternate-methods"><a href="{github}">{}</a><a href="/account">{}</a></nav>"#,
+            locale.pick("登录 SSMCP", "Sign in to SSMCP"),
+            locale.pick(
+                "首次使用请先登录 GitHub，在账户中添加通行密钥。",
+                "First sign in with GitHub and add a passkey in your account."
+            ),
+            locale.pick("使用通行密钥", "Use passkey"),
+            locale.pick("用 GitHub 登录", "GitHub"),
+            locale.pick("其他登录方式", "Other sign-in methods"),
         )
     };
-    let mut response = crate::site::page(
-        "通行密钥",
+    let mut response = crate::site::localized_page(
+        locale,
+        locale.pick("通行密钥", "Passkeys"),
         &format!(
-            r#"{content}
+            r#"<p class="eyebrow">SSMCP / PASSKEY</p>{content}
         <p role="status" id="status"></p><script src="/account/passkeys.js" defer></script>"#
         ),
     )
