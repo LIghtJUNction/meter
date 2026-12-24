@@ -162,6 +162,7 @@ struct App {
     _lease: File,
     traffic: Mutex<TrafficLedger>,
     tool_calls: Option<Mutex<tool_calls::Ledger>>,
+    notification_mail_ready: std::sync::atomic::AtomicBool,
     directory: Mutex<accounts::Directory>,
     access: Mutex<access::State>,
 }
@@ -387,6 +388,7 @@ impl App {
             _lease: lease,
             traffic: Mutex::new(traffic),
             tool_calls,
+            notification_mail_ready: std::sync::atomic::AtomicBool::new(false),
             directory: Mutex::new(directory),
             access: Mutex::new(access),
         })

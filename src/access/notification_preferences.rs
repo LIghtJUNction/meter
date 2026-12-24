@@ -84,14 +84,20 @@ async fn admin_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMa
         title,
         &format!(
             "<h1>{title}</h1><p>{}</p><form class=\"access-form notification-preferences\" method=\"post\" action=\"/account/admin/notifications\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"in_app\" value=\"yes\" {inapp}>{}</label><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {email}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
-            if app.settings.notification_mail_dispatch {
+            if app
+                .notification_mail_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 l.pick("独立设置通知渠道，不会修改任何授权。邮件仅在用户另行同意且绑定有效时尝试投递。","Set channels independently; no approval permissions change. Email attempts require the user's separate consent and current verified binding.")
             } else {
                 l.pick("独立设置通知渠道，不会修改任何授权。邮件开关仅保存配置，投递服务尚未启用。","Set channels independently; no approval permissions change. The email switch stores a preference only; delivery is not yet available.")
             },
             escape(&csrf),
             l.pick("站内通知", "In-app notifications"),
-            if app.settings.notification_mail_dispatch {
+            if app
+                .notification_mail_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 l.pick("允许邮件通知", "Permit email notifications")
             } else {
                 l.pick(
@@ -180,7 +186,10 @@ async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap
         title,
         &format!(
             "<h1>{title}</h1><p>{}</p><p>{}</p><p>{}</p><form class=\"access-form notification-preferences\" method=\"post\" action=\"/account/notification-settings\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"review\" value=\"{}\"><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {checked} {dis}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
-            if app.settings.notification_mail_dispatch {
+            if app
+                .notification_mail_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 l.pick("邮件仅向本人已验证的绑定邮箱尝试投递。可随时取消，重新绑定邮箱后须重新同意。已经发出的邮件无法收回。","Email attempts use your own verified linked address. Opt out any time; relinking requires fresh consent. Previously sent mail cannot be recalled.")
             } else {
                 l.pick("邮件仅向本人已验证的绑定邮箱发送。可随时取消，重新绑定邮箱后须重新同意。当前投递功能尚未启用。","Email is limited to your own verified linked address. Opt out any time; relinking requires fresh consent. Delivery is not yet available.")
@@ -194,7 +203,10 @@ async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap
                 .unwrap_or_else(|| l
                     .pick("请先绑定并验证邮箱。", "Link and verify an email first.")
                     .to_owned()),
-            if !app.settings.notification_mail_dispatch {
+            if !app
+                .notification_mail_ready
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 l.pick(
                     "邮件投递服务尚未启用。",
                     "Email delivery service is not enabled.",

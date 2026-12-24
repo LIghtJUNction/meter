@@ -357,7 +357,16 @@ fn eligible_events(app: &super::App, now: u64) -> crate::Result<BTreeMap<Key, u6
         let Some((kind, recipient)) = event_recipient(action, now) else {
             continue;
         };
-        if !directory.allowed(&action.requester) {
+        let configured_allowed = |subject: &str| {
+            subject
+                .parse::<u64>()
+                .ok()
+                .is_none_or(|id| !app.settings.banned_github_ids.contains(&id))
+        };
+        if !directory.allowed(&action.requester)
+            || !configured_allowed(&action.requester)
+            || !configured_allowed(recipient)
+        {
             continue;
         }
         if action.status == super::Outcome::Pending
@@ -422,7 +431,17 @@ pub(crate) fn start(app: std::sync::Arc<super::App>) -> crate::Result<()> {
     if !crate::site::standalone(&app) || app.settings.lmm_wallet.is_some() || app.email.is_none() {
         return Err("notification_mail_dispatch requires standalone verified email service".into());
     }
-    let outbox = Outbox::open(&app.state_dir)?;
+    let outbox = match Outbox::open(&app.state_dir) {
+        Ok(outbox) => outbox,
+        Err(_) => {
+            // Mail is optional. A corrupt/unavailable private outbox must not
+            // stop authorization, billing, or the in-app approval interface.
+            eprintln!("notification email disabled: outbox unavailable");
+            return Ok(());
+        }
+    };
+    use std::sync::atomic::Ordering;
+    app.notification_mail_ready.store(true, Ordering::Release);
     let queue = std::sync::Arc::new(std::sync::Mutex::new(outbox));
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -431,13 +450,22 @@ pub(crate) fn start(app: std::sync::Arc<super::App>) -> crate::Result<()> {
             ticks.tick().await;
             let a = app.clone();
             let q = queue.clone();
-            let Ok(Ok(Some(key))) = tokio::task::spawn_blocking(move || {
-                let mut q = q.lock().map_err(|_| "outbox busy")?;
-                prepare(&a, &mut q)
+            let prepared = tokio::task::spawn_blocking(move || {
+                let Ok(mut q) = q.lock() else {
+                    return (Err("outbox unavailable".into()), true);
+                };
+                let result = prepare(&a, &mut q);
+                (result, q.failed)
             })
-            .await
-            else {
-                continue;
+            .await;
+            let key = match prepared {
+                Ok((Ok(Some(key)), false)) => key,
+                Ok((_, false)) => continue,
+                _ => {
+                    app.notification_mail_ready.store(false, Ordering::Release);
+                    eprintln!("notification email disabled: outbox worker unavailable");
+                    break;
+                }
             };
             let a = app.clone();
             let k = key.clone();
@@ -461,12 +489,17 @@ pub(crate) fn start(app: std::sync::Arc<super::App>) -> crate::Result<()> {
                 _ => Delivery::PreSendRetry,
             };
             let q = queue.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let done = tokio::task::spawn_blocking(move || {
                 q.lock()
                     .map_err(|_| "outbox busy")?
                     .finish(&key, crate::commerce::now(), result)
             })
             .await;
+            if !matches!(done, Ok(Ok(()))) {
+                app.notification_mail_ready.store(false, Ordering::Release);
+                eprintln!("notification email disabled: outbox result unavailable");
+                break;
+            }
         }
     });
     Ok(())

@@ -225,4 +225,6 @@ per recipient, with limited attempts and no blind retry after ambiguous delivery
 A generic email links to the signed-in collaboration page; no resource path,
 request parameter or device/login code is included. Opt-out cannot recall mail
 already in flight or sent. Unknown provider acceptance is not a delivery
-guarantee; the existing in-app approval flow is authoritative.
+guarantee; the existing in-app approval flow is authoritative. Unavailable or
+corrupt outbox storage disables the optional dispatcher (not the core relay),
+and the settings page reports the inactive delivery service.
