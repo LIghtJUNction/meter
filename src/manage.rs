@@ -311,6 +311,13 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             "<tr><td>{}</td><td>{id}</td><td>{status}</td><td>{remaining}</td><td>",
             escape(&account.name())
         );
+        if app.tool_calls.is_some() {
+            let label = l.pick("工具调用数", "Tool call count");
+            let _ = write!(
+                html,
+                r#"<p><a href="/account/admin/tool-calls?subject={id}">{label}</a></p>"#
+            );
+        }
         if !app.is_admin(id) {
             let (value, label) = if account.banned {
                 ("no", l.pick("解封", "Unblock"))

@@ -43,6 +43,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         include_str!("home.html"),
         account_link = account_link,
         announcement = announcement,
+        tool_calls = crate::tool_calls::display(&app, None),
         lang = locale.language(),
         theme = crate::site::theme(),
         appearance = crate::site::appearance_link(locale),
