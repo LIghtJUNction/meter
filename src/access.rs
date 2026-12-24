@@ -963,6 +963,22 @@ fn recipient_snapshot_valid(directory: &crate::accounts::Directory, action: &Act
 }
 
 fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<Value, StatusCode> {
+    if query.op == "system" {
+        if query.owner.is_some()
+            || query.device.is_some()
+            || query.permission.is_some()
+            || query.action_id.is_some()
+            || !query.entries.is_empty()
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        return crate::system_resources::dispatch(
+            app,
+            actor,
+            query.path.as_deref().ok_or(StatusCode::BAD_REQUEST)?,
+            query.action.ok_or(StatusCode::BAD_REQUEST)?,
+        );
+    }
     if query.op == "context" {
         if query.owner.is_some() || query.device.is_some() {
             return Err(StatusCode::FORBIDDEN);
@@ -1018,6 +1034,11 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
                 "kind":"directory","mode":"0555"})
             })
             .collect::<Vec<_>>();
+        if !directory.public_name_conflict() {
+            entries.push(
+                json!({"name":"public","path":"/_users/public","kind":"directory","mode":"0555"}),
+            );
+        }
         for name in demo::NAMES {
             entries.push(json!({"name":name,"path":format!("/_users/{name}"),"kind":"directory","mode":"0555","test":true}));
         }
@@ -2633,9 +2654,9 @@ mod tests {
             request.recipient = Some("7".into());
             let id = state.insert(request.clone()).unwrap();
             if deleted {
-                directory.delete("7").unwrap();
+                directory.admin_delete("42", "7").unwrap();
             } else {
-                directory.ban("7", true).unwrap();
+                directory.admin_ban("42", "7", true).unwrap();
             }
             assert!(directory.resolve_name("alice").is_none());
             let grants = state.store.view(&resource).grants;

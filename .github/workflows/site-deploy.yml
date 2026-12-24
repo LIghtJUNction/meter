@@ -47,6 +47,7 @@ jobs:
           cargo build --locked
           python3 tests/relay_policy.py target/debug/meter
           python3 tests/cloud_context.py target/debug/meter
+          python3 tests/system_resources.py --meter target/debug/meter
       - name: Build the complete site at the triggering commit
         env:
           SOURCE_COMMIT: ${{ github.sha }}

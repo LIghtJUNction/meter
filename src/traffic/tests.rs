@@ -964,3 +964,89 @@ fn directional_overflow_and_failed_append_never_advance_the_counters() {
         (u64::MAX, u64::MAX, 0)
     );
 }
+
+#[test]
+fn admin_adjustment_receipt_survives_compaction_and_restart() {
+    let temp = Temp::new();
+    let directory = temp.directory();
+    let mut ledger = TrafficLedger::open(&directory).unwrap();
+    let make = |ledger: &mut TrafficLedger, id: &str, mode: QuotaMode, bytes: u64| {
+        ledger.admin_adjust(
+            &directory,
+            "42",
+            SUBJECT,
+            PERIOD,
+            PERIOD,
+            OFFSET,
+            FREE_MONTHLY_TRAFFIC_BYTES,
+            id,
+            mode,
+            bytes,
+        )
+    };
+    let set = make(&mut ledger, "admin-fixture-set", QuotaMode::Set, 50).unwrap();
+    let add = make(&mut ledger, "admin-fixture-add", QuotaMode::Add, 5).unwrap();
+    assert_eq!(set.after, 50);
+    assert_eq!(add.before, 50);
+    assert_eq!(add.after, 55);
+    ledger
+        .reserve(&directory, SUBJECT, PERIOD, OFFSET, 5, false)
+        .unwrap();
+    assert_eq!(quota(&ledger, PERIOD).remaining_bytes, Some(50));
+    assert_eq!(
+        make(&mut ledger, "admin-fixture-add", QuotaMode::Add, 5).unwrap(),
+        add
+    );
+    assert_eq!(
+        make(&mut ledger, "admin-fixture-add", QuotaMode::Add, 6),
+        Err(Problem::Invalid)
+    );
+    assert_eq!(
+        make(&mut ledger, "admin-fixture-sub", QuotaMode::Subtract, 51),
+        Err(Problem::Invalid)
+    );
+    assert_eq!(
+        make(&mut ledger, "admin-fixture-over", QuotaMode::Set, u64::MAX),
+        Err(Problem::Invalid)
+    );
+    ledger.compact(&directory).unwrap();
+    drop(ledger);
+    let mut ledger = TrafficLedger::open(&directory).unwrap();
+    assert_eq!(
+        make(&mut ledger, "admin-fixture-add", QuotaMode::Add, 5).unwrap(),
+        add
+    );
+    assert_eq!(quota(&ledger, PERIOD).remaining_bytes, Some(50));
+    assert_eq!(
+        ledger.admin_adjust(
+            &directory,
+            "42",
+            SUBJECT,
+            PERIOD,
+            NEXT_PERIOD,
+            OFFSET,
+            FREE_MONTHLY_TRAFFIC_BYTES,
+            "admin-fixture-new",
+            QuotaMode::Add,
+            1
+        ),
+        Err(Problem::Invalid)
+    );
+    assert_eq!(
+        ledger
+            .admin_adjust(
+                &directory,
+                "42",
+                SUBJECT,
+                PERIOD,
+                NEXT_PERIOD,
+                OFFSET,
+                FREE_MONTHLY_TRAFFIC_BYTES,
+                "admin-fixture-add",
+                QuotaMode::Add,
+                5
+            )
+            .unwrap(),
+        add
+    );
+}

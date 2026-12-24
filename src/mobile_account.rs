@@ -31,6 +31,13 @@ enum Action {
         subject: String,
         bytes: u64,
     },
+    QuotaAdjust {
+        subject: String,
+        period: String,
+        request_id: String,
+        mode: crate::traffic::QuotaMode,
+        bytes: u64,
+    },
     Purchase {
         nonce: String,
         period: String,
@@ -285,7 +292,8 @@ pub(crate) async fn account(
             .map_err(problem)?;
         }
         Action::Announcement { text } if admin => {
-            super::mutate(app, subject, move |db| db.server_notice(&text))
+            let actor = subject.clone();
+            super::mutate(app, subject, move |db| db.admin_notice(&actor, &text))
                 .await
                 .map_err(problem)?;
         }
@@ -296,11 +304,12 @@ pub(crate) async fn account(
             if app.is_admin(&target) || configured_ban(&app, &target) {
                 return Err(DENIED);
             }
+            let actor = subject.clone();
             super::mutate(app, subject, move |db| {
                 if !db.accounts().contains_key(&target) {
                     return Err(Problem::Invalid);
                 }
-                db.ban(&target, banned)
+                db.admin_ban(&actor, &target, banned)
             })
             .await
             .map_err(problem)?;
@@ -309,29 +318,41 @@ pub(crate) async fn account(
             subject: target,
             bytes,
         } if admin && app.policy.billing.local_quota() => {
-            tokio::task::spawn_blocking(move || {
-                let db = app.directory.lock().map_err(|_| BUSY)?;
-                let budget = app.budget(&target);
-                if !db.allowed(&subject) || !db.accounts().contains_key(&target) || budget.unlimited
-                {
-                    return Err(DENIED);
-                }
-                let (period, _) = app.period().map_err(status)?;
-                app.traffic
-                    .lock()
-                    .map_err(|_| BUSY)?
-                    .set_remaining(
-                        &app.state_dir,
-                        &target,
-                        &period,
-                        app.settings.commerce.utc_offset_minutes,
-                        bytes,
-                        budget.free_bytes,
-                    )
-                    .map_err(problem)
-            })
+            let (period, _) = app.period().map_err(status)?;
+            let id = crate::random().map_err(|_| BUSY)?;
+            super::adjust_quota(
+                app,
+                subject,
+                target,
+                period,
+                id,
+                crate::traffic::QuotaMode::Set,
+                bytes,
+            )
             .await
-            .map_err(|_| BUSY)??;
+            .map_err(problem)?;
+        }
+        Action::QuotaAdjust {
+            subject: target,
+            period,
+            request_id,
+            mode,
+            bytes,
+        } if admin && app.policy.billing.local_quota() => {
+            let receipt = super::adjust_quota(
+                app,
+                subject,
+                target,
+                period,
+                request_id.clone(),
+                mode,
+                bytes,
+            )
+            .await
+            .map_err(problem)?;
+            return Ok(Json(
+                json!({"ok":true,"request_id":request_id,"receipt":receipt}),
+            ));
         }
         Action::Purchase {
             nonce,

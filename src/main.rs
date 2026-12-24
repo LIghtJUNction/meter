@@ -17,6 +17,7 @@ mod portal;
 mod relay;
 mod site;
 mod skills;
+mod system_resources;
 mod traffic;
 mod user_policy;
 mod username;

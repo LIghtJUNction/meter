@@ -14,16 +14,65 @@ use crate::{Problem, Result, commerce, private_file, random, username};
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ALIASES: usize = 64;
 const MAX_NOTICE_CHARS: usize = 2048;
+const MAX_ADMIN_AUDIT: usize = 10_000;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct Accounts {
     #[serde(default)]
     announcement: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    admin_audit: Vec<AdminAudit>,
     accounts: BTreeMap<String, Account>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     deleted_subjects: BTreeSet<String>,
     #[serde(flatten)]
     previous_fields: BTreeMap<String, Value>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AdminAudit {
+    actor: String,
+    at: u64,
+    change: AdminChange,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum AdminChange {
+    Announcement {
+        before_sha256: String,
+        after_sha256: String,
+    },
+    Ban {
+        target: String,
+        before: bool,
+        after: bool,
+    },
+    Delete {
+        target: String,
+    },
+}
+
+fn sha256(text: &str) -> String {
+    data_encoding::HEXLOWER
+        .encode(ring::digest::digest(&ring::digest::SHA256, text.as_bytes()).as_ref())
+}
+
+fn append_admin_audit(
+    next: &mut Accounts,
+    actor: &str,
+    change: AdminChange,
+) -> std::result::Result<(), Problem> {
+    if !commerce::valid_subject(actor) || next.admin_audit.len() >= MAX_ADMIN_AUDIT {
+        return Err(Problem::Limit);
+    }
+    next.admin_audit.push(AdminAudit {
+        actor: actor.into(),
+        at: commerce::now(),
+        change,
+    });
+    Ok(())
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -97,6 +146,14 @@ impl Directory {
             }
             Err(error) => return Err(error.into()),
         };
+        if db.admin_audit.len() > MAX_ADMIN_AUDIT
+            || db
+                .admin_audit
+                .iter()
+                .any(|a| !commerce::valid_subject(&a.actor) || a.at == 0)
+        {
+            return Err("invalid administrator audit records".into());
+        }
         let mut names = BTreeMap::new();
         if db
             .deleted_subjects
@@ -130,8 +187,13 @@ impl Directory {
         !self.failed && self.db.deleted_subjects.contains(subject)
     }
 
+    pub(super) fn public_name_conflict(&self) -> bool {
+        self.failed || self.name_taken("", "public")
+    }
+
     pub(super) fn allowed(&self, subject: &str) -> bool {
-        !self.failed
+        subject != "public"
+            && !self.failed
             && !self.db.deleted_subjects.contains(subject)
             && !self
                 .db
@@ -340,26 +402,68 @@ impl Directory {
         self.save(next).map_err(|_| Problem::Storage)
     }
 
-    pub(super) fn server_notice(&mut self, text: &str) -> std::result::Result<(), Problem> {
+    pub(super) fn admin_notice(
+        &mut self,
+        actor: &str,
+        text: &str,
+    ) -> std::result::Result<(), Problem> {
         let mut next = self.db.clone();
-        next.announcement = notice(text)?;
+        let text = notice(text)?;
+        if next.announcement == text {
+            return Ok(());
+        }
+        let change = AdminChange::Announcement {
+            before_sha256: sha256(&next.announcement),
+            after_sha256: sha256(&text),
+        };
+        next.announcement = text;
+        append_admin_audit(&mut next, actor, change)?;
         self.save(next).map_err(|_| Problem::Storage)
     }
 
-    pub(super) fn ban(&mut self, subject: &str, banned: bool) -> std::result::Result<(), Problem> {
+    pub(super) fn admin_ban(
+        &mut self,
+        actor: &str,
+        subject: &str,
+        banned: bool,
+    ) -> std::result::Result<(), Problem> {
         let mut next = self.db.clone();
         let account = next.accounts.get_mut(subject).ok_or(Problem::Invalid)?;
+        let before = account.banned;
+        if before == banned {
+            return Ok(());
+        }
         account.banned = banned;
+        append_admin_audit(
+            &mut next,
+            actor,
+            AdminChange::Ban {
+                target: subject.into(),
+                before,
+                after: banned,
+            },
+        )?;
         self.save(next).map_err(|_| Problem::Storage)
     }
 
-    pub(super) fn delete(&mut self, subject: &str) -> std::result::Result<(), Problem> {
+    pub(super) fn admin_delete(
+        &mut self,
+        actor: &str,
+        subject: &str,
+    ) -> std::result::Result<(), Problem> {
         if self.db.deleted_subjects.contains(subject) {
             return Ok(());
         }
         let mut next = self.db.clone();
         next.accounts.remove(subject).ok_or(Problem::Invalid)?;
         next.deleted_subjects.insert(subject.to_owned());
+        append_admin_audit(
+            &mut next,
+            actor,
+            AdminChange::Delete {
+                target: subject.into(),
+            },
+        )?;
         self.save(next).map_err(|_| Problem::Storage)
     }
 
@@ -413,6 +517,9 @@ impl Directory {
 fn valid_saved_name(raw: &str, subject: &str) -> bool {
     raw == format!("gh-{subject}")
         || raw == format!("github-{subject}")
+        // Historical names are not seized. The virtual public resource is
+        // disabled when an existing account owns this name or alias.
+        || raw.eq_ignore_ascii_case("public")
         || username::normalize(raw).is_ok()
 }
 

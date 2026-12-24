@@ -273,9 +273,15 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             );
         }
         if remaining_bytes.is_some() {
+            let Some((period, _traffic)) = &quota_info else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            let Ok(request_id) = crate::random() else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
             let _ = write!(
                 html,
-                r#"<form method="post" action="{base}/users/{id}/quota"><label>剩余字节 <input name="bytes" type="number" min="0" required></label><button>更新</button></form>"#
+                r#"<form method="post" action="{base}/users/{id}/quota"><input type="hidden" name="period" value="{period}"><input type="hidden" name="request_id" value="{request_id}"><label>额度操作 <select name="mode"><option value="set">覆盖剩余</option><option value="add">增加剩余</option><option value="subtract">减少剩余</option></select></label><label>字节 <input name="bytes" type="number" min="0" step="1" required></label><button>确认更新</button></form>"#
             );
         }
         html.push_str("</td></tr>");
@@ -298,8 +304,12 @@ async fn announcement(
         Ok(subject) => subject,
         Err(status) => return denied(&app, status),
     };
+    let actor = subject.clone();
     result(
-        mutate(app.clone(), subject, move |db| db.server_notice(&form.text)).await,
+        mutate(app.clone(), subject, move |db| {
+            db.admin_notice(&actor, &form.text)
+        })
+        .await,
         app.admin_path(),
     )
 }
@@ -323,9 +333,10 @@ async fn ban(
     if app.is_admin(&target) || !matches!(form.banned.as_str(), "yes" | "no") {
         return denied(&app, StatusCode::FORBIDDEN);
     }
+    let actor = subject.clone();
     result(
         mutate(app.clone(), subject, move |db| {
-            db.ban(&target, form.banned == "yes")
+            db.admin_ban(&actor, &target, form.banned == "yes")
         })
         .await,
         app.admin_path(),
@@ -351,8 +362,12 @@ async fn delete_account(
     if app.is_admin(&target) || form.confirm != "yes" {
         return denied(&app, StatusCode::FORBIDDEN);
     }
+    let actor = subject.clone();
     result(
-        mutate(app.clone(), subject, move |db| db.delete(&target)).await,
+        mutate(app.clone(), subject, move |db| {
+            db.admin_delete(&actor, &target)
+        })
+        .await,
         app.admin_path(),
     )
 }
@@ -361,6 +376,48 @@ async fn delete_account(
 #[serde(deny_unknown_fields)]
 struct QuotaForm {
     bytes: u64,
+    period: Option<String>,
+    request_id: Option<String>,
+    mode: Option<crate::traffic::QuotaMode>,
+}
+
+pub(crate) async fn adjust_quota(
+    app: Arc<App>,
+    actor: String,
+    target: String,
+    period: String,
+    request_id: String,
+    mode: crate::traffic::QuotaMode,
+    bytes: u64,
+) -> Result<crate::traffic::AdminAdjustment, Problem> {
+    if !app.policy.billing.local_quota() || !app.is_admin(&actor) {
+        return Err(Problem::Invalid);
+    }
+    tokio::task::spawn_blocking(move || {
+        let db = app.directory.lock().map_err(|_| Problem::Storage)?;
+        let budget = app.budget(&target);
+        if !db.allowed(&actor) || !db.accounts().contains_key(&target) || budget.unlimited {
+            return Err(Problem::Invalid);
+        }
+        let (current, _) = app.period().map_err(|_| Problem::Storage)?;
+        app.traffic
+            .lock()
+            .map_err(|_| Problem::Storage)?
+            .admin_adjust(
+                &app.state_dir,
+                &actor,
+                &target,
+                &period,
+                &current,
+                app.settings.commerce.utc_offset_minutes,
+                budget.free_bytes,
+                &request_id,
+                mode,
+                bytes,
+            )
+    })
+    .await
+    .map_err(|_| Problem::Storage)?
 }
 
 async fn quota(
@@ -369,34 +426,36 @@ async fn quota(
     headers: HeaderMap,
     Form(form): Form<QuotaForm>,
 ) -> Response {
-    if let Err(status) = edit_permission(&app, &headers, true) {
-        return denied(&app, status);
-    }
+    let actor = match edit_permission(&app, &headers, true) {
+        Ok(subject) => subject,
+        Err(status) => return denied(&app, status),
+    };
     if !app.policy.billing.local_quota() {
         return StatusCode::FORBIDDEN.into_response();
     }
     let base = app.admin_path();
-    let adjustment = tokio::task::spawn_blocking(move || {
-        let directory = app.directory.lock().map_err(|_| Problem::Storage)?;
-        let budget = app.budget(&target);
-        if !directory.accounts().contains_key(&target) || budget.unlimited {
-            return Err(Problem::Invalid);
-        }
-        let (period, _) = app.period().map_err(|_| Problem::Storage)?;
-        app.traffic
-            .lock()
-            .map_err(|_| Problem::Storage)?
-            .set_remaining(
-                &app.state_dir,
-                &target,
-                &period,
-                app.settings.commerce.utc_offset_minutes,
-                form.bytes,
-                budget.free_bytes,
-            )
-    })
-    .await
-    .map_err(|_| Problem::Storage)
-    .and_then(|result| result);
-    result(adjustment, base)
+    let (period, request_id, mode) = match (form.period, form.request_id, form.mode) {
+        (Some(period), Some(id), Some(mode)) => (period, id, mode),
+        // Legacy browser form remains an explicit overwrite; new forms use
+        // a unique durable request identity for retry-safe adjustments.
+        (None, None, None) => match (app.period(), crate::random()) {
+            (Ok((period, _)), Ok(id)) => (period, id, crate::traffic::QuotaMode::Set),
+            _ => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        },
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    result(
+        adjust_quota(
+            app.clone(),
+            actor,
+            target,
+            period,
+            request_id,
+            mode,
+            form.bytes,
+        )
+        .await
+        .map(|_| ()),
+        base,
+    )
 }

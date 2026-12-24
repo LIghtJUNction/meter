@@ -21,6 +21,7 @@ const COMPACT_AFTER: u64 = 4 * 1024 * 1024;
 const MAX_SNAPSHOT: usize = 64 * 1024 * 1024;
 const MAX_JOURNAL: u64 = MAX_SNAPSHOT as u64 + COMPACT_AFTER + 4096;
 const MAX_ORDERS: usize = 200_000;
+const MAX_ADMIN_ADJUSTMENTS: usize = 10_000;
 const MAX_ACCOUNT_PERIODS: usize = 500_000;
 const FILE_NAME: &str = "traffic.jsonl";
 
@@ -58,11 +59,61 @@ struct Grant {
     bytes: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum QuotaMode {
+    Add,
+    Subtract,
+    Set,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AdminAdjustment {
+    pub actor: String,
+    pub subject: String,
+    pub period: String,
+    pub mode: QuotaMode,
+    pub bytes: u64,
+    pub before: u64,
+    pub after: u64,
+    pub limit_bytes: u64,
+    pub at: u64,
+}
+
+fn adjustment_result(mode: QuotaMode, before: u64, bytes: u64) -> Option<u64> {
+    match mode {
+        QuotaMode::Add => before.checked_add(bytes),
+        QuotaMode::Subtract => before.checked_sub(bytes),
+        QuotaMode::Set => Some(bytes),
+    }
+}
+
+fn valid_adjustment_id(id: &str) -> bool {
+    (16..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+}
+
+impl AdminAdjustment {
+    fn valid(&self) -> bool {
+        crate::commerce::valid_subject(&self.actor)
+            && crate::commerce::valid_subject(&self.subject)
+            && valid_traffic_period(&self.period)
+            && self.at > 0
+            && adjustment_result(self.mode, self.before, self.bytes) == Some(self.after)
+            && self.limit_bytes >= self.after
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LedgerState {
     periods: BTreeMap<String, BTreeMap<String, Usage>>,
     orders: BTreeMap<String, Grant>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    admin_adjustments: BTreeMap<String, AdminAdjustment>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -88,6 +139,10 @@ enum Record {
         period: String,
         limit_bytes: u64,
     },
+    AdminAdjusted {
+        request_id: String,
+        adjustment: AdminAdjustment,
+    },
     Paid {
         order_id: String,
         grant: Grant,
@@ -109,6 +164,11 @@ impl LedgerState {
 
     fn validate(&self) -> Result<(), Problem> {
         if self.orders.len() > MAX_ORDERS
+            || self.admin_adjustments.len() > MAX_ADMIN_ADJUSTMENTS
+            || self
+                .admin_adjustments
+                .iter()
+                .any(|(id, a)| !valid_adjustment_id(id) || !a.valid())
             || self.periods.values().map(BTreeMap::len).sum::<usize>() > MAX_ACCOUNT_PERIODS
         {
             return Err(Problem::Storage);
@@ -229,6 +289,29 @@ impl LedgerState {
                     .entry(subject)
                     .or_default()
                     .adjusted_limit_bytes = Some(limit_bytes);
+            }
+            Record::AdminAdjusted {
+                request_id,
+                adjustment,
+            } => {
+                if !valid_adjustment_id(&request_id)
+                    || !adjustment.valid()
+                    || self.admin_adjustments.len() >= MAX_ADMIN_ADJUSTMENTS
+                    || self.admin_adjustments.contains_key(&request_id)
+                {
+                    return Err(Problem::Storage);
+                }
+                let usage = self
+                    .periods
+                    .entry(adjustment.period.clone())
+                    .or_default()
+                    .entry(adjustment.subject.clone())
+                    .or_default();
+                if usage.used_bytes.checked_add(adjustment.after) != Some(adjustment.limit_bytes) {
+                    return Err(Problem::Storage);
+                }
+                usage.adjusted_limit_bytes = Some(adjustment.limit_bytes);
+                self.admin_adjustments.insert(request_id, adjustment);
             }
             Record::Paid { order_id, grant } => {
                 if !valid_order_id(&order_id)
@@ -498,6 +581,7 @@ impl TrafficLedger {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn set_remaining(
         &mut self,
         directory: &File,
@@ -534,6 +618,86 @@ impl TrafficLedger {
                 limit_bytes,
             },
         )
+    }
+
+    /// The existing ledger lock covers computation and durable append. Replays
+    /// return the original committed receipt; conflicting ID reuse is rejected.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn admin_adjust(
+        &mut self,
+        directory: &File,
+        actor: &str,
+        subject: &str,
+        period: &str,
+        current_period: &str,
+        utc_offset_minutes: i32,
+        free_bytes: u64,
+        request_id: &str,
+        mode: QuotaMode,
+        bytes: u64,
+    ) -> Result<AdminAdjustment, Problem> {
+        if self.failed {
+            return Err(Problem::Storage);
+        }
+        if !valid_adjustment_id(request_id)
+            || !crate::commerce::valid_subject(actor)
+            || !crate::commerce::valid_subject(subject)
+            || !valid_traffic_period(period)
+        {
+            return Err(Problem::Invalid);
+        }
+        if let Some(old) = self.state.admin_adjustments.get(request_id) {
+            if old.actor == actor
+                && old.subject == subject
+                && old.period == period
+                && old.mode == mode
+                && old.bytes == bytes
+            {
+                return Ok(old.clone());
+            }
+            return Err(Problem::Invalid);
+        }
+        if period != current_period {
+            return Err(Problem::Invalid);
+        }
+        if self.state.admin_adjustments.len() >= MAX_ADMIN_ADJUSTMENTS {
+            return Err(Problem::Limit);
+        }
+        let quota = self.snapshot(
+            subject,
+            period,
+            utc_offset_minutes,
+            TrafficBudget {
+                free_bytes,
+                unlimited: false,
+            },
+        )?;
+        let before = quota.remaining_bytes.ok_or(Problem::Invalid)?;
+        let after = adjustment_result(mode, before, bytes).ok_or(Problem::Invalid)?;
+        let limit_bytes = quota
+            .used_bytes
+            .checked_add(after)
+            .ok_or(Problem::Invalid)?;
+        self.require_period_capacity(subject, period)?;
+        let adjustment = AdminAdjustment {
+            actor: actor.into(),
+            subject: subject.into(),
+            period: period.into(),
+            mode,
+            bytes,
+            before,
+            after,
+            limit_bytes,
+            at: crate::commerce::now(),
+        };
+        self.append(
+            directory,
+            Record::AdminAdjusted {
+                request_id: request_id.into(),
+                adjustment: adjustment.clone(),
+            },
+        )?;
+        Ok(adjustment)
     }
 
     fn require_period_capacity(&self, subject: &str, period: &str) -> Result<(), Problem> {

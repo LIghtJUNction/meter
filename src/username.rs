@@ -20,6 +20,7 @@ const RESERVED: &[&str] = &[
     "oauth",
     "operator",
     "portal",
+    "public",
     "root",
     "server",
     "setup",
@@ -84,6 +85,8 @@ mod tests {
             "Kelvin",
             "Root",
             "ADMIN",
+            "public",
+            "PUBLIC",
             "gh-123",
         ] {
             assert!(normalize(name).is_err(), "{name}");
