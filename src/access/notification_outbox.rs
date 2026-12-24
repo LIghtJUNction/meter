@@ -30,6 +30,47 @@ enum Kind {
     Deny,
 }
 
+/// Projection of actual access action state. No event supplied by an external
+/// client can select a recipient. Owner self-review does not send email; a
+/// real invitation becomes eligible only after owner approval transfers the
+/// approver to the invited account. Test/demo actions are never projected.
+fn event_recipient(action: &super::Action, now: u64) -> Option<(Kind, &str)> {
+    use super::Outcome;
+    if action.expires <= now {
+        return None;
+    }
+    let cross = action.requester != action.approver;
+    match (action.spec.kind.as_str(), &action.status) {
+        ("request", Outcome::Pending) if cross && action.approver == action.resource.owner => {
+            Some((Kind::Request, &action.approver))
+        }
+        ("invite", Outcome::Pending)
+            if cross
+                && action.requester == action.resource.owner
+                && action.recipient.as_deref() == Some(&action.approver) =>
+        {
+            Some((Kind::Invite, &action.approver))
+        }
+        ("request" | "invite", Outcome::Cancelled) if cross => {
+            Some((Kind::Withdraw, &action.approver))
+        }
+        ("request" | "invite", Outcome::Approved(_)) if cross => {
+            Some((Kind::Accept, &action.requester))
+        }
+        ("request" | "invite", Outcome::Rejected) if cross => Some((Kind::Deny, &action.requester)),
+        ("revoke", Outcome::Approved(_))
+            if action.approver == action.requester && action.requester == action.resource.owner =>
+        {
+            action
+                .recipient
+                .as_deref()
+                .filter(|recipient| *recipient != action.requester)
+                .map(|id| (Kind::Revoke, id))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Key {
@@ -295,6 +336,54 @@ enum Delivery {
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn actual_action_projection_is_recipient_bound_and_excludes_self_or_demo() {
+        use super::super::{Action, ActionSpec, Outcome, Resource};
+        let mut action = Action {
+            requester: "123".into(),
+            approver: "456".into(),
+            client: "a".repeat(64),
+            resource: Resource {
+                owner: "456".into(),
+                device: "fixture".into(),
+                path: "/private-do-not-mail".into(),
+            },
+            owner_name: "fixture".into(),
+            spec: ActionSpec {
+                kind: "request".into(),
+                ..Default::default()
+            },
+            resolved_group: vec![],
+            recipient: None,
+            revision: 0,
+            expires: 700,
+            csrf: "never-mail".into(),
+            status: Outcome::Pending,
+        };
+        assert_eq!(event_recipient(&action, 100), Some((Kind::Request, "456")));
+        action.status = Outcome::Cancelled;
+        assert_eq!(event_recipient(&action, 100), Some((Kind::Withdraw, "456")));
+        action.status = Outcome::Approved(None);
+        assert_eq!(event_recipient(&action, 100), Some((Kind::Accept, "123")));
+        action.status = Outcome::Rejected;
+        assert_eq!(event_recipient(&action, 100), Some((Kind::Deny, "123")));
+        assert!(event_recipient(&action, 700).is_none());
+        action.spec.kind = "invite".into();
+        action.status = Outcome::Pending;
+        action.resource.owner = "123".into();
+        action.approver = "123".into();
+        action.recipient = Some("456".into());
+        assert!(event_recipient(&action, 100).is_none());
+        action.approver = "456".into();
+        assert_eq!(event_recipient(&action, 100), Some((Kind::Invite, "456")));
+        action.spec.kind = "test_invite".into();
+        assert!(event_recipient(&action, 100).is_none());
+        action.spec.kind = "revoke".into();
+        action.status = Outcome::Approved(None);
+        action.approver = "123".into();
+        assert_eq!(event_recipient(&action, 100), Some((Kind::Revoke, "456")));
+    }
 
     #[test]
     fn durable_dedupe_rate_recovery_optout_expiry_and_sink_outcomes() {
