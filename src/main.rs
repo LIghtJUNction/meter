@@ -95,6 +95,8 @@ struct Config {
     #[serde(default)]
     tool_call_statistics: bool,
     #[serde(default)]
+    personal_route_registry_v1: bool,
+    #[serde(default)]
     banned_github_ids: BTreeSet<u64>,
     #[serde(default)]
     admin_github_ids: BTreeSet<u64>,
@@ -160,6 +162,7 @@ struct App {
     _lease: File,
     traffic: Mutex<TrafficLedger>,
     tool_calls: Option<Mutex<tool_calls::Ledger>>,
+    personal_routes: Option<Mutex<access::route_registry::runtime::Runtime>>,
     directory: Mutex<accounts::Directory>,
     access: Mutex<access::State>,
 }
@@ -364,6 +367,26 @@ impl App {
             .then(|| tool_calls::Ledger::open(&state_dir))
             .transpose()?
             .map(Mutex::new);
+        if settings.personal_route_registry_v1
+            && (publisher_frontend.is_some()
+                || !settings.oauth_issuer_path.is_empty()
+                || settings.lmm_wallet.is_some())
+        {
+            return Err("personal route registry is standalone only".into());
+        }
+        // Established registry required; missing, corrupt or unapproved state
+        // must never silently initialize a new identity namespace.
+        let personal_routes = if settings.personal_route_registry_v1 {
+            match access::route_registry::runtime::Runtime::open(&state_dir) {
+                Ok(registry) => Some(Mutex::new(registry)),
+                Err(_) => {
+                    eprintln!("personal route registry unavailable; feature disabled");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             settings,
             policy,
@@ -385,6 +408,7 @@ impl App {
             _lease: lease,
             traffic: Mutex::new(traffic),
             tool_calls,
+            personal_routes,
             directory: Mutex::new(directory),
             access: Mutex::new(access),
         })

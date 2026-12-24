@@ -1,4 +1,4 @@
-# Immutable personal route identity (storage/contract fixture only)
+# Immutable personal route identity (isolated gated bridge candidate)
 
 The current publisher credential authenticates an account and relay audience;
 it does not prove a particular installation or native resource registration.
@@ -7,10 +7,13 @@ device may change or be reused. The current legacy resource tuple
 (owner, device, path) remains the authority for existing resource checks, but
 must not be treated as an immutable physical publisher identity.
 
-The fixture in access/route_registry.rs is compiled only by tests. It does
-not enable a registry on a server, publish new RPCs, alter any user's existing
-configuration or grant any access. The next stage must negotiate a new
-publisher identity protocol and keep the legacy publisher API intact.
+The storage and negotiated identity contract in access/route_registry.rs now
+has an isolated owner-review bridge. The normal standalone and hosted paths
+remain unchanged: the feature is absent unless explicitly opted in, the
+established registry must already exist, and no alias or resource permission
+is granted by this bridge. The native receiver still needs to negotiate the
+protocol and provide the actual current publisher lease; the legacy publisher
+API remains intact.
 
 ## Requirements for the future negotiated protocol
 
@@ -80,3 +83,37 @@ the read-only FHS view presents empty personal directories rather than
 automatic device mirrors. Old explicit device paths and old clients remain
 unchanged. Do not advertise runtime home aliases before actual negotiated
 publisher proof, owner authorization, collision checks and paired tests pass.
+
+## Gated Meter owner-review bridge (candidate)
+
+An operator must opt in with `personal_route_registry_v1 = true` on a
+standalone relay and provide an established private registry. A missing or
+corrupt file disables only this optional feature; the ordinary access and
+billing service remains available. The flag is absent/default false. There
+is no automatic production initialization or migration.
+
+The internal bridge is mounted only while this registry is available. It
+requires existing Meter internal authentication and an exact signed Publish
+bearer audience for a currently allowed account and its current connection
+name. Browser-origin requests are rejected. The trusted receiver supplies
+its exact current positive-channel lease generation, device and declared
+opaque mount keys. It must never forward publisher-supplied arbitrary lease
+claims. The synthetic HTTP fixture uses that trusted boundary, not a new
+public publisher endpoint.
+
+A new registration proof creates a short-lived review page for only the
+canonical owner's existing browser session. The confirmation uses the
+existing CSRF and narrow standalone same-origin browser checks, displays the
+installation public-key fingerprint, device and target, and confirms only
+this route identity. No file access, execution or sharing grant is changed.
+Browser confirmation does not itself commit. The original receiver must
+recheck the exact active connection generation and manifest immediately
+before asking Meter to commit. A changed mount key consumes the verified
+ticket so restoring the old key cannot revive it; duplicate active owner/
+device/target remains prohibited. Proof, human approval and commit all expire
+with the challenge, and in-memory approval is lost at restart.
+
+A publisher reconnect may keep its route ID only when the installation and
+mount key still match. For a future alias read, the receiver must derive the
+current live receipt and enforce the existing per-operation canonical ACL;
+the current bridge does not expose any alias resolver or remote execution.

@@ -1,6 +1,7 @@
-//! Storage and identity contract fixture only; no network endpoint or production flag.
+//! Storage and identity contract, plus explicitly disabled-by-default owner review bridge.
 //! A verified publisher manifest and an explicit owner approval are distinct
 //! prerequisites. Existing OAuth publisher credentials alone cannot create routes.
+pub(crate) mod runtime;
 use super::store::{Resource, valid_resource};
 use crate::{Result, commerce::valid_subject, private_file, random};
 use ring::{digest, signature};
@@ -570,7 +571,25 @@ impl Registry {
             return Err("route registry too large".into());
         }
         let path = self.root.join(FILE);
-        let tmp = self.root.join(format!(".personal-route-{}.tmp", random()?));
+        let tmp = self.root.join("personal-route-registry.pending");
+        // Bound crash-recovery staging to one name under the exclusive writer
+        // lease; never follow a symlink or remove an unrelated non-private file.
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                private_file(&file)?;
+                drop(file);
+                fs::remove_file(&tmp)?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                self.failed = true;
+                return Err(error.into());
+            }
+        }
         let result = (|| -> std::io::Result<()> {
             let mut file = OpenOptions::new()
                 .write(true)

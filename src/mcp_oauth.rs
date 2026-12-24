@@ -2160,6 +2160,48 @@ pub(super) fn bearer_value(headers: &HeaderMap) -> Option<&str> {
     (values.next().is_none() && scheme.eq_ignore_ascii_case("Bearer")).then_some(token)
 }
 
+/// Verify the exact signed Publish audience and currently allowed owner for
+/// trusted loopback receiver control. Never treat a consumer token, arbitrary
+/// display name or a resource prefix as a publisher identity.
+pub(super) fn personal_route_publisher<'a>(
+    app: &App,
+    headers: &'a HeaderMap,
+    resource: &str,
+) -> Option<&'a str> {
+    let origin = &app.settings.public_url;
+    if Scope::for_resource(origin, resource) != Some(Scope::Publish) {
+        return None;
+    }
+    let raw = bearer_value(headers)?;
+    let ("gh-oauth1", claims) = app.receiver.verify(raw)? else {
+        return None;
+    };
+    let mut fields = claims.split('~');
+    let (subject, role, audience, nonce) = (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    );
+    if fields.next().is_some()
+        || role != Scope::Publish.name()
+        || audience != hash(resource)
+        || nonce.len() != 32
+        || !nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !app.allowed(subject)
+    {
+        return None;
+    }
+    let name = resource.strip_prefix(origin)?.strip_prefix("/tunnel/")?;
+    app.directory
+        .try_lock()
+        .ok()?
+        .matches_name(subject, name)
+        .then_some(subject)
+}
+
 pub(super) fn meter_subject<'a>(
     credentials: &auth::Credentials,
     headers: &'a HeaderMap,

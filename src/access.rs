@@ -4,8 +4,8 @@ mod collaboration;
 mod demo;
 mod inbox;
 mod peer;
-#[cfg(test)]
-mod route_registry;
+#[allow(dead_code)]
+pub(crate) mod route_registry;
 mod sharing;
 mod snapshot;
 pub(crate) use snapshot::start as start_snapshots;
@@ -292,6 +292,11 @@ pub(super) fn routes(app: &App) -> Router<Arc<App>> {
     // Keep the larger body limit local to authenticated receiver traffic.
     let internal_limit = DefaultBodyLimit::max(2 * 1024 * 1024);
     human
+        .merge(if app.personal_routes.is_some() {
+            route_registry::runtime::routes()
+        } else {
+            Router::new()
+        })
         .route("/internal/access", post(internal).layer(internal_limit))
         .route(
             "/internal/shares",

@@ -180,7 +180,7 @@ class Provider:
 
 
 class Meter:
-    def __init__(self, binary, root, origin, keys, provider=None, *, docs=False, public_origin=None, wallet=False):
+    def __init__(self, binary, root, origin, keys, provider=None, *, docs=False, public_origin=None, wallet=False, personal_routes=False):
         root.mkdir(mode=0o700)
         public_origin = public_origin or origin
         self.origin, self.port = origin, reserve_port()
@@ -199,6 +199,16 @@ redirect_uri = "{public_origin}/oauth/callback/github"
 [commerce]
 enabled = false
 ''')
+        if personal_routes:
+            state = root / "state"
+            state.mkdir(mode=0o700)
+            # Synthetic operator-provisioned empty registry; runtime never
+            # automatically creates a production registry when it is missing.
+            registry = state / "personal-route-registry.json"
+            if personal_routes != "missing":
+                registry.write_text("corrupt fixture" if personal_routes == "corrupt" else json.dumps({"schema":1,"revision":0,"routes":{},"aliases":{}}))
+                registry.chmod(0o600)
+            config.write_text(config.read_text().replace("[oauth.github]", "personal_route_registry_v1 = true\n[oauth.github]", 1))
         if wallet:
             # No listener is installed. Browser identity must not reserve or charge a frame.
             keys = dict(keys, MOUNT_TEST_WALLET=os.urandom(32).hex())
