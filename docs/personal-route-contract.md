@@ -25,7 +25,8 @@ publisher identity protocol and keep the legacy publisher API intact.
   issues a short-lived single-use challenge for that exact owner and configured
   relay origin, and verifies a signature over the versioned mount manifest.
   The trusted current route catalog must be checked under the corresponding
-  connection/registration lease. The fixture models that catalog constraint;
+  connection/registration lease, including single-use nonce consumption and
+  expiry revalidation at commit. The fixture models the catalog constraint;
   it does not implement the network challenge lifecycle yet.
 - A new registration requires an independent explicit owner human confirmation
   bound to the exact verified manifest and registry revision. The server then
@@ -33,8 +34,11 @@ publisher identity protocol and keep the legacy publisher API intact.
   fingerprint, mount key, canonical declared target and current device display
   name. A verified reconnect may keep its route ID only when those immutable
   fields match; a new installation or replaced mount requires a new approved
-  registration. Reuse of an older active legacy device name must not take over
-  its route. Rotation/recovery of an installation signing key is a future
+  registration. Only one active registration may occupy an exact
+  (owner, device, target) tuple, including registrations from the same installation. A source
+  replacement requires explicit retirement of the old route before the same
+  target may be registered again. Reuse of an older active legacy device name
+  must not take over its route. Rotation/recovery of an installation signing key is a future
   separately reviewed flow.
 - A personal alias binds an opaque registered route ID, not a display name.
   The owner must separately review the exact alias and registration ID with
@@ -44,14 +48,17 @@ publisher identity protocol and keep the legacy publisher API intact.
   silently remapped. Retirement prevents implicit reactivation; a new route
   with the same display name must not revive an old alias.
 - The future reader obtains a canonical resource only after the registry
-  verifies this exact owner binding; it must then invoke the existing resource
-  ACL, publisher constraints, lock checks and per-operation permissions.
+  verifies this exact owner binding and the current live lease matches the
+  registered installation, mount key and route ID; it must then invoke the
+  existing resource ACL, publisher constraints, lock checks and per-operation
+  permissions.
   Registry identity is never an authorization grant. An alias must not bypass
   those checks, inherit broad account permissions or address a host filesystem.
 - Persist the registry under existing instance-private state ownership,
   single-writer lease, bounded regular-file validation and atomic durable
   replacement. Established registry loss/corruption must fail closed, never
-  silently start a replacement. Until a full independent migration and recovery
+  silently start a replacement. Production must bound and recover abandoned
+  staging files under the exclusive writer lease. Until a full independent migration and recovery
   design is reviewed, no production registry file or listener is created.
 
 Current schema-2 client-side alias declarations remain pending owner binding;

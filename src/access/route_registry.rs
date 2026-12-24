@@ -214,6 +214,7 @@ impl State {
         }
         let mut active = BTreeMap::<(&str, &str), &str>::new();
         let mut keys = BTreeSet::new();
+        let mut active_targets = BTreeSet::new();
         for (id, route) in &self.routes {
             if !hex(id, 32)
                 || !valid_subject(&route.owner)
@@ -230,9 +231,10 @@ impl State {
                 return false;
             }
             if !route.retired
-                && active
-                    .insert((&route.owner, &route.device), &route.installation)
-                    .is_some_and(|old| old != route.installation)
+                && (!active_targets.insert((&route.owner, &route.device, &route.target))
+                    || active
+                        .insert((&route.owner, &route.device), &route.installation)
+                        .is_some_and(|old| old != route.installation))
             {
                 return false;
             }
@@ -705,6 +707,25 @@ mod tests {
                 .device,
             "renamed"
         );
+        // A changed source key cannot register a second active identity at the
+        // same canonical target, even for the same installation.
+        let changed_mount = random().unwrap();
+        let same_install_replacement = proof(
+            &install,
+            "42",
+            "renamed",
+            &changed_mount,
+            "/docs",
+            None,
+            reg.revision(),
+        );
+        let permit = consent(&same_install_replacement);
+        let before = reg.revision();
+        assert!(
+            reg.register(same_install_replacement, Some(permit))
+                .is_err()
+        );
+        assert_eq!(reg.revision(), before);
         let duplicate = proof(
             &replacement,
             "42",
@@ -735,10 +756,10 @@ mod tests {
                 .is_none()
         );
         let newer = proof(
-            &replacement,
+            &install,
             "42",
             "renamed",
-            &random().unwrap(),
+            &changed_mount,
             "/docs",
             None,
             reg.revision(),
