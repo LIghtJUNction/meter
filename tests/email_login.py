@@ -63,7 +63,7 @@ def main(binary):
             fake = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-923")
             assert site.request("/account", fake)[0] == 200
             authenticated = fake + "; " + pref
-            for route, text in (("/account", "Browse mounts"),
+            for route, text in (("/account", "My Resources"),
                                 ("/account/settings", "Profile settings"),
                                 ("/account/context", "Cloud context"),
                                 ("/_/resource?device=fixture&path=%2Ftest.txt", "Resource access"),

@@ -649,9 +649,8 @@ pub(super) async fn page(
     );
     let mut html = crate::ui_format!(
         l,
-        r#"<h1>协作</h1><p><a href="{}">我的资源</a> · <a href="{navigation}/profile">用户可见性</a></p><section><h2>待处理</h2>"#,
-        r#"<h1>Collaboration</h1><p><a href="{}">My Resources</a> · <a href="{navigation}/profile">Profile visibility</a></p><section><h2>Pending</h2>"#,
-        browser_page(&app)
+        r#"<div class="toolbar"><h2 class="panel-title">协作审批</h2><div class="actions"><a href="{navigation}/profile">可见性设置</a><a href="{endpoint}">刷新</a></div></div><div class="panel-stack"><div class="panel-grid"><section class="panel-card"><h2>待处理</h2>"#,
+        r#"<div class="toolbar"><h2 class="panel-title">Collaboration</h2><div class="actions"><a href="{navigation}/profile">Profile visibility</a><a href="{endpoint}">Refresh</a></div></div><div class="panel-stack"><div class="panel-grid"><section class="panel-card"><h2>Pending</h2>"#
     );
     {
         let Ok(state) = app.access.lock() else {
@@ -697,8 +696,8 @@ pub(super) async fn page(
             }
         }
         html.push_str(l.pick(
-            "</section><section><h2>正在共享</h2>",
-            "</section><section><h2>Active shares</h2>",
+            "</section><section class=\"panel-card\"><h2>正在共享</h2>",
+            "</section><section class=\"panel-card\"><h2>Active shares</h2>",
         ));
         let Ok(dir) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -799,16 +798,18 @@ pub(super) async fn page(
     let _ = crate::ui_write!(
         l,
         html,
-        r#"</section><section><h2>申请访问</h2><p>公开测试用户 @demo 和 @guest 提供独立练习，授权持续 10 分钟。真实用户需本人批准。</p>{start}<label>用户或资源路径<input name="path" value="{request}" placeholder="/_users/@demo/hello.txt" required></label>{mask}<label><input type="checkbox" name="select" value="yes">让对方选择资源，只填写用户路径</label><button name="kind" value="request">申请 10 分钟</button></form></section>
-    <section><h2>邀请他人</h2>{start}<label>我的设备或资源<input name="path" value="{invite}" placeholder="/light/docs" required></label><label>接收人<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">仅测试用户可选，验证读取文件首字节</label><p>默认只检查元数据，测试用户不会获得文件内容。</p><button name="kind" value="invite">邀请 10 分钟</button></form></section>
-    <section><h2>团队目录</h2>{start}<label>团队名<input name="team" required></label><button name="kind" value="team_create">创建</button></form>
-    {start}<label>团队名<input name="team" required></label><label>成员连接名<input name="user" required></label><label>角色<select name="role"><option value="reader">读者</option><option value="writer">写入者</option></select></label><div class="access-actions"><button name="kind" value="team_add">添加或更改角色</button><button name="kind" value="team_remove">移除</button></div></form></section>"#,
-        r#"</section><section><h2>Request access</h2><p>Public test users @demo and @guest offer isolated practice with 10-minute grants. Real users must approve personally.</p>{start}<label>User or resource path<input name="path" value="{request}" placeholder="/_users/@demo/hello.txt" required></label>{mask}<label><input type="checkbox" name="select" value="yes">Let the owner select resources; enter only the user path</label><button name="kind" value="request">Request 10 minutes</button></form></section>
-    <section><h2>Invite someone</h2>{start}<label>My device or resource<input name="path" value="{invite}" placeholder="/light/docs" required></label><label>Recipient<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">Test users only: verify reading the first byte of a file</label><p>Only metadata is checked by default; test users do not receive file contents.</p><button name="kind" value="invite">Invite for 10 minutes</button></form></section>
-    <section><h2>Team directories</h2>{start}<label>Team name<input name="team" required></label><button name="kind" value="team_create">Create</button></form>
-    {start}<label>Team name<input name="team" required></label><label>Member connection name<input name="user" required></label><label>Role<select name="role"><option value="reader">Reader</option><option value="writer">Writer</option></select></label><div class="access-actions"><button name="kind" value="team_add">Add or change role</button><button name="kind" value="team_remove">Remove</button></div></form></section>"#
+        r#"</section></div><div class="panel-grid"><section class="panel-card"><h2>申请访问</h2><p>公开测试用户 @demo 和 @guest 提供独立练习，授权持续 10 分钟。真实用户需本人批准。</p>{start}<label>用户或资源路径<input name="path" value="{request}" placeholder="/_users/@demo/hello.txt" required></label>{mask}<label><input type="checkbox" name="select" value="yes">让对方选择资源，只填写用户路径</label><button name="kind" value="request">申请 10 分钟</button></form></section>
+    <section class="panel-card"><h2>邀请他人</h2>{start}<label>我的设备或资源<input name="path" value="{invite}" placeholder="/light/docs" required></label><label>接收人<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">仅测试用户可选，验证读取文件首字节</label><p>默认只检查元数据，测试用户不会获得文件内容。</p><button name="kind" value="invite">邀请 10 分钟</button></form></section></div>
+    <section class="panel-card"><h2>团队目录</h2><div class="panel-grid">{start}<label>团队名<input name="team" required></label><button name="kind" value="team_create">创建团队</button></form>
+    {start}<label>团队名<input name="team" required></label><label>成员连接名<input name="user" required></label><label>角色<select name="role"><option value="reader">读者</option><option value="writer">写入者</option></select></label><div class="access-actions"><button name="kind" value="team_add">添加或更改角色</button><button name="kind" value="team_remove">移除</button></div></form></div></section></div>"#,
+        r#"</section></div><div class="panel-grid"><section class="panel-card"><h2>Request access</h2><p>Public test users @demo and @guest offer isolated practice with 10-minute grants. Real users must approve personally.</p>{start}<label>User or resource path<input name="path" value="{request}" placeholder="/_users/@demo/hello.txt" required></label>{mask}<label><input type="checkbox" name="select" value="yes">Let the owner select resources; enter only the user path</label><button name="kind" value="request">Request 10 minutes</button></form></section>
+    <section class="panel-card"><h2>Invite someone</h2>{start}<label>My device or resource<input name="path" value="{invite}" placeholder="/light/docs" required></label><label>Recipient<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">Test users only: verify reading the first byte of a file</label><p>Only metadata is checked by default; test users do not receive file contents.</p><button name="kind" value="invite">Invite for 10 minutes</button></form></section></div>
+    <section class="panel-card"><h2>Team directories</h2><div class="panel-grid">{start}<label>Team name<input name="team" required></label><button name="kind" value="team_create">Create team</button></form>
+    {start}<label>Team name<input name="team" required></label><label>Member connection name<input name="user" required></label><label>Role<select name="role"><option value="reader">Reader</option><option value="writer">Writer</option></select></label><div class="access-actions"><button name="kind" value="team_add">Add or change role</button><button name="kind" value="team_remove">Remove</button></div></form></div></section></div>"#
     );
-    document(&app, l.pick("协作", "Collaboration"), &html)
+    let wrapped =
+        crate::mounts::shell(browser_page(&app), crate::mounts::Tab::Collaboration, &html);
+    document(&app, l.pick("协作审批", "Collaboration"), &wrapped)
 }
 
 #[derive(Deserialize)]

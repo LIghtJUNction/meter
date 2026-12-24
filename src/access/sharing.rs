@@ -735,9 +735,8 @@ pub(super) async fn manage(
     };
     let mut body = crate::ui_format!(
         l,
-        r#"<h1>我的分享</h1><p><a href="{}">我的资源</a> · <a href="{}">收到的跨站分享</a> · <a href="/mcp/_shares/">公开目录</a></p>"#,
-        r#"<h1>My shares</h1><p><a href="{}">Mounts</a> · <a href="{}">Incoming cross-site shares</a> · <a href="/mcp/_shares/">Public directory</a></p>"#,
-        browser_page(&app),
+        r#"<div class="toolbar"><h2 class="panel-title">我的分享</h2><div class="actions"><a href="{}">收到的跨站分享</a><a href="/mcp/_shares/">公开目录</a></div></div><div class="panel-stack">"#,
+        r#"<div class="toolbar"><h2 class="panel-title">My shares</h2><div class="actions"><a href="{}">Incoming cross-site shares</a><a href="/mcp/_shares/">Public directory</a></div></div><div class="panel-stack">"#,
         crate::mounts::system_directory_link(browser_page(&app), "/_shared")
     );
     let mut count = 0;
@@ -782,17 +781,22 @@ pub(super) async fn manage(
         let _ = crate::ui_write!(
             l,
             body,
-            r#"<section><h2>{device} · {path}</h2><p>{detail}{storage_kind}</p><p>{expiry}</p><form class="access-form" method="post" action="{base}/resource"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="device" value="{device}"><input type="hidden" name="path" value="{path}"><input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">撤销分享</button></form></section>"#,
-            r#"<section><h2>{device} · {path}</h2><p>{detail}{storage_kind}</p><p>{expiry}</p><form class="access-form" method="post" action="{base}/resource"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="device" value="{device}"><input type="hidden" name="path" value="{path}"><input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">Revoke share</button></form></section>"#,
+            r#"<section class="panel-card"><h2>/{device}{path}</h2><p>{detail}{storage_kind}</p><p>{expiry}</p><form class="access-form" method="post" action="{base}/resource"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="device" value="{device}"><input type="hidden" name="path" value="{path}"><input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">撤销分享</button></form></section>"#,
+            r#"<section class="panel-card"><h2>/{device}{path}</h2><p>{detail}{storage_kind}</p><p>{expiry}</p><form class="access-form" method="post" action="{base}/resource"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="device" value="{device}"><input type="hidden" name="path" value="{path}"><input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">Revoke share</button></form></section>"#,
             device = escape(&r.device),
             path = escape(&r.path),
             csrf = escape(&csrf)
         );
     }
     if count == 0 {
-        body.push_str(l.pick("<p>暂无有效分享。打开我的资源，选择文件或目录的权限即可创建。</p>", "<p>No active shares. Open My Resources and choose a file or directory’s permissions to create one.</p>"));
+        body.push_str(l.pick(
+            r#"<section class="panel-card"><p class="status">暂无有效分享。打开我的资源，选择文件或目录的权限即可创建。</p></section>"#,
+            r#"<section class="panel-card"><p class="status">No active shares. Open My Resources and choose a file or directory’s permissions to create one.</p></section>"#,
+        ));
     }
-    document(&app, l.pick("我的分享", "My shares"), &body)
+    body.push_str("</div>");
+    let wrapped = crate::mounts::shell(browser_page(&app), crate::mounts::Tab::Shares, &body);
+    document(&app, l.pick("我的分享", "My shares"), &wrapped)
 }
 
 #[cfg(test)]

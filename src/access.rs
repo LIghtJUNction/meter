@@ -2537,9 +2537,13 @@ async fn profile_page(ExtractState(app): ExtractState<Arc<App>>, headers: Header
     };
     let label = l.pick("公开显示我的连接名", "Show my connection name publicly");
     let confirm = l.pick("查看确认", "Review confirmation");
-    let back = l.pick("返回我的资源", "Back to My Resources");
-    let body = format!(
-        "<h1>{title}</h1><p class=\"intro\">{intro}</p><p>{handle_note}</p><form method=\"post\" action=\"{}/profile\" class=\"access-form\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"visible\" value=\"yes\" {}>{label}</label><button>{confirm}</button></form><p><a href=\"{}\">{back}</a></p>",
+    let handle_block = if handle_note.is_empty() {
+        String::new()
+    } else {
+        format!("<p>{handle_note}</p>")
+    };
+    let inner = format!(
+        r#"<div class="toolbar"><h2 class="panel-title">{title}</h2></div><div class="panel-stack"><section class="panel-card"><p>{intro}</p>{handle_block}<form method="post" action="{}/profile" class="access-form"><input type="hidden" name="csrf" value="{}"><label><input type="checkbox" name="visible" value="yes" {}>{label}</label><button>{confirm}</button></form></section></div>"#,
         prefix(&app),
         escape(&csrf),
         if visible || (onboarding && has_handle) {
@@ -2547,8 +2551,8 @@ async fn profile_page(ExtractState(app): ExtractState<Arc<App>>, headers: Header
         } else {
             ""
         },
-        browser_page(&app)
     );
+    let body = crate::mounts::shell(browser_page(&app), crate::mounts::Tab::Profile, &inner);
     document(&app, title, &body)
 }
 

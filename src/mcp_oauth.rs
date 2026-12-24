@@ -1172,9 +1172,12 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
         .and_then(|subject| linked_account(&app, subject));
     let needs_login = subject.is_none() || (verify_handle && linked_account.is_none());
     let now = crate::commerce::now();
-    // Skip redundant consent when this already-signed-in account already holds an
+    // Skip redundant consent when this already-signed-in browser already holds an
     // active ordinary MCP grant for the exact same client and resource.
     if !needs_login
+        && headers
+            .get("sec-fetch-dest")
+            .is_some_and(|v| v == "document")
         && scope == Scope::Mcp
         && terminal_approval.is_none()
         && management.is_none()

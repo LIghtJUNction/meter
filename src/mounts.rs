@@ -65,6 +65,18 @@ struct Query {
     layout: Option<String>,
     path: Option<String>,
     preview: Option<bool>,
+    special: Option<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tab {
+    Resources,
+    Shared,
+    Users,
+    Teams,
+    Collaboration,
+    Shares,
+    Profile,
 }
 
 #[derive(Deserialize)]
@@ -208,14 +220,28 @@ fn to_display(canonical: &str) -> String {
 }
 
 fn link(page: &str, canonical: &str) -> String {
+    link_opts(page, canonical, true)
+}
+
+fn link_opts(page: &str, canonical: &str, show_special: bool) -> String {
     let display = to_display(canonical);
-    if display == "/" {
-        return page.to_owned();
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    if display != "/" {
+        ser.append_pair("path", &display);
     }
-    let query = form_urlencoded::Serializer::new(String::new())
-        .append_pair("path", &display)
-        .finish();
-    format!("{page}?{query}")
+    if !show_special {
+        ser.append_pair("special", "0");
+    }
+    let query = ser.finish();
+    if query.is_empty() {
+        page.to_owned()
+    } else {
+        format!("{page}?{query}")
+    }
+}
+
+fn is_special_entry(entry: &Entry) -> bool {
+    entry.name.starts_with('_') || entry.name.starts_with('.')
 }
 
 fn raw_link(page: &str, canonical: &str) -> String {
@@ -311,8 +337,9 @@ async fn browse(
     } else {
         View::Directory
     };
+    let show_special = query.special != Some(0);
     let contents = load(&app.mounts_client, &endpoint, &token, &canonical, view).await;
-    render(origin, page, &canonical, view, contents)
+    render_with_options(origin, page, &canonical, view, show_special, contents)
 }
 
 /// Only the signed-in owner sees this selection. Reuse the normal permission-filtered listing.
@@ -542,8 +569,8 @@ async fn rpc_result(
     Ok(message["result"].take())
 }
 
-fn preview_link(page: &str, canonical: &str) -> String {
-    let base = link(page, canonical);
+fn preview_link(page: &str, canonical: &str, show_special: bool) -> String {
+    let base = link_opts(page, canonical, show_special);
     if base.contains('?') {
         format!("{base}&amp;preview=true")
     } else {
@@ -573,7 +600,13 @@ fn user_device_label<'a>(parent: &str, segment: &'a str) -> Option<&'a str> {
         .filter(|name| !name.is_empty())
 }
 
-fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, l: crate::site::Locale) {
+fn push_breadcrumbs(
+    html: &mut String,
+    canonical: &str,
+    page: &str,
+    show_special: bool,
+    l: crate::site::Locale,
+) {
     let display = to_display(canonical);
     if display == "/" {
         let _ = write!(
@@ -586,7 +619,7 @@ fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, l: crate::si
     let _ = write!(
         html,
         r#"<a href="{}">{}</a>"#,
-        escape(page),
+        escape(&link_opts(page, DEVICES, show_special)),
         l.pick("我的资源", "My Resources")
     );
     let mut built_canonical = if canonical.starts_with("/_hosts/") {
@@ -608,7 +641,7 @@ fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, l: crate::si
             let _ = write!(
                 html,
                 r#" <span aria-hidden="true">/</span> <a href="{}">{label}</a>"#,
-                escape(&link(page, &built_canonical))
+                escape(&link_opts(page, &built_canonical, show_special))
             );
         }
     }
@@ -625,7 +658,92 @@ const ICON_GLOBE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="t
 const ICON_HOST: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>"#;
 const ICON_FILE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>"#;
 const ICON_LOCK: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"#;
+const ICON_CHECK_BOX: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/></svg>"#;
+const ICON_EMPTY_BOX: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/></svg>"#;
 
+pub(super) fn shell(page: &str, active_tab: Tab, inner: &str) -> String {
+    let l = crate::site::Locale::current();
+    let srv_prefix = if page == HOSTED_PAGE {
+        "/ssmcp/srv"
+    } else {
+        "/srv"
+    };
+    let account_prefix = if page == HOSTED_PAGE {
+        "/ssmcp/account"
+    } else {
+        "/account"
+    };
+    let active = |tab: Tab| {
+        if tab == active_tab {
+            r#" aria-current="page""#
+        } else {
+            ""
+        }
+    };
+    let mut html = String::with_capacity(inner.len() + 2048);
+    let _ = write!(
+        html,
+        r#"<h1>{}</h1><div class="drive-shell"><aside class="drive-sidebar" aria-label="{}">"#,
+        l.pick("我的资源", "My Resources"),
+        l.pick("资源导航", "Resource navigation")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{}">{ICON_DRIVE}<span>{}</span></a>"#,
+        active(Tab::Resources),
+        escape(page),
+        l.pick("我的资源", "My Resources")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{}">{ICON_SHARED}<span>{}</span></a>"#,
+        active(Tab::Shared),
+        escape(&link(page, "/_shared")),
+        l.pick("与我共享", "Shared with me")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{}">{ICON_USERS}<span>{}</span></a>"#,
+        active(Tab::Users),
+        escape(&link(page, "/_users")),
+        l.pick("用户目录", "Users")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{}">{ICON_TEAMS}<span>{}</span></a>"#,
+        active(Tab::Teams),
+        escape(&link(page, "/_teams")),
+        l.pick("团队空间", "Teams")
+    );
+    html.push_str(r#"<div class="drive-nav-sep" role="separator"></div>"#);
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{srv_prefix}/collaboration">{ICON_INBOX}<span>{}</span></a>"#,
+        active(Tab::Collaboration),
+        l.pick("协作审批", "Collaboration")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{srv_prefix}/shares">{ICON_LINK}<span>{}</span></a>"#,
+        active(Tab::Shares),
+        l.pick("我的分享", "My shares")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{account_prefix}/profile">{ICON_GLOBE}<span>{}</span></a>"#,
+        active(Tab::Profile),
+        l.pick("可见性设置", "Visibility")
+    );
+    html.push_str(r#"</aside>"#);
+    let _ = write!(
+        html,
+        r#"<div class="browser" aria-label="{}" role="region">{inner}</div></div>"#,
+        l.pick("资源工作区", "Resource workspace")
+    );
+    html
+}
+
+#[cfg(test)]
 fn render(
     origin: &str,
     page: &str,
@@ -633,12 +751,23 @@ fn render(
     view: View,
     contents: std::result::Result<Contents, BrowseError>,
 ) -> Response {
+    render_with_options(origin, page, path, view, true, contents)
+}
+
+fn render_with_options(
+    origin: &str,
+    page: &str,
+    path: &str,
+    view: View,
+    show_special: bool,
+    contents: std::result::Result<Contents, BrowseError>,
+) -> Response {
     let l = crate::site::Locale::current();
     let display = to_display(path);
     let current = if matches!(view, View::File) {
-        preview_link(page, path)
+        preview_link(page, path, show_special)
     } else {
-        escape(&link(page, path))
+        escape(&link_opts(page, path, show_special))
     };
     let parent_canonical = if path == DEVICES || path == "/" {
         DEVICES.to_owned()
@@ -670,79 +799,42 @@ fn render(
         "/account"
     };
 
-    let is_my_drive = path == DEVICES || path == "/" || path.starts_with("/_hosts/");
-    let is_shared = path == "/_shared" || path.starts_with("/_shared/");
-    let is_users = path == "/_users" || path.starts_with("/_users/");
-    let is_teams = path == "/_teams" || path.starts_with("/_teams/");
-
-    let active = |on: bool| if on { r#" aria-current="page""# } else { "" };
+    let active_tab = if path == "/_shared" || path.starts_with("/_shared/") {
+        Tab::Shared
+    } else if path == "/_users" || path.starts_with("/_users/") {
+        Tab::Users
+    } else if path == "/_teams" || path.starts_with("/_teams/") {
+        Tab::Teams
+    } else {
+        Tab::Resources
+    };
 
     let mut html = String::with_capacity(4096);
     let _ = write!(
         html,
-        r#"<h1>{}</h1><div class="drive-shell"><aside class="drive-sidebar" aria-label="{}">"#,
-        l.pick("我的资源", "My Resources"),
-        l.pick("资源导航", "Resource navigation")
-    );
-    let _ = write!(
-        html,
-        r#"<a class="drive-nav-item"{} href="{}">{ICON_DRIVE}<span>{}</span></a>"#,
-        active(is_my_drive),
-        escape(page),
-        l.pick("我的资源", "My Resources")
-    );
-    let _ = write!(
-        html,
-        r#"<a class="drive-nav-item"{} href="{}">{ICON_SHARED}<span>{}</span></a>"#,
-        active(is_shared),
-        escape(&link(page, "/_shared")),
-        l.pick("与我共享", "Shared with me")
-    );
-    let _ = write!(
-        html,
-        r#"<a class="drive-nav-item"{} href="{}">{ICON_USERS}<span>{}</span></a>"#,
-        active(is_users),
-        escape(&link(page, "/_users")),
-        l.pick("用户目录", "Users")
-    );
-    let _ = write!(
-        html,
-        r#"<a class="drive-nav-item"{} href="{}">{ICON_TEAMS}<span>{}</span></a>"#,
-        active(is_teams),
-        escape(&link(page, "/_teams")),
-        l.pick("团队空间", "Teams")
-    );
-    html.push_str(r#"<div class="drive-nav-sep" role="separator"></div>"#);
-    let _ = write!(
-        html,
-        r#"<a class="drive-nav-item" href="{srv_prefix}/collaboration">{ICON_INBOX}<span>{}</span></a>"#,
-        l.pick("协作审批", "Collaboration")
-    );
-    let _ = write!(
-        html,
-        r#"<a class="drive-nav-item" href="{srv_prefix}/shares">{ICON_LINK}<span>{}</span></a>"#,
-        l.pick("我的分享", "My shares")
-    );
-    let _ = write!(
-        html,
-        r#"<a class="drive-nav-item" href="{account_prefix}/profile">{ICON_GLOBE}<span>{}</span></a>"#,
-        l.pick("可见性设置", "Visibility")
-    );
-    html.push_str(r#"</aside>"#);
-
-    let _ = write!(
-        html,
-        r#"<div class="browser" aria-label="{}" role="region"><div class="toolbar"><nav aria-label="{}">"#,
-        l.pick("挂载目录", "Mount directory"),
+        r#"<div class="toolbar"><nav aria-label="{}">"#,
         l.pick("当前路径", "Current path")
     );
-    push_breadcrumbs(&mut html, path, page, l);
+    push_breadcrumbs(&mut html, path, page, show_special, l);
     html.push_str(r#"</nav><div class="actions">"#);
+    if matches!(view, View::Directory) {
+        let toggle_href = escape(&link_opts(page, path, !show_special));
+        let toggle_icon = if show_special {
+            ICON_CHECK_BOX
+        } else {
+            ICON_EMPTY_BOX
+        };
+        let _ = write!(
+            html,
+            r#"<a class="toggle-check" href="{toggle_href}" role="checkbox" aria-checked="{show_special}">{toggle_icon}<span>{}</span></a>"#,
+            l.pick("显示特殊文件夹", "Show special folders")
+        );
+    }
     if display != "/" {
         let _ = write!(
             html,
             r#"<a href="{}">{}</a>"#,
-            escape(&link(page, &parent_canonical)),
+            escape(&link_opts(page, &parent_canonical, show_special)),
             l.pick("上一级", "Up")
         );
     }
@@ -769,143 +861,175 @@ fn render(
             l.pick("此文件夹为空。", "This folder is empty."),
         ),
         Ok(Contents::Listing(listing)) => {
-            let count = listing.entries.len();
+            let total_entries = listing.entries.len();
+            let visible_entries: Vec<Entry> = if show_special {
+                listing.entries
+            } else {
+                listing
+                    .entries
+                    .into_iter()
+                    .filter(|entry| !is_special_entry(entry))
+                    .collect()
+            };
+            let hidden_count = total_entries.saturating_sub(visible_entries.len());
+            let count = visible_entries.len();
+            let hidden_note = if hidden_count > 0 {
+                format!(
+                    " · {} {hidden_count} {}",
+                    l.pick("已隐藏", "Hidden"),
+                    l.pick("个特殊项", "special items")
+                )
+            } else {
+                String::new()
+            };
             let summary = if path == DEVICES {
                 format!(
-                    "{count} {}",
+                    "{count} {}{hidden_note}",
                     l.pick(
                         "个已挂载前缀 · 点击直接浏览挂载内容",
                         "mounted prefixes · Open a prefix to browse resources"
                     )
                 )
             } else {
-                format!("{count} {}", l.pick("项", "items"))
+                format!("{count} {}{hidden_note}", l.pick("项", "items"))
             };
             let _ = write!(html, r#"<p class="summary">{summary}</p>"#);
-            html.push_str(l.pick(
-                r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#,
-                r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#,
-            ));
-            for entry in listing.entries {
-                let target = child(path, &entry.name);
-                let device_label = (entry.kind == Kind::Directory)
-                    .then(|| user_device_label(path, &entry.name))
-                    .flatten();
-                let display_name = if let Some(label) = device_label {
-                    label
-                } else if path.starts_with("/_shared/") && path.matches('/').count() == 2 {
-                    entry
-                        .name
-                        .rsplit_once('~')
-                        .map_or(entry.name.as_str(), |(label, _)| label)
-                } else {
-                    &entry.name
-                };
-                let escaped_name = if path == DEVICES {
-                    format!("/{}", escape(display_name))
-                } else {
-                    escape(display_name)
-                };
-                let label = if path == DEVICES {
-                    l.pick("前缀根", "Prefix")
-                } else if device_label.is_some() {
-                    l.pick("设备", "Device")
-                } else {
-                    entry.label(l)
-                };
-                let modified = modified_time(entry.modified_at);
-                let permissions = escape(&entry.mode);
-                let detail = entry
-                    .size
-                    .map_or_else(|| "—".to_owned(), human_size);
-                let empty_modified = modified == "—";
-                let empty_detail = entry.size.is_none();
-                let icon = if path == DEVICES {
-                    ICON_HOST
-                } else if entry.kind == Kind::Directory {
-                    ICON_DRIVE
-                } else {
-                    ICON_FILE
-                };
-                let name = match entry.kind {
-                    Kind::Directory if valid_path(&target) => {
-                        format!(
-                            r#"<a class="entry-name" href="{}"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></a>"#,
-                            escape(&link(page, &target))
-                        )
-                    }
-                    Kind::File if valid_path(&target) => {
-                        format!(
-                            r#"<a class="entry-name" href="{}"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></a>"#,
-                            preview_link(page, &target)
-                        )
-                    }
-                    _ => format!(
-                        r#"<span class="entry-name"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></span>"#
-                    ),
-                };
-                let collaboration = if target.starts_with("/_users/") {
-                    crate::ui_format!(
-                        l,
-                        r#"<a class="row-action" href="{}">申请</a>"#,
-                        r#"<a class="row-action" href="{}">Request</a>"#,
-                        escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
-                    )
-                } else if target.starts_with("/_hosts/") {
-                    crate::ui_format!(
-                        l,
-                        r#"<a class="row-action" href="{}">共享</a>"#,
-                        r#"<a class="row-action" href="{}">Share</a>"#,
-                        escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
-                    )
-                } else {
-                    String::new()
-                };
-                let access = entry
-                    .access_url
-                    .as_deref()
-                    .filter(|url| url.starts_with(&format!("{origin}{access_prefix}/resource?")))
-                    .map(|url| {
-                        let title = if entry.locked {
-                            l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings")
-                        } else if entry.can_manage {
-                            l.pick("管理访问权限", "Manage access permissions")
-                        } else {
-                            l.pick("查看访问权限", "View access permissions")
-                        };
-                        let mark = if entry.locked {
-                            ICON_LOCK
-                        } else {
-                            l.pick("权限", "Permissions")
-                        };
-                        let projected = url
-                            .strip_prefix(&format!("{origin}{access_prefix}/resource?"))
-                            .map(|query| format!("{origin}{account_prefix}/resource?{query}"))
-                            .unwrap_or_else(|| url.to_owned());
-                        format!(
-                            r#"<a class="lock-control" href="{}" aria-label="{title}" title="{title}">{mark}</a>"#,
-                            escape(&projected)
-                        )
-                    })
-                    .unwrap_or_else(|| {
-                        if entry.locked {
-                            format!(
-                                r#"<span class="lock-control" aria-label="{}">{ICON_LOCK}</span>"#,
-                                l.pick("已锁定", "Locked")
-                            )
-                        } else {
-                            String::new()
-                        }
-                    });
-                let _ = crate::ui_write!(
-                    l,
+            if visible_entries.is_empty() {
+                let _ = write!(
                     html,
-                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#,
-                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">Modified</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">Permissions</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
+                    r#"<p class="status">{}</p>"#,
+                    l.pick(
+                        "当前目录仅包含特殊文件夹，可勾选「显示特殊文件夹」查看。",
+                        "Only special folders exist here. Check “Show special folders” to view them."
+                    )
                 );
+                (StatusCode::OK, "")
+            } else {
+                html.push_str(l.pick(
+                    r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#,
+                    r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#,
+                ));
+                for entry in visible_entries {
+                    let target = child(path, &entry.name);
+                    let device_label = (entry.kind == Kind::Directory)
+                        .then(|| user_device_label(path, &entry.name))
+                        .flatten();
+                    let display_name = if let Some(label) = device_label {
+                        label
+                    } else if path.starts_with("/_shared/") && path.matches('/').count() == 2 {
+                        entry
+                            .name
+                            .rsplit_once('~')
+                            .map_or(entry.name.as_str(), |(label, _)| label)
+                    } else {
+                        &entry.name
+                    };
+                    let escaped_name = if path == DEVICES {
+                        format!("/{}", escape(display_name))
+                    } else {
+                        escape(display_name)
+                    };
+                    let label = if path == DEVICES {
+                        l.pick("前缀根", "Prefix")
+                    } else if device_label.is_some() {
+                        l.pick("设备", "Device")
+                    } else {
+                        entry.label(l)
+                    };
+                    let modified = modified_time(entry.modified_at);
+                    let permissions = escape(&entry.mode);
+                    let detail = entry
+                        .size
+                        .map_or_else(|| "—".to_owned(), human_size);
+                    let empty_modified = modified == "—";
+                    let empty_detail = entry.size.is_none();
+                    let icon = if path == DEVICES {
+                        ICON_HOST
+                    } else if entry.kind == Kind::Directory {
+                        ICON_DRIVE
+                    } else {
+                        ICON_FILE
+                    };
+                    let name = match entry.kind {
+                        Kind::Directory if valid_path(&target) => {
+                            format!(
+                                r#"<a class="entry-name" href="{}"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></a>"#,
+                                escape(&link_opts(page, &target, show_special))
+                            )
+                        }
+                        Kind::File if valid_path(&target) => {
+                            format!(
+                                r#"<a class="entry-name" href="{}"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></a>"#,
+                                preview_link(page, &target, show_special)
+                            )
+                        }
+                        _ => format!(
+                            r#"<span class="entry-name"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></span>"#
+                        ),
+                    };
+                    let collaboration = if target.starts_with("/_users/") {
+                        crate::ui_format!(
+                            l,
+                            r#"<a class="row-action" href="{}">申请</a>"#,
+                            r#"<a class="row-action" href="{}">Request</a>"#,
+                            escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
+                        )
+                    } else if target.starts_with("/_hosts/") {
+                        crate::ui_format!(
+                            l,
+                            r#"<a class="row-action" href="{}">共享</a>"#,
+                            r#"<a class="row-action" href="{}">Share</a>"#,
+                            escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let access = entry
+                        .access_url
+                        .as_deref()
+                        .filter(|url| url.starts_with(&format!("{origin}{access_prefix}/resource?")))
+                        .map(|url| {
+                            let title = if entry.locked {
+                                l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings")
+                            } else if entry.can_manage {
+                                l.pick("管理访问权限", "Manage access permissions")
+                            } else {
+                                l.pick("查看访问权限", "View access permissions")
+                            };
+                            let mark = if entry.locked {
+                                ICON_LOCK
+                            } else {
+                                l.pick("权限", "Permissions")
+                            };
+                            let projected = url
+                                .strip_prefix(&format!("{origin}{access_prefix}/resource?"))
+                                .map(|query| format!("{origin}{account_prefix}/resource?{query}"))
+                                .unwrap_or_else(|| url.to_owned());
+                            format!(
+                                r#"<a class="lock-control" href="{}" aria-label="{title}" title="{title}">{mark}</a>"#,
+                                escape(&projected)
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            if entry.locked {
+                                format!(
+                                    r#"<span class="lock-control" aria-label="{}">{ICON_LOCK}</span>"#,
+                                    l.pick("已锁定", "Locked")
+                                )
+                            } else {
+                                String::new()
+                            }
+                        });
+                    let _ = crate::ui_write!(
+                        l,
+                        html,
+                        r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#,
+                        r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">Modified</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">Permissions</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
+                    );
+                }
+                html.push_str("</tbody></table>");
+                (StatusCode::OK, "")
             }
-            html.push_str("</tbody></table>");
-            (StatusCode::OK, "")
         }
         Err(BrowseError::HumanAction(url)) => {
             let projected = url
@@ -975,7 +1099,7 @@ fn render(
     if !message.is_empty() {
         let _ = write!(html, r#"<p class="status">{message}</p>"#);
     }
-    html.push_str("</div></div>");
+    let page_html = shell(page, active_tab, &html);
     (
         status,
         crate::site::document(
@@ -985,7 +1109,7 @@ fn render(
             } else {
                 crate::site::Layout::Mounts
             },
-            &html,
+            &page_html,
         ),
     )
         .into_response()
