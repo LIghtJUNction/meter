@@ -96,6 +96,12 @@ pub(super) async fn appearance_scope(
     PREFERENCES.scope(pref, next.run(req)).await
 }
 
+pub(super) fn explicit_language() -> bool {
+    PREFERENCES
+        .try_with(|p| p.choice != "system")
+        .unwrap_or(false)
+}
+
 pub(super) fn theme() -> &'static str {
     PREFERENCES.try_with(|p| p.theme.tag()).unwrap_or("system")
 }

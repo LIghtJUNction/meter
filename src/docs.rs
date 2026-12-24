@@ -649,13 +649,14 @@ fn denied(app: &App, locale: &str, base: &str, status: StatusCode) -> Response {
     response
 }
 
-async fn start(State(app): State<Arc<App>>, uri: Uri) -> Response {
+async fn start(State(app): State<Arc<App>>, uri: Uri, headers: HeaderMap) -> Response {
     let base = base(&uri);
     let Some(repo) = &app.docs else {
         return unavailable(base);
     };
     let preferred = site::Locale::current().language();
     let locale = if base == "/docs"
+        && (headers.contains_key(header::ACCEPT_LANGUAGE) || site::explicit_language())
         && site::standalone(&app)
         && repo.config.locales.iter().any(|l| l == preferred)
     {
