@@ -454,7 +454,7 @@ pub(super) fn subject<'a>(app: &App, cookie: &'a str) -> Option<&'a str> {
     (directory.email_generation(id)? == generation).then_some(id)
 }
 
-pub(super) fn primary<'a>(app: &App, headers: &'a HeaderMap) -> Option<&'a str> {
+fn primary<'a>(app: &App, headers: &'a HeaderMap) -> Option<&'a str> {
     let cookie = portal::cookie(headers, portal::COOKIE)?;
     let subject = app
         .sessions
