@@ -2,7 +2,16 @@
     "use strict";
     const form = document.getElementById("ssmcp-oauth-consent");
     if (!form) return;
+    const status = document.getElementById("ssmcp-oauth-consent-status");
+    const recovery = document.getElementById("ssmcp-oauth-consent-recovery");
     let submitted = false;
+    let timer;
+    const uncertain = () => {
+        if (!submitted) return;
+        form.setAttribute("aria-busy", "false");
+        if (status) status.textContent = "授权请求已提交，返回结果尚未确认。请先回 App 查看连接；如仍未连接，可检查当前请求是否仍有效。";
+        if (recovery) recovery.hidden = false;
+    };
     form.addEventListener("submit", (event) => {
         if (submitted) {
             event.preventDefault();
@@ -12,7 +21,13 @@
         // the selected grant (or denial) in the browser's native form request.
         submitted = true;
         form.setAttribute("aria-busy", "true");
-        const status = document.getElementById("ssmcp-oauth-consent-status");
-        if (status) status.textContent = "正在返回 App，请勿重复提交。";
+        if (status) status.textContent = "正在提交授权并等待返回 App。";
+        // A cancelled/blocked navigation or a slow network must not leave an
+        // indefinite progress indication. Never retry an uncertain POST.
+        timer = window.setTimeout(uncertain, 10000);
+    });
+    window.addEventListener("pagehide", () => window.clearTimeout(timer));
+    window.addEventListener("pageshow", (event) => {
+        if (event.persisted && submitted) uncertain();
     });
 })();

@@ -1286,17 +1286,49 @@ fn consent_script(prefix: &str) -> (String, String) {
     (
         format!("; script-src 'sha256-{checksum}'"),
         format!(
-            "<p id=ssmcp-oauth-consent-status role=status></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
+            "<p id=ssmcp-oauth-consent-status role=status></p><p id=ssmcp-oauth-consent-recovery hidden><a href=\"/oauth/consent?check=1\">检查当前授权请求</a></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
         ),
     )
+}
+
+fn consent_check_unavailable(check: bool, status: StatusCode) -> Response {
+    if !check {
+        return if status == StatusCode::UNAUTHORIZED {
+            status.into_response()
+        } else {
+            failure("invalid_request")
+        };
+    }
+    let mut response = (
+        status,
+        crate::site::page(
+            "检查授权请求",
+            "<h1>当前授权请求已结束或不可用</h1><p>请求可能已完成、过期或会话已失效。请返回发起连接的 App 查看连接状态；若仍未连接，请在 App 重新发起授权。</p><p>此页面不会重新提交授权或发放凭证。</p>",
+        ),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
     let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    // Only the explicit browser recovery GET gets the friendly page.
+    // No approval, code or token is created by checking the request.
+    let check =
+        prefix == "/oauth" && uri.query() == Some("check=1") && browser_navigation(&headers);
     let Some(subject) = app.subject(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return consent_check_unavailable(check, StatusCode::UNAUTHORIZED);
     };
     let hosted = prefix == "/ssmcp/oauth" && browser_navigation(&headers);
     let shared = portal::cookie(&headers, FLOW_COOKIE);
@@ -1310,7 +1342,7 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         shared
     };
     let Some(key) = key else {
-        return failure("invalid_request");
+        return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
     let Ok(mut pending) = app.protocol.pending.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -1318,10 +1350,10 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     let Some(flow) = pending.get_mut(key).filter(|flow| {
         flow.expires > crate::commerce::now() && flow.browser_origin == browser_origin
     }) else {
-        return failure("invalid_request");
+        return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
     if !flow.account_matches(&app, subject) {
-        return failure("invalid_request");
+        return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     }
     if flow.terminal_approval.is_some() {
         if flow
@@ -1329,20 +1361,20 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
             .as_deref()
             .is_some_and(|bound| bound != subject)
         {
-            return failure("invalid_request");
+            return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
         }
         flow.terminal_subject = Some(subject.to_owned());
         flow.terminal_viewed = true;
     }
     let Ok(callback) = Url::parse(&flow.request.redirect_uri) else {
-        return failure("invalid_request");
+        return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
     let (script_policy, script_html) = consent_script(prefix);
     let Ok(policy) = HeaderValue::from_str(&format!(
         "default-src 'none'; style-src 'self'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'{script_policy}",
         callback.origin().ascii_serialization()
     )) else {
-        return failure("invalid_request");
+        return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
     let mut detail = String::new();
     let mut button = "授权";
