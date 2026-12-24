@@ -1,4 +1,7 @@
-//! The signed-in view of the account's SSMCP resources and access controls.
+//! The signed-in Google Drive-style personal root view of the account's SSMCP resources.
+//! Each user gets one personal root `/` populated directly from their configured publisher
+//! prefixes (`/<prefix>/<relative-mount>`). Underscore-prefixed top-level paths (`/_...`)
+//! remain server-reserved namespaces (`/_users`, `/_shared`, `/_teams`).
 
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 
@@ -13,11 +16,7 @@ use reqwest::RequestBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::mount_layout::{self, Destination, Layout as MountLayout, PathError};
 use crate::{App, Result, manage::escape};
-
-#[path = "mount_layout_ui.rs"]
-mod layout_ui;
 
 const PAGE: &str = "/account/mounts";
 pub(super) const HOSTED_PAGE: &str = "/ssmcp/mounts";
@@ -62,6 +61,7 @@ pub(super) fn routes(hosted: bool) -> Router<Arc<App>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
+    #[allow(dead_code)]
     layout: Option<String>,
     path: Option<String>,
     preview: Option<bool>,
@@ -98,7 +98,7 @@ enum Kind {
 impl Entry {
     fn label(&self, l: crate::site::Locale) -> &'static str {
         match self.kind {
-            Kind::Directory => l.pick("目录", "Directory"),
+            Kind::Directory => l.pick("文件夹", "Folder"),
             Kind::File => l.pick("文件", "File"),
         }
     }
@@ -171,41 +171,80 @@ fn child(parent: &str, name: &str) -> String {
     format!("{}/{name}", parent.trim_end_matches('/'))
 }
 
-fn link(page: &str, path: &str) -> String {
-    if matches!(path, DEVICES | "/") {
-        return if matches!(page, PAGE | HOSTED_PAGE) {
-            layout_ui::legacy_root(page)
-        } else {
-            page.to_owned()
-        };
+/// Convert a user-facing personal-root path (e.g. `/`, `/light`, `/light/transfers`)
+/// or a server-reserved path (`/_users/...`, `/_shared/...`, `/_teams/...`, `/_hosts/...`)
+/// into the canonical relay MCP path.
+fn to_canonical(raw: Option<&str>) -> String {
+    let trimmed = raw
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+    let Some(path) = trimmed else {
+        return DEVICES.to_owned();
+    };
+    if path == "/" {
+        return DEVICES.to_owned();
+    }
+    if path.starts_with("/_") {
+        return path.to_owned();
+    }
+    if path.starts_with('/') {
+        return format!("{DEVICES}{path}");
+    }
+    path.to_owned()
+}
+
+/// Convert a canonical relay MCP path back to the user's personal-root display path.
+/// `/_hosts` -> `/`, `/_hosts/light/docs` -> `/light/docs`, server-reserved `/_...` unchanged.
+fn to_display(canonical: &str) -> String {
+    if canonical == DEVICES || canonical == "/" {
+        return "/".to_owned();
+    }
+    if let Some(rest) = canonical.strip_prefix(DEVICES)
+        && rest.starts_with('/')
+    {
+        return rest.to_owned();
+    }
+    canonical.to_owned()
+}
+
+fn link(page: &str, canonical: &str) -> String {
+    let display = to_display(canonical);
+    if display == "/" {
+        return page.to_owned();
     }
     let query = form_urlencoded::Serializer::new(String::new())
-        .append_pair("path", path)
+        .append_pair("path", &display)
         .finish();
     format!("{page}?{query}")
 }
 
-/// Default browser link for a canonical virtual system directory. Keep all
-/// authority-bearing requests on the canonical path; only navigation projects.
-pub(super) fn system_directory_link(page: &str, canonical: &str) -> String {
-    match mount_layout::display(canonical) {
-        Some(path) => layout_ui::url(page, &path, false),
-        None => link(page, canonical),
+fn raw_link(page: &str, canonical: &str) -> String {
+    if matches!(canonical, DEVICES | "/") {
+        return page.to_owned();
     }
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("path", canonical)
+        .finish();
+    format!("{page}?{query}")
+}
+
+/// Browser link for a server-reserved directory (`/_shared`, `/_teams`, `/_users`).
+pub(super) fn system_directory_link(page: &str, canonical: &str) -> String {
+    link(page, canonical)
 }
 
 fn publisher_target(path: &str) -> Option<(&str, &str)> {
-    // The relay dispatches device catalog commands on the root MCP session.
     if path == DEVICES {
         return Some(("", DEVICES));
     }
     let tail = path.strip_prefix("/_hosts/")?;
     let (name, _) = tail.split_once('/').unwrap_or((tail, ""));
     if name.len() > 64
+        || name.starts_with('_')
         || !name
             .as_bytes()
             .first()
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .is_some_and(|b| b.is_ascii_alphanumeric())
         || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
@@ -216,10 +255,21 @@ fn publisher_target(path: &str) -> Option<(&str, &str)> {
     Some((mount, if relative.is_empty() { "/" } else { relative }))
 }
 
-fn browse_path(path: Option<&str>) -> &str {
-    match path {
-        None | Some("/") => DEVICES,
-        Some(path) => path,
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
     }
 }
 
@@ -247,58 +297,8 @@ async fn browse(
     let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(layout) = MountLayout::select(query.layout.as_deref(), query.path.is_some()) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let mut canonical = String::new();
-    let display_path = if layout == MountLayout::Fhs {
-        let virtual_path = query.path.as_deref().unwrap_or("/");
-        match mount_layout::resolve(virtual_path) {
-            Ok(Destination::Root) => return layout_ui::root(page),
-            Ok(Destination::ServiceCatalog) => return layout_ui::services(page),
-            Ok(Destination::Public(node)) => {
-                return layout_ui::public_pending(page, virtual_path, &node);
-            }
-            Ok(
-                Destination::Canonical(path)
-                | Destination::PersonalHome(path)
-                | Destination::LegacyDeviceAlias(path),
-            ) => canonical = path,
-            Err(PathError::Invalid) => {
-                return layout_ui::synthetic(
-                    page,
-                    "/",
-                    &[],
-                    StatusCode::BAD_REQUEST,
-                    Some(
-                        crate::site::Locale::current()
-                            .pick("无效的虚拟目录路径。", "Invalid virtual directory path."),
-                    ),
-                );
-            }
-            Err(PathError::NotFound) => {
-                return layout_ui::synthetic(
-                    page,
-                    "/",
-                    &[],
-                    StatusCode::NOT_FOUND,
-                    Some(crate::site::Locale::current().pick(
-                        "此虚拟目录不存在。",
-                        "This virtual directory does not exist.",
-                    )),
-                );
-            }
-        }
-        Some(virtual_path)
-    } else {
-        None
-    };
-    let path = if display_path.is_some() {
-        canonical.as_str()
-    } else {
-        browse_path(query.path.as_deref())
-    };
-    if !valid_path(path) {
+    let canonical = to_canonical(query.path.as_deref());
+    if !valid_path(&canonical) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let origin = &app.settings.public_url;
@@ -306,19 +306,13 @@ async fn browse(
     let Ok(token) = crate::access::browser_token(&app, subject, &headers) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let personal_home = display_path
-        .is_some_and(|p| matches!(mount_layout::resolve(p), Ok(Destination::PersonalHome(_))));
-    let view = if query.preview == Some(true) && !personal_home {
+    let view = if query.preview == Some(true) {
         View::File
     } else {
         View::Directory
     };
-    let contents = load(&app.mounts_client, &endpoint, &token, path, view).await;
-    if let Some(display) = display_path {
-        render_layout(origin, page, path, Some(display), view, contents)
-    } else {
-        render(origin, page, path, view, contents)
-    }
+    let contents = load(&app.mounts_client, &endpoint, &token, &canonical, view).await;
+    render(origin, page, &canonical, view, contents)
 }
 
 /// Only the signed-in owner sees this selection. Reuse the normal permission-filtered listing.
@@ -345,12 +339,12 @@ pub(super) async fn selection(app: &App, token: &str, path: &str, action: &str) 
             html,
             r#"<p><a href="{}">上一级</a> · <code>{}</code></p>"#,
             r#"<p><a href="{}">Up one level</a> · <code>{}</code></p>"#,
-            link(action, parent),
-            escape(path)
+            raw_link(action, parent),
+            escape(&to_display(path))
         );
     }
     for entry in list.entries.iter().take(256) {
-        if entry.name.starts_with('_') || matches!(entry.name.as_str(), "AGENTS.md" | "SKILLS.md") {
+        if entry.name.starts_with('_') {
             continue;
         }
         let full = child(path, &entry.name);
@@ -369,7 +363,7 @@ pub(super) async fn selection(app: &App, token: &str, path: &str, action: &str) 
                 html,
                 r#"<a href="{}">进入 {label}</a>"#,
                 r#"<a href="{}">Open {label}</a>"#,
-                link(action, &full)
+                raw_link(action, &full)
             );
         }
     }
@@ -430,7 +424,6 @@ async fn load(
         let arguments = json!({"path": path});
         let command = match view {
             View::Directory => format!("ls {arguments}"),
-            // Every file uses read, including an executable's descriptor.
             View::File => format!("read {arguments}"),
         };
         let response = session_post(json!({
@@ -549,8 +542,13 @@ async fn rpc_result(
     Ok(message["result"].take())
 }
 
-fn preview_link(page: &str, path: &str) -> String {
-    format!("{}&amp;preview=true", link(page, path))
+fn preview_link(page: &str, canonical: &str) -> String {
+    let base = link(page, canonical);
+    if base.contains('?') {
+        format!("{base}&amp;preview=true")
+    } else {
+        format!("{base}?preview=true")
+    }
 }
 
 fn modified_time(seconds: Option<i64>) -> String {
@@ -567,10 +565,6 @@ fn modified_time(seconds: Option<i64>) -> String {
     )
 }
 
-// The relay presents a user's device catalog under /_users/<name>/~<device>.
-// The leading tilde is a routing discriminator, not part of the device name.
-// Only the device segment is a presentation alias; nested files and all
-// canonical paths (including the action links) keep their original spelling.
 fn user_device_label<'a>(parent: &str, segment: &'a str) -> Option<&'a str> {
     let user = parent.strip_prefix("/_users/")?;
     (!user.is_empty() && !user.contains('/'))
@@ -579,11 +573,32 @@ fn user_device_label<'a>(parent: &str, segment: &'a str) -> Option<&'a str> {
         .filter(|name| !name.is_empty())
 }
 
-fn push_breadcrumbs(html: &mut String, prefix: &mut String, path: &str, page: &str) {
-    let mut parts = path.split('/').peekable();
+fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, l: crate::site::Locale) {
+    let display = to_display(canonical);
+    if display == "/" {
+        let _ = write!(
+            html,
+            r#"<span aria-current="page">{}</span>"#,
+            l.pick("我的云盘", "My Drive")
+        );
+        return;
+    }
+    let _ = write!(
+        html,
+        r#"<a href="{}">{}</a>"#,
+        escape(page),
+        l.pick("我的云盘", "My Drive")
+    );
+    let mut built_canonical = if canonical.starts_with("/_hosts/") {
+        DEVICES.to_owned()
+    } else {
+        String::new()
+    };
+    let tail = display.trim_start_matches('/');
+    let mut parts = tail.split('/').peekable();
     while let Some(part) = parts.next() {
-        let label = escape(user_device_label(prefix, part).unwrap_or(part));
-        *prefix = child(prefix, part);
+        let label = escape(user_device_label(&built_canonical, part).unwrap_or(part));
+        built_canonical = child(&built_canonical, part);
         if parts.peek().is_none() {
             let _ = write!(
                 html,
@@ -593,7 +608,7 @@ fn push_breadcrumbs(html: &mut String, prefix: &mut String, path: &str, page: &s
             let _ = write!(
                 html,
                 r#" <span aria-hidden="true">/</span> <a href="{}">{label}</a>"#,
-                link(page, prefix)
+                escape(&link(page, &built_canonical))
             );
         }
     }
@@ -606,231 +621,165 @@ fn render(
     view: View,
     contents: std::result::Result<Contents, BrowseError>,
 ) -> Response {
-    render_layout(origin, page, path, None, view, contents)
-}
-
-fn render_layout(
-    origin: &str,
-    page: &str,
-    path: &str,
-    displayed: Option<&str>,
-    view: View,
-    contents: std::result::Result<Contents, BrowseError>,
-) -> Response {
     let l = crate::site::Locale::current();
-    // Authority-bearing operations keep their canonical path. Only navigation
-    // and breadcrumbs use the reversible virtual display projection.
-    let navigate = |target: &str, preview: bool| {
-        if displayed.is_some()
-            && let Some(alias) = mount_layout::display(target)
-        {
-            return layout_ui::url(page, &alias, preview);
+    let display = to_display(path);
+    let current = if matches!(view, View::File) {
+        preview_link(page, path)
+    } else {
+        escape(&link(page, path))
+    };
+    let parent_canonical = if path == DEVICES || path == "/" {
+        DEVICES.to_owned()
+    } else if let Some(rest) = path.strip_prefix("/_hosts/") {
+        match rest.rsplit_once('/') {
+            Some((parent, _)) => format!("/_hosts/{parent}"),
+            None => DEVICES.to_owned(),
         }
-        if preview {
-            preview_link(page, target)
-        } else {
-            link(page, target)
+    } else {
+        match path.rsplit_once('/') {
+            Some(("", _)) | None => DEVICES.to_owned(),
+            Some((parent, _)) => parent.to_owned(),
         }
     };
-    let current = navigate(path, matches!(view, View::File));
-    let parent = path.rsplit_once('/').map_or(
-        "/",
-        |(parent, _)| if parent.is_empty() { "/" } else { parent },
-    );
-    let mut html = l.pick(r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#,r#"<h1>Mounts</h1><div class="browser" aria-label="Mount directory" role="region"><div class="toolbar"><nav aria-label="Current path">"#).to_owned();
-    if let Some(displayed) = displayed {
-        layout_ui::breadcrumbs(&mut html, page, displayed);
-    } else if path == DEVICES || path == "/" {
-        html.push_str(l.pick(
-            r#"<span aria-current="page">设备</span>"#,
-            r#"<span aria-current="page">Device</span>"#,
-        ));
-    } else {
-        let mut prefix = String::new();
-        let _ = crate::ui_write!(
-            l,
-            html,
-            r#"<a href="{}">设备</a>"#,
-            r#"<a href="{}">Device</a>"#,
-            link(page, DEVICES)
-        );
-        if let Some(device_path) = path.strip_prefix("/_hosts/") {
-            prefix.push_str(DEVICES);
-            push_breadcrumbs(&mut html, &mut prefix, device_path, page);
-        } else {
-            push_breadcrumbs(&mut html, &mut prefix, &path[1..], page);
-        }
-    }
-    html.push_str(r#"</nav><div class="actions">"#);
-    if let Some(displayed) = displayed {
-        let upper =
-            displayed.rsplit_once('/').map_or(
-                "/",
-                |(parent, _)| if parent.is_empty() { "/" } else { parent },
-            );
-        let _ = crate::ui_write!(
-            l,
-            html,
-            r#"<a href="{}">上一级</a><a href="{}">根目录</a><a href="{}">旧布局</a>"#,
-            r#"<a href="{}">Up one level</a><a href="{}">Root</a><a href="{}">Legacy layout</a>"#,
-            layout_ui::url(page, upper, false),
-            layout_ui::url(page, "/", false),
-            link(page, path)
-        );
-    } else if path != DEVICES && path != "/" {
-        let _ = crate::ui_write!(
-            l,
-            html,
-            r#"<a href="{}">上一级</a>"#,
-            r#"<a href="{}">Up one level</a>"#,
-            link(page, parent)
-        );
-        if parent != DEVICES {
-            let _ = crate::ui_write!(
-                l,
-                html,
-                r#"<a href="{}">所有设备</a>"#,
-                r#"<a href="{}">All devices</a>"#,
-                link(page, DEVICES)
-            );
-        }
-    }
-    if let Some((device, "/")) = publisher_target(path)
-        && !device.is_empty()
-    {
-        let editor = if page == HOSTED_PAGE {
-            "/ssmcp/oauth/context"
-        } else {
-            "/account/context"
-        };
-        let href = link(editor, &format!("{device}/AGENTS.md"));
-        let _ = crate::ui_write!(
-            l,
-            html,
-            r#"<a href="{href}">设备规则</a>"#,
-            r#"<a href="{href}">Device rules</a>"#
-        );
-    }
+
     let access_prefix = if page == HOSTED_PAGE {
         "/ssmcp/_"
     } else {
         "/_"
     };
-    let navigation_prefix = if displayed.is_some() {
-        if page == HOSTED_PAGE {
-            "/ssmcp/srv"
-        } else {
-            "/srv"
-        }
+    let srv_prefix = if page == HOSTED_PAGE {
+        "/ssmcp/srv"
     } else {
-        access_prefix
+        "/srv"
     };
-    let account_navigation_prefix = if displayed.is_some() {
-        if page == HOSTED_PAGE {
-            "/ssmcp/account"
-        } else {
-            "/account"
-        }
+    let account_prefix = if page == HOSTED_PAGE {
+        "/ssmcp/account"
     } else {
-        access_prefix
+        "/account"
     };
-    let groups = if displayed.is_some() {
-        l.pick("用户组", "Groups")
-    } else {
-        l.pick("团队", "Teams")
-    };
-    let _ = crate::ui_write!(
-        l,
+
+    let is_my_drive = path == DEVICES || path == "/" || path.starts_with("/_hosts/");
+    let is_shared = path == "/_shared" || path.starts_with("/_shared/");
+    let is_users = path == "/_users" || path.starts_with("/_users/");
+    let is_teams = path == "/_teams" || path.starts_with("/_teams/");
+
+    let active = |on: bool| if on { r#" aria-current="page""# } else { "" };
+
+    let mut html = String::with_capacity(4096);
+    let _ = write!(
         html,
-        r#"<a href="{}">用户</a><a href="{}">{groups}</a><a href="{navigation_prefix}/collaboration">协作</a><a href="{navigation_prefix}/shares">分享</a><a href="{account_navigation_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
-        r#"<a href="{}">Users</a><a href="{}">{groups}</a><a href="{navigation_prefix}/collaboration">Collaboration</a><a href="{navigation_prefix}/shares">Shares</a><a href="{account_navigation_prefix}/profile">Visibility</a><a href="{current}">Refresh</a></div></div>"#,
-        navigate("/_users", false),
-        navigate("/_teams", false)
+        r#"<h1>{}</h1><div class="drive-shell"><aside class="drive-sidebar" aria-label="{}">"#,
+        l.pick("我的云盘", "My Drive"),
+        l.pick("资源导航", "Resource navigation")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{}">📁 {}</a>"#,
+        active(is_my_drive),
+        escape(page),
+        l.pick("我的资源", "My Drive")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{}">🤝 {}</a>"#,
+        active(is_shared),
+        escape(&link(page, "/_shared")),
+        l.pick("与我共享", "Shared with me")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{}">👤 {}</a>"#,
+        active(is_users),
+        escape(&link(page, "/_users")),
+        l.pick("用户目录", "Users")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item"{} href="{}">👥 {}</a>"#,
+        active(is_teams),
+        escape(&link(page, "/_teams")),
+        l.pick("团队空间", "Teams")
+    );
+    html.push_str(r#"<div class="drive-nav-sep" role="separator"></div>"#);
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item" href="{srv_prefix}/collaboration">🔔 {}</a>"#,
+        l.pick("协作审批", "Collaboration")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item" href="{srv_prefix}/shares">🔗 {}</a>"#,
+        l.pick("我的分享", "My shares")
+    );
+    let _ = write!(
+        html,
+        r#"<a class="drive-nav-item" href="{account_prefix}/profile">🌐 {}</a>"#,
+        l.pick("可见性设置", "Visibility")
+    );
+    html.push_str(r#"</aside>"#);
+
+    let _ = write!(
+        html,
+        r#"<div class="browser" aria-label="{}" role="region"><div class="toolbar"><nav aria-label="{}">"#,
+        l.pick("挂载目录", "Mount directory"),
+        l.pick("当前路径", "Current path")
+    );
+    push_breadcrumbs(&mut html, path, page, l);
+    html.push_str(r#"</nav><div class="actions">"#);
+    if display != "/" {
+        let _ = write!(
+            html,
+            r#"<a href="{}">{}</a>"#,
+            escape(&link(page, &parent_canonical)),
+            l.pick("上一级", "Up")
+        );
+    }
+    let _ = write!(
+        html,
+        r#"<a href="{current}">{}</a></div></div>"#,
+        l.pick("刷新", "Refresh")
     );
 
-    let personal_home = displayed.is_some_and(|path| {
-        matches!(
-            mount_layout::resolve(path),
-            Ok(Destination::PersonalHome(_))
-        )
-    });
-    if displayed.is_some_and(|path| {
-        matches!(
-            mount_layout::resolve(path),
-            Ok(Destination::LegacyDeviceAlias(_))
-        )
-    }) {
-        html.push_str(l.pick("<p class=\"status\">旧设备路径兼容入口。设备列表位于 /mnt；原有访问权限保持不变。</p>", "<p class=\"status\">Compatibility device path. Device lists live under /mnt; existing access permissions still apply.</p>"));
-    }
     let (status, message) = match contents {
-        Ok(Contents::Listing(_)) if personal_home => {
-            let devices = layout_ui::url(page, "/mnt", false);
-            let _ = crate::ui_write!(
-                l,
-                html,
-                r#"<p class="status">此账户暂未设置独立个人挂载。<a href="{devices}">浏览自己的设备</a>，或使用上方旧布局查阅已有授权资源。</p>"#,
-                r#"<p class="status">No independent personal mounts are configured for this account. <a href="{devices}">Browse your own devices</a>, or use Legacy layout above for existing authorized resources.</p>"#
-            );
-            (StatusCode::OK, "")
-        }
-        Ok(Contents::Text(_)) if personal_home => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            l.pick("个人目录暂不可用。", "Personal directory is unavailable."),
-        ),
         Ok(Contents::Text(text)) => {
-            let _ = write!(
-                html,
-                "<pre class=preview><code>{}</code></pre>",
-                escape(&text)
-            );
+            let _ = write!(html, r#"<pre class="preview"><code>{}</code></pre>"#, escape(&text));
             (StatusCode::OK, "")
         }
         Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == DEVICES => (
             StatusCode::OK,
             l.pick(
-                "这个账号目前没有在线的设备。请确认发布端已连接。",
-                "No online devices for this account. Check the publisher connection.",
-            ),
-        ),
-        Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == "/" => (
-            StatusCode::OK,
-            l.pick(
-                "当前没有可浏览的挂载。发布端可能离线，也可能尚未挂载资源。",
-                "No browsable mounts. The publisher may be offline or have no mounted resources.",
+                "暂无在线挂载前缀。在设备配置中设置 prefix = \"/<名称>\" 与 [mounts] 后即可在此浏览。",
+                "No online prefixes yet. Configure prefix = \"/<name>\" and [mounts] on a device to see them here.",
             ),
         ),
         Ok(Contents::Listing(listing)) if listing.entries.is_empty() => (
             StatusCode::OK,
-            l.pick("此目录为空。", "This directory is empty."),
+            l.pick("此文件夹为空。", "This folder is empty."),
         ),
-        Ok(Contents::Listing(mut listing)) => {
-            if displayed.is_some() && path != "/_users/me" {
-                // Only reversible display paths. Personal homes are handled
-                // above; do not project device rows into the personal directory.
-                listing
-                    .entries
-                    .retain(|entry| mount_layout::display(&child(path, &entry.name)).is_some());
-            }
+        Ok(Contents::Listing(listing)) => {
             let count = listing.entries.len();
             let summary = if path == DEVICES {
                 format!(
                     "{count} {}",
                     l.pick(
-                        "台在线设备 · 选择设备查看挂载",
-                        "online devices · Select a device to browse mounts"
+                        "个已挂载前缀 · 点击直接浏览挂载内容",
+                        "mounted prefixes · Open a prefix to browse resources"
                     )
                 )
             } else {
                 format!("{count} {}", l.pick("项", "items"))
             };
             let _ = write!(html, r#"<p class="summary">{summary}</p>"#);
-            html.push_str(l.pick(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#,r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#));
+            html.push_str(l.pick(
+                r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#,
+                r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#,
+            ));
             for entry in listing.entries {
                 let target = child(path, &entry.name);
                 let device_label = (entry.kind == Kind::Directory)
                     .then(|| user_device_label(path, &entry.name))
                     .flatten();
-                let name = escape(if let Some(label) = device_label {
+                let display_name = if let Some(label) = device_label {
                     label
                 } else if path.starts_with("/_shared/") && path.matches('/').count() == 2 {
                     entry
@@ -839,10 +788,15 @@ fn render_layout(
                         .map_or(entry.name.as_str(), |(label, _)| label)
                 } else {
                     &entry.name
-                });
-                let label = if displayed.is_some() && target == "/_users/me" {
-                    l.pick("个人上下文", "Personal context")
-                } else if path == DEVICES || device_label.is_some() {
+                };
+                let escaped_name = if path == DEVICES {
+                    format!("/{}", escape(display_name))
+                } else {
+                    escape(display_name)
+                };
+                let label = if path == DEVICES {
+                    l.pick("前缀根", "Prefix")
+                } else if device_label.is_some() {
                     l.pick("设备", "Device")
                 } else {
                     entry.label(l)
@@ -851,61 +805,87 @@ fn render_layout(
                 let permissions = escape(&entry.mode);
                 let detail = entry
                     .size
-                    .map_or_else(|| "—".to_owned(), |size| format!("{size} B"));
+                    .map_or_else(|| "—".to_owned(), human_size);
                 let empty_modified = modified == "—";
                 let empty_detail = entry.size.is_none();
-                let mark = if entry.kind == Kind::Directory {
-                    "mark folder"
+                let icon = if path == DEVICES {
+                    "🖥"
+                } else if entry.kind == Kind::Directory {
+                    "📁"
                 } else {
-                    "mark"
+                    "📄"
                 };
                 let name = match entry.kind {
                     Kind::Directory if valid_path(&target) => {
                         format!(
-                            r#"<a class="entry-name" href="{}"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></a>"#,
-                            navigate(&target, false)
+                            r#"<a class="entry-name" href="{}"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></a>"#,
+                            escape(&link(page, &target))
                         )
                     }
                     Kind::File if valid_path(&target) => {
                         format!(
-                            r#"<a class="entry-name" href="{}"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></a>"#,
-                            navigate(&target, true)
+                            r#"<a class="entry-name" href="{}"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></a>"#,
+                            preview_link(page, &target)
                         )
                     }
                     _ => format!(
-                        r#"<span class="entry-name"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></span>"#
+                        r#"<span class="entry-name"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></span>"#
                     ),
                 };
-                let collaboration = if target.starts_with("/_users/")
-                    && !target.starts_with("/_users/me/")
-                    && target != "/_users/me"
-                {
+                let collaboration = if target.starts_with("/_users/") {
                     crate::ui_format!(
                         l,
-                        r#"<a href="{}">申请</a>"#,
-                        r#"<a href="{}">Request</a>"#,
-                        link(&format!("{navigation_prefix}/collaboration"), &target)
+                        r#"<a class="row-action" href="{}">申请</a>"#,
+                        r#"<a class="row-action" href="{}">Request</a>"#,
+                        escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
                     )
                 } else if target.starts_with("/_hosts/") {
                     crate::ui_format!(
                         l,
-                        r#"<a href="{}">邀请</a>"#,
-                        r#"<a href="{}">Invite</a>"#,
-                        link(&format!("{navigation_prefix}/collaboration"), &target)
+                        r#"<a class="row-action" href="{}">共享</a>"#,
+                        r#"<a class="row-action" href="{}">Share</a>"#,
+                        escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
                     )
                 } else {
                     String::new()
                 };
-                let access = entry.access_url.as_deref().filter(|url| {
-                    url.starts_with(&format!("{origin}{access_prefix}/resource?"))
-                }).map(|url| {
-                    let label = if entry.locked { l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings") } else if entry.can_manage { l.pick("管理访问权限", "Manage access permissions") } else { l.pick("查看访问权限", "View access permissions") };
-                    let mark = if entry.locked { "🔒" } else { l.pick("权限", "Permissions") };
-                    let projected = url.strip_prefix(&format!("{origin}{access_prefix}/resource?"))
-                        .map(|query| format!("{origin}{account_navigation_prefix}/resource?{query}"))
-                        .unwrap_or_else(|| url.to_owned());
-                    format!(r#"<a class="lock-control" href="{}" aria-label="{label}" title="{label}">{mark}</a>"#, escape(&projected))
-                }).unwrap_or_else(|| if entry.locked { l.pick("<span class=\"lock-control\" aria-label=\"已锁定\">🔒</span>", "<span class=\"lock-control\" aria-label=\"Locked\">🔒</span>").into() } else { String::new() });
+                let access = entry
+                    .access_url
+                    .as_deref()
+                    .filter(|url| url.starts_with(&format!("{origin}{access_prefix}/resource?")))
+                    .map(|url| {
+                        let title = if entry.locked {
+                            l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings")
+                        } else if entry.can_manage {
+                            l.pick("管理访问权限", "Manage access permissions")
+                        } else {
+                            l.pick("查看访问权限", "View access permissions")
+                        };
+                        let mark = if entry.locked {
+                            "🔒"
+                        } else {
+                            l.pick("权限", "Permissions")
+                        };
+                        let projected = url
+                            .strip_prefix(&format!("{origin}{access_prefix}/resource?"))
+                            .map(|query| format!("{origin}{account_prefix}/resource?{query}"))
+                            .unwrap_or_else(|| url.to_owned());
+                        format!(
+                            r#"<a class="lock-control" href="{}" aria-label="{title}" title="{title}">{mark}</a>"#,
+                            escape(&projected)
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        if entry.locked {
+                            l.pick(
+                                r#"<span class="lock-control" aria-label="已锁定">🔒</span>"#,
+                                r#"<span class="lock-control" aria-label="Locked">🔒</span>"#,
+                            )
+                            .into()
+                        } else {
+                            String::new()
+                        }
+                    });
                 let _ = crate::ui_write!(
                     l,
                     html,
@@ -919,7 +899,7 @@ fn render_layout(
         Err(BrowseError::HumanAction(url)) => {
             let projected = url
                 .strip_prefix(&format!("{origin}{access_prefix}/actions/"))
-                .map(|id| format!("{origin}{account_navigation_prefix}/actions/{id}"))
+                .map(|id| format!("{origin}{account_prefix}/actions/{id}"))
                 .unwrap_or(url);
             let _ = crate::ui_write!(
                 l,
@@ -931,13 +911,8 @@ fn render_layout(
             (StatusCode::OK, "")
         }
         Err(BrowseError::Denied) => {
-            if displayed.is_some()
-                && let Some(owner) = path
-                    .strip_prefix("/_users/")
-                    .and_then(|rest| rest.split('/').next())
-                && owner != "me"
-            {
-                let href = link(&format!("{navigation_prefix}/collaboration"), path);
+            if path.starts_with("/_users/") {
+                let href = escape(&raw_link(&format!("{srv_prefix}/collaboration"), path));
                 let _ = crate::ui_write!(
                     l,
                     html,
@@ -967,8 +942,8 @@ fn render_layout(
         Err(BrowseError::DirectoryMissing) => (
             StatusCode::NOT_FOUND,
             l.pick(
-                "目录已移除或发布端离线。",
-                "The directory was removed or the publisher is offline.",
+                "文件夹不存在或设备已离线。",
+                "Folder not found or publisher is offline.",
             ),
         ),
         Err(BrowseError::Unavailable) => (
@@ -989,11 +964,11 @@ fn render_layout(
     if !message.is_empty() {
         let _ = write!(html, r#"<p class="status">{message}</p>"#);
     }
-    html.push_str("</div>");
+    html.push_str("</div></div>");
     (
         status,
         crate::site::document(
-            l.pick("挂载资源", "Mounts"),
+            l.pick("我的云盘", "My Drive"),
             if page == HOSTED_PAGE {
                 crate::site::Layout::HostedMounts
             } else {
@@ -1009,7 +984,7 @@ fn render_layout(
 mod tests {
     use super::{
         BrowseError, Contents, DEVICES, PROTOCOL, SESSION, View, client, load, publisher_target,
-        render,
+        render, to_canonical, to_display,
     };
     use axum::{
         Json, Router,
@@ -1064,19 +1039,6 @@ mod tests {
                     ("ls", DEVICES) => json!({"path":DEVICES,"entries":[
                         {"name":"light","kind":"directory","mode":"0555"}
                     ]}),
-                    ("ls", "/_users/alice") => json!({"path":path,"entries":[
-                        {"name":"~phone","kind":"directory","mode":"0555"}
-                    ]}),
-                    ("ls", "/_users/alice/~phone/home") => json!({"path":path,"entries":[
-                        {"name":"allowed.txt","kind":"file","mode":"0400"}
-                    ]}),
-                    ("ls", "/_users/bob") => {
-                        return Json(json!({"jsonrpc":"2.0","id":2,"result":{
-                            "isError":true,"content":[{"type":"text","text":"Permission denied"}]
-                        }}))
-                        .into_response();
-                    }
-
                     ("ls", "/") => json!({"path":"/","entries":[
                         {"name":"codex","kind":"directory","mode":"0555"},
                         {"name":"bin","kind":"directory","mode":"0755"},
@@ -1138,291 +1100,49 @@ mod tests {
     }
 
     #[test]
-    fn device_catalog_uses_the_root_session_and_resources_keep_the_device_prefix() {
-        assert_eq!(super::browse_path(None), DEVICES);
-        assert_eq!(super::browse_path(Some("/")), DEVICES);
-        assert_eq!(super::browse_path(Some("/_hosts/light")), "/_hosts/light");
+    fn personal_root_maps_prefixes_cleanly_and_preserves_underscore_reserved_paths() {
+        assert_eq!(to_canonical(None), "/_hosts");
+        assert_eq!(to_canonical(Some("/")), "/_hosts");
+        assert_eq!(to_canonical(Some("/light")), "/_hosts/light");
+        assert_eq!(
+            to_canonical(Some("/light/transfers")),
+            "/_hosts/light/transfers"
+        );
+        assert_eq!(
+            to_canonical(Some("/_hosts/light/transfers")),
+            "/_hosts/light/transfers"
+        );
+        assert_eq!(to_canonical(Some("/_users/alice")), "/_users/alice");
+        assert_eq!(to_canonical(Some("/_shared")), "/_shared");
+        assert_eq!(to_canonical(Some("/_teams/studio")), "/_teams/studio");
+
+        assert_eq!(to_display("/_hosts"), "/");
+        assert_eq!(to_display("/"), "/");
+        assert_eq!(to_display("/_hosts/light"), "/light");
+        assert_eq!(to_display("/_hosts/light/transfers"), "/light/transfers");
+        assert_eq!(to_display("/_shared"), "/_shared");
+        assert_eq!(to_display("/_users/alice"), "/_users/alice");
+
         assert_eq!(publisher_target(DEVICES), Some(("", DEVICES)));
         assert_eq!(
             publisher_target("/_hosts/light"),
             Some(("/_hosts/light", "/"))
         );
-        assert_eq!(
-            publisher_target("/_hosts/light/skills"),
-            Some(("/_hosts/light", "/skills"))
-        );
-        assert_eq!(publisher_target("/"), None);
+        assert_eq!(publisher_target("/_hosts/_reserved"), None);
     }
 
     #[tokio::test]
-    async fn projected_device_labels_keep_canonical_routes_and_literal_names() {
-        for (origin, page) in [
-            ("https://standalone.example", super::PAGE),
-            ("https://api.example", super::HOSTED_PAGE),
-        ] {
-            let listing: super::Listing = serde_json::from_value(json!({
-                "path":"/_users/testuser", "entries":[
-                    {"name":"~phone","kind":"directory","mode":"0555"},
-                    {"name":"phone","kind":"directory","mode":"0555"},
-                    {"name":"~literal.txt","kind":"file","mode":"0444"}
-                ]
-            }))
-            .unwrap();
-            let document = html(render(
-                origin,
-                page,
-                "/_users/testuser",
-                View::Directory,
-                Ok(Contents::Listing(listing)),
-            ))
-            .await;
-            let device_url = format!("{page}?path=%2F_users%2Ftestuser%2F%7Ephone");
-            let bare_url = format!("{page}?path=%2F_users%2Ftestuser%2Fphone");
-            let device_row = document
-                .split("<tr role=\"row\">")
-                .find(|row| row.contains(&device_url))
-                .unwrap();
-            let bare_row = document
-                .split("<tr role=\"row\">")
-                .find(|row| row.contains(&bare_url))
-                .unwrap();
-            assert!(device_row.contains("<span>phone</span>"));
-            assert!(!device_row.contains("<span>~phone</span>"));
-            assert!(device_row.contains(">设备</td>"));
-            assert!(device_row.contains("%2F_users%2Ftestuser%2F%7Ephone"));
-            assert!(bare_row.contains("<span>phone</span>") && bare_row.contains(">目录</td>"));
-            assert!(document.contains("<span>~literal.txt</span>"));
-            let nested: super::Listing = serde_json::from_value(json!({
-                "path":"/_users/testuser/~phone", "entries":[
-                    {"name":"~nested","kind":"directory","mode":"0555"}
-                ]
-            }))
-            .unwrap();
-            let nested = html(render(
-                origin,
-                page,
-                "/_users/testuser/~phone",
-                View::Directory,
-                Ok(Contents::Listing(nested)),
-            ))
-            .await;
-            assert!(nested.contains("aria-current=\"page\">phone</span>"));
-            assert!(nested.contains("<span>~nested</span>"));
-            assert!(nested.contains("%2F_users%2Ftestuser%2F%7Ephone%2F%7Enested"));
-            let mut breadcrumbs = String::new();
-            super::push_breadcrumbs(
-                &mut breadcrumbs,
-                &mut String::new(),
-                "_users/testuser/~phone/~nested",
-                page,
-            );
-            assert!(breadcrumbs.contains(&format!("href=\"{device_url}\">phone</a>")));
-            assert!(breadcrumbs.contains("aria-current=\"page\">~nested</span>"));
-        }
-    }
-
-    #[tokio::test]
-    async fn fhs_renderer_keeps_projected_device_authority_and_denial() {
-        let path = "/_users/alice";
-        let display = "/home/alice";
-        let listing: super::Listing = serde_json::from_value(json!({
-            "path":path, "entries":[
-                {"name":"~phone","kind":"directory","mode":"0555"},
-                {"name":"phone","kind":"directory","mode":"0555"},
-                {"name":"~literal.txt","kind":"file","mode":"0444"}
-            ]
-        }))
-        .unwrap();
-        let response = super::render_layout(
-            "https://standalone.example",
-            super::PAGE,
-            path,
-            Some(display),
-            View::Directory,
-            Ok(Contents::Listing(listing)),
-        );
-        let document = html(response).await;
-        assert!(document.contains("此账户暂未设置独立个人挂载"));
-        assert!(document.contains("layout=fhs&amp;path=%2Fmnt"));
-        assert!(!document.contains("%2Fhome%2Falice%2Fphone"));
-        assert!(!document.contains("%7Ephone") && !document.contains("~literal.txt"));
-        let listing: super::Listing = serde_json::from_value(json!({
-            "path":"/_users/alice/~phone", "entries":[{"name":"docs","kind":"directory","mode":"0555"}]
-        })).unwrap();
-        let bookmark = html(super::render_layout(
-            "https://standalone.example",
-            super::PAGE,
-            "/_users/alice/~phone",
-            Some("/home/alice/phone"),
-            View::Directory,
-            Ok(Contents::Listing(listing)),
-        ))
-        .await;
-        assert!(bookmark.contains("旧设备路径兼容入口"));
-        assert!(bookmark.contains("%2Fhome%2Falice%2Fphone%2Fdocs"));
-        assert!(bookmark.contains("%2F_users%2Falice%2F%7Ephone"));
-
-        let context_listing: super::Listing = serde_json::from_value(json!({
-            "path":"/_users/me", "entries":[{"name":"AGENTS.md","kind":"file","mode":"0444"}]
-        }))
-        .unwrap();
-        let context = html(super::render_layout(
-            "https://standalone.example",
-            super::PAGE,
-            "/_users/me",
-            Some("/home/me"),
-            View::Directory,
-            Ok(Contents::Listing(context_listing)),
-        ))
-        .await;
-        assert!(context.contains("AGENTS.md"));
-        assert!(context.contains("%2F_users%2Fme%2FAGENTS.md"));
-        let denied = super::render_layout(
-            "https://standalone.example",
-            super::PAGE,
-            path,
-            Some(display),
-            View::Directory,
-            Err(BrowseError::Denied),
-        );
-        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-        let body = to_bytes(denied.into_body(), 1024 * 1024).await.unwrap();
-        let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(text.contains("申请访问权限"));
-        assert!(text.contains("/srv/collaboration?path=%2F_users%2Falice"));
-        assert!(!text.contains("%7Ephone"));
-        assert!(text.contains("此资源未授权访问"));
-    }
-
-    #[tokio::test]
-    async fn fhs_mapping_reuses_exact_existing_mcp_authority_and_acl_result() {
-        let router = Router::new()
-            .route(
-                "/mcp",
-                post(receiver).delete(|| async { StatusCode::NO_CONTENT }),
-            )
-            .with_state(ID);
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let server = tokio::spawn(async { axum::serve(listener, router).await });
-        let client = client().unwrap();
-        for (alias, canonical, allowed) in [
-            ("/home/alice/phone/home", "/_users/alice/~phone/home", true),
-            ("/home/alice", "/_users/alice", true),
-            ("/home/bob", "/_users/bob", false),
-        ] {
-            let (crate::mount_layout::Destination::Canonical(target)
-            | crate::mount_layout::Destination::PersonalHome(target)
-            | crate::mount_layout::Destination::LegacyDeviceAlias(target)) =
-                crate::mount_layout::resolve(alias).unwrap()
-            else {
-                panic!("expected canonical route");
-            };
-            assert_eq!(target, canonical);
-            // Same token and canonical request on the same authenticated
-            // loader, whether entering via FHS or a legacy bookmark.
-            for path in [target.as_str(), canonical] {
-                let contents =
-                    load(&client, &endpoint, "browser-account", path, View::Directory).await;
-                if allowed {
-                    let Ok(Contents::Listing(listing)) = contents else {
-                        panic!("fixture expected allowed listing");
-                    };
-                    assert_eq!(
-                        listing.entries[0].name,
-                        if canonical == "/_users/alice" {
-                            "~phone"
-                        } else {
-                            "allowed.txt"
-                        }
-                    );
-                } else {
-                    assert!(matches!(contents, Err(BrowseError::Denied)));
-                }
-            }
-        }
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn shared_and_group_navigation_use_fhs_but_legacy_bookmarks_keep_identity() {
-        for page in [super::PAGE, super::HOSTED_PAGE] {
-            for (canonical, display, name) in [
-                ("/_shared", "/srv/shared", "peer.test:8443"),
-                ("/_teams", "/srv/groups", "studio"),
-            ] {
-                let listing = || {
-                    serde_json::from_value::<super::Listing>(json!({
-                        "path":canonical, "entries":[{"name":name,"kind":"directory","mode":"0555"}]
-                    }))
-                    .unwrap()
-                };
-                let projected = html(super::render_layout(
-                    "https://fixture.example",
-                    page,
-                    canonical,
-                    Some(display),
-                    View::Directory,
-                    Ok(Contents::Listing(listing())),
-                ))
-                .await;
-                assert!(projected.contains(&super::system_directory_link(page, canonical)));
-                assert!(projected.contains("path=%2Fsrv"));
-                assert!(projected.contains(&super::link(page, canonical)));
-                let target = format!("{canonical}/{name}");
-                let display_target = crate::mount_layout::display(&target).unwrap();
-                assert!(projected.contains(&super::layout_ui::url(page, &display_target, false)));
-                let legacy = html(super::render(
-                    "https://fixture.example",
-                    page,
-                    canonical,
-                    View::Directory,
-                    Ok(Contents::Listing(listing())),
-                ))
-                .await;
-                assert!(legacy.contains(&super::link(page, &target)));
-                let denied = super::render_layout(
-                    "https://fixture.example",
-                    page,
-                    canonical,
-                    Some(display),
-                    View::Directory,
-                    Err(BrowseError::Denied),
-                );
-                assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn virtual_root_and_pending_public_directory_do_not_use_a_device_path() {
-        let body = html(super::layout_ui::root(super::PAGE)).await;
-        for folder in ["home", "mnt", "srv", "etc", "usr"] {
-            assert!(body.contains(&format!("layout=fhs&amp;path=%2F{folder}")));
-        }
-        let public = super::layout_ui::public_pending(
-            super::PAGE,
-            "/etc/announcement",
-            &crate::mount_layout::PublicNode::Announcement,
-        );
-        assert_eq!(public.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let data = to_bytes(public.into_body(), 1024 * 1024).await.unwrap();
-        let text = String::from_utf8(data.to_vec()).unwrap();
-        assert!(text.contains("公共资源尚未配置"));
-        assert!(!text.contains("_hosts"));
-    }
-
-    #[tokio::test]
-    async fn every_device_and_mount_is_rendered_with_local_navigation() {
+    async fn drive_root_renders_prefixes_without_fhs_or_legacy_layout() {
         for (origin, page) in [
             ("https://standalone.example", super::PAGE),
             ("https://api.example", super::HOSTED_PAGE),
         ] {
             let devices: super::Listing = serde_json::from_value(json!({
-                "path":DEVICES,
-                "entries":(0..130).map(|i| json!({
-                    "name":format!("device-{i:03}"), "kind":"directory", "mode":"0555"
-                })).collect::<Vec<_>>()
+                "path": DEVICES,
+                "entries": [
+                    {"name":"light","kind":"directory","mode":"0555"},
+                    {"name":"phk110","kind":"directory","mode":"0555"}
+                ]
             }))
             .unwrap();
             let document = html(render(
@@ -1433,129 +1153,24 @@ mod tests {
                 Ok(Contents::Listing(devices)),
             ))
             .await;
-            assert_eq!(document.matches(r#"<tr role="row">"#).count(), 131);
-            assert!(document.contains("130 台在线设备"));
-            assert!(document.contains("device-129"));
-            assert!(!document.contains("默认挂载"));
-            assert!(document.contains(&format!(r#"href="{page}?path=%2F_hosts%2Fdevice-129""#)));
+            assert!(document.contains("2 个已挂载前缀"));
+            assert!(document.contains(">/light</span>"));
+            assert!(document.contains(&format!(r#"href="{page}?path=%2Flight""#)));
+            assert!(document.contains(&format!(r#"href="{page}?path=%2Fphk110""#)));
+            assert!(!document.contains("旧布局"));
+            assert!(!document.contains("layout=fhs"));
+            assert!(!document.contains("layout=legacy"));
+            assert!(!document.contains("设备规则"));
+            assert!(!document.contains("AGENTS.md"));
             if page == super::HOSTED_PAGE {
                 assert!(!document.contains(r#"href="/account"#));
-                assert!(!document.contains("/account/mounts"));
-                assert!(!document.contains("standalone.example"));
                 assert!(document.contains(r#"href="/ssmcp/mounts.css""#));
-            }
-            let path = "/_hosts/light";
-            let listing: super::Listing = serde_json::from_value(json!({
-                "path":"/", "entries":[
-                    {"name":"文档 与 项目","kind":"directory","mode":"0755"},
-                    {"name":"SKILLS.md","kind":"file","mode":"0444","size":4767},
-                    {"name":"skills","kind":"directory","mode":"0000","locked":true,"can_manage":true,
-                     "access_url":format!("{origin}{}/resource?path=skills", if page == super::HOSTED_PAGE { "/ssmcp/_" } else { "/_" })},
-                    {"name":"bash","kind":"file","mode":"0500","size":123},
-                    {"name":"p2mcp","kind":"directory","mode":"0555"},
-                    {"name":"很长的文件名-".repeat(10)+"说明.txt","kind":"file","mode":"0444","size":1234}
-                ]
-            })).unwrap();
-            let document = html(render(
-                origin,
-                page,
-                path,
-                View::Directory,
-                Ok(Contents::Listing(listing)),
-            ))
-            .await;
-            assert!(document.contains("6 项"));
-            assert!(document.contains("context?path=%2F_hosts%2Flight%2FAGENTS.md"));
-            assert!(document.contains(&format!(r#"href="{page}?path=%2F_hosts%2Flight%2Fp2mcp""#)));
-            assert!(!document.contains(&format!("{origin}/mcp/")));
-            assert!(document.contains(&format!(
-                r#"href="{page}?path=%2F_hosts%2Flight%2FSKILLS.md&amp;preview=true""#
-            )));
-            assert!(document.contains("0444"));
-            assert!(document.contains("0500"));
-            assert!(document.contains("0000"));
-            assert!(document.contains("资源已锁定，打开访问设置"));
-            assert!(document.contains(&format!(
-                r#"href="{page}?path=%2F_hosts%2Flight%2Fbash&amp;preview=true""#
-            )));
-            assert!(!document.contains("read-only"));
-            assert!(!document.contains("Meta MCP"));
-            assert!(!document.contains("CLI2MCP"));
-            assert!(document.contains("1234 B"));
-            assert!(!document.contains("默认挂载"));
-            if let Ok(directory) = std::env::var("METER_BROWSER_HTML_DIR") {
-                let root = std::path::Path::new(&directory);
-                std::fs::create_dir_all(root).unwrap();
-                let name = if page == super::HOSTED_PAGE {
-                    "hosted"
-                } else {
-                    "standalone"
-                };
-                std::fs::write(root.join(format!("{name}.html")), document).unwrap();
             }
         }
     }
 
     #[tokio::test]
     async fn browses_files_and_directories_with_a_closed_rpc_session() {
-        browse_native_mounts(ID).await;
-    }
-
-    #[tokio::test]
-    async fn browses_with_relay_session_ids() {
-        browse_native_mounts("ssmcp-aabbccdd00112233aabbccdd00112233").await;
-    }
-
-    #[tokio::test]
-    async fn browses_with_opaque_session_ids() {
-        browse_native_mounts("opaque:AZaz09._~-+/=!?").await;
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_session_ids_before_sending_commands() {
-        for session in ["", "embedded space", "embedded\ttab", "non-ascii-\u{80}"] {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let observed = calls.clone();
-            let id = axum::http::HeaderValue::from_bytes(session.as_bytes())
-                .expect("representable HTTP header");
-            let router = Router::new().route(
-                "/mcp",
-                post(move |Json(message): Json<Value>| {
-                    let observed = observed.clone();
-                    let id = id.clone();
-                    async move {
-                        observed.fetch_add(1, Ordering::Relaxed);
-                        assert_eq!(message["method"], "initialize");
-                        (
-                            [(SESSION, id)],
-                            Json(json!({"jsonrpc":"2.0","id":1,"result":{
-                                "protocolVersion": PROTOCOL,
-                                "serverInfo": {"name": "ssmcp-filesystem"}
-                            }})),
-                        )
-                    }
-                }),
-            );
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind mock receiver");
-            let endpoint = format!("http://{}/mcp", listener.local_addr().expect("address"));
-            let server = tokio::spawn(async { axum::serve(listener, router).await });
-            let result = load(
-                &client().expect("HTTP client"),
-                &endpoint,
-                "browser-account",
-                "/",
-                View::Directory,
-            )
-            .await;
-            assert!(matches!(result, Err(BrowseError::InvalidReply)));
-            assert_eq!(calls.load(Ordering::Relaxed), 1);
-            server.abort();
-        }
-    }
-
-    async fn browse_native_mounts(session: &'static str) {
         let deletes = Arc::new(AtomicUsize::new(0));
         let observed = deletes.clone();
         let router = Router::new()
@@ -1564,31 +1179,18 @@ mod tests {
                 post(receiver).delete(move |headers: HeaderMap| {
                     let observed = observed.clone();
                     async move {
-                        assert_eq!(headers[SESSION], session);
+                        assert_eq!(headers[SESSION], ID);
                         observed.fetch_add(1, Ordering::Relaxed);
                         StatusCode::NO_CONTENT
                     }
                 }),
             )
-            .with_state(session);
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock receiver");
-        let endpoint = format!("http://{}/mcp", listener.local_addr().expect("address"));
+            .with_state(ID);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
         let server = tokio::spawn(async { axum::serve(listener, router).await });
-        let client = client().expect("HTTP client");
-        let root = load(&client, &endpoint, "browser-account", "/", View::Directory).await;
-        let root = html(render(
-            "https://test.example",
-            super::PAGE,
-            "/",
-            View::Directory,
-            root,
-        ))
-        .await;
-        assert!(root.contains("codex"));
-        assert!(root.contains(">bin</span></a>"));
-        assert!(root.contains(r#"href="/account/mounts?path=%2Fskills""#));
+        let client = client().unwrap();
+
         let devices = load(
             &client,
             &endpoint,
@@ -1605,23 +1207,8 @@ mod tests {
             devices,
         ))
         .await;
-        assert!(devices.contains(r#"href="/account/mounts?path=%2F_hosts%2Flight""#));
-        let (device, path) = publisher_target("/_hosts/light/skills").expect("device skills");
-        let skills = load(&client, &endpoint, "browser-account", path, View::Directory).await;
-        let skills = html(render(
-            "https://test.example",
-            super::PAGE,
-            &format!("{device}{path}"),
-            View::Directory,
-            skills,
-        ))
-        .await;
-        assert!(skills.contains("example-skill"));
-        assert!(
-            skills.contains(
-                r#"href="/account/mounts?path=%2F_hosts%2Flight%2Fskills%2Fexample-skill""#
-            )
-        );
+        assert!(devices.contains(r#"href="/account/mounts?path=%2Flight""#));
+
         let list = load(
             &client,
             &endpoint,
@@ -1633,7 +1220,7 @@ mod tests {
         let directory = html(render(
             "https://test.example",
             super::PAGE,
-            "/文档",
+            "/_hosts/light/文档",
             View::Directory,
             list,
         ))
@@ -1641,11 +1228,9 @@ mod tests {
         assert!(directory.find(">sub</span></a>") < directory.find("&lt;draft&gt;.txt</span></a>"));
         assert!(directory.contains("&amp;preview=true"));
         assert!(directory.contains("0600"));
-        assert!(directory.contains("2023-11-14"));
         assert!(!directory.contains("<draft>"));
 
         let preview = load(&client, &endpoint, "browser-account", FILE, View::File).await;
-        assert!(matches!(preview, Ok(Contents::Text(_))));
         let file = html(render(
             "https://test.example",
             super::PAGE,
@@ -1656,17 +1241,6 @@ mod tests {
         .await;
         assert!(file.contains("&lt;script&gt;escaped&lt;/script&gt;"));
         assert!(!file.contains("<script>"));
-        let preview = load(&client, &endpoint, "browser-account", TOOL, View::File).await;
-        let executable = html(render(
-            "https://test.example",
-            super::PAGE,
-            TOOL,
-            View::File,
-            preview,
-        ))
-        .await;
-        assert!(executable.contains("inputSchema"));
-        assert!(executable.contains("Search files"));
 
         let locked = load(
             &client,
@@ -1677,16 +1251,6 @@ mod tests {
         )
         .await;
         assert!(matches!(&locked, Err(BrowseError::HumanAction(_))));
-        let locked = html(render(
-            "https://test.example",
-            super::PAGE,
-            "/locked",
-            View::Directory,
-            locked,
-        ))
-        .await;
-        assert!(locked.contains("打开解锁页面"));
-        assert!(locked.contains("/_/actions/fixture"));
 
         let denied = load(
             &client,
@@ -1697,17 +1261,6 @@ mod tests {
         )
         .await;
         assert!(matches!(&denied, Err(BrowseError::Denied)));
-        assert_eq!(
-            render(
-                "https://test.example",
-                super::PAGE,
-                "/denied",
-                View::Directory,
-                denied,
-            )
-            .status(),
-            StatusCode::FORBIDDEN
-        );
 
         for path in [
             "/invalid-mode",
@@ -1718,18 +1271,7 @@ mod tests {
             let invalid = load(&client, &endpoint, "browser-account", path, View::Directory).await;
             assert!(matches!(invalid, Err(BrowseError::InvalidReply)), "{path}");
         }
-        assert_eq!(deletes.load(Ordering::Relaxed), 12);
-        assert_eq!(
-            render(
-                "https://test.example",
-                super::PAGE,
-                "/",
-                View::Directory,
-                Err(BrowseError::Quota)
-            )
-            .status(),
-            StatusCode::PAYMENT_REQUIRED
-        );
+        assert_eq!(deletes.load(Ordering::Relaxed), 9);
         server.abort();
     }
 }

@@ -480,9 +480,16 @@ fn basic_client_credentials_decode_form_components_and_reject_ambiguity() {
     ));
 }
 
+struct CompletedApproval {
+    subject: String,
+    location: String,
+    expires: u64,
+}
+
 pub(super) struct Flow {
     devices: Mutex<device::Devices>,
     pending: Mutex<BTreeMap<String, Pending>>,
+    completed: Mutex<BTreeMap<String, CompletedApproval>>,
     codes: Mutex<BTreeMap<String, Code>>,
     refresh: Mutex<BTreeMap<String, Grant>>,
     root: PathBuf,
@@ -691,6 +698,7 @@ impl Flow {
         Ok(Self {
             devices: Mutex::default(),
             pending: Mutex::default(),
+            completed: Mutex::default(),
             codes: Mutex::default(),
             refresh: Mutex::new(refresh),
             root,
@@ -1171,10 +1179,66 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
         .filter(|_| verify_handle && prefix == "/ssmcp/oauth" && scope == Scope::Mcp)
         .and_then(|subject| linked_account(&app, subject));
     let needs_login = subject.is_none() || (verify_handle && linked_account.is_none());
+    let now = crate::commerce::now();
+    // Skip redundant consent when this already-signed-in account already holds an
+    // active ordinary MCP grant for the exact same client and resource.
+    if !needs_login
+        && scope == Scope::Mcp
+        && terminal_approval.is_none()
+        && management.is_none()
+        && let Some(active_subject) = subject
+    {
+        let client_hash = hash(&request.client_id);
+        let already_granted = app.protocol.refresh.lock().is_ok_and(|grants| {
+            grants.values().any(|g| {
+                g.expires > now
+                    && g.subject == active_subject
+                    && g.client == client_hash
+                    && g.scope == Scope::Mcp
+                    && g.resource == resource
+                    && g.owner_terminal_v1.is_none()
+                    && g.management.is_none()
+            })
+        });
+        if already_granted {
+            let (Ok(code), Ok(mut codes)) = (nonce(), app.protocol.codes.lock()) else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            codes.retain(|_, c| c.expires > now);
+            if codes.len() >= MAX_PENDING {
+                return StatusCode::TOO_MANY_REQUESTS.into_response();
+            }
+            let Some(location) = query_redirect(
+                &request.redirect_uri,
+                &[("code", &code), ("state", &request.state)],
+            ) else {
+                return failure("invalid_request");
+            };
+            codes.insert(
+                hash(&code),
+                Code {
+                    grant: Grant {
+                        owner_terminal_v1: None,
+                        session_id: String::new(),
+                        client_label: client.client_name,
+                        management: None,
+                        subject: active_subject.into(),
+                        client: client_hash,
+                        scope,
+                        resource,
+                        expires: 0,
+                    },
+                    redirect_uri: request.redirect_uri,
+                    challenge: request.code_challenge,
+                    expires: now + 60,
+                },
+            );
+            return Redirect::to(&location).into_response();
+        }
+    }
     let (Ok(key), Ok(mut pending)) = (nonce(), app.protocol.pending.lock()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let now = crate::commerce::now();
     pending.retain(|_, flow| flow.expires > now);
     if pending.len() >= MAX_PENDING {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -1197,6 +1261,23 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
         },
     );
     drop(pending);
+    if !needs_login && browser_navigation(&headers) {
+        if let Some(active_subject) = subject {
+            let mut response = render_consent_for_key(
+                &app,
+                &headers,
+                browser_origin,
+                prefix,
+                active_subject,
+                &key,
+                false,
+            );
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, flow_cookie(&key, 600));
+            return response;
+        }
+    }
     let mut response = if !needs_login {
         Redirect::to(&consent_target(&headers, prefix, &key)).into_response()
     } else if prefix == "/ssmcp/oauth" {
@@ -1278,7 +1359,7 @@ fn clear_consent(response: &mut Response, headers: &HeaderMap, key: &str, slot: 
 const STANDALONE_CONSENT_SCRIPT: &str = include_str!("consent-single-submit.js");
 
 fn consent_script(prefix: &str) -> (String, String) {
-    if prefix != "/oauth" {
+    if !matches!(prefix, "/oauth" | "/ssmcp/oauth") {
         return (String::new(), String::new());
     }
     let recovery = crate::site::Locale::current()
@@ -1288,7 +1369,7 @@ fn consent_script(prefix: &str) -> (String, String) {
     (
         format!("; script-src 'sha256-{checksum}'"),
         format!(
-            "<p id=ssmcp-oauth-consent-status role=status></p><p id=ssmcp-oauth-consent-recovery hidden><a href=\"/oauth/consent?check=1\">{recovery}</a></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
+            "<p id=ssmcp-oauth-consent-status role=status></p><p id=ssmcp-oauth-consent-recovery hidden><a href=\"{prefix}/consent?check=1\">{recovery}</a></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
         ),
     )
 }
@@ -1367,8 +1448,9 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     };
     // Only the explicit browser recovery GET gets the friendly page.
     // No approval, code or token is created by checking the request.
-    let check =
-        prefix == "/oauth" && uri.query() == Some("check=1") && browser_navigation(&headers);
+    let check = matches!(prefix, "/oauth" | "/ssmcp/oauth")
+        && uri.query() == Some("check=1")
+        && browser_navigation(&headers);
     let Some(subject) = app.subject(&headers) else {
         return consent_check_unavailable(check, StatusCode::UNAUTHORIZED);
     };
@@ -1386,6 +1468,19 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     let Some(key) = key else {
         return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
+    render_consent_for_key(&app, &headers, browser_origin, prefix, subject, key, check)
+}
+
+fn render_consent_for_key(
+    app: &App,
+    headers: &HeaderMap,
+    browser_origin: &str,
+    prefix: &str,
+    subject: &str,
+    key: &str,
+    check: bool,
+) -> Response {
+    let hosted = prefix == "/ssmcp/oauth" && browser_navigation(headers);
     let Ok(mut pending) = app.protocol.pending.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -1394,7 +1489,7 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
     }) else {
         return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
-    if !flow.account_matches(&app, subject) {
+    if !flow.account_matches(app, subject) {
         return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     }
     if flow.terminal_approval.is_some() {
@@ -1412,9 +1507,17 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
     let (script_policy, script_html) = consent_script(prefix);
-    let Ok(policy) = HeaderValue::from_str(&format!(
-        "default-src 'none'; style-src 'self'; form-action 'self' {}; base-uri 'none'; frame-ancestors 'none'{script_policy}",
+    // Chromium enforces form-action across every redirect hop after a form POST.
+    // External HTTPS OAuth callbacks (e.g. Google/Gemini) frequently hop across
+    // origins (oauth-redirect.googleusercontent.com -> gemini.google.com), so
+    // allow HTTPS redirect targets for HTTPS callbacks while keeping loopback strict.
+    let form_target = if callback.scheme() == "https" {
+        "https:".to_owned()
+    } else {
         callback.origin().ascii_serialization()
+    };
+    let Ok(policy) = HeaderValue::from_str(&format!(
+        "default-src 'none'; style-src 'self'; form-action 'self' {form_target}; base-uri 'none'; frame-ancestors 'none'{script_policy}",
     )) else {
         return consent_check_unavailable(check, StatusCode::BAD_REQUEST);
     };
@@ -1499,7 +1602,7 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         <button type=submit name=management value=account>Allow MCP access, approvals and account management</button> <button type=submit name=management value=deny>Deny</button>"#).to_owned()
     } else if flow.management.is_some() {
         l.pick(r#"<p>应用可访问挂载资源、调用允许的工具，并能查看、批准或拒绝确认请求、资源共享和权限变更。授权最长持续 30 天。</p><button type=submit name=management value=yes>允许访问 MCP 并管理审批</button> <button type=submit name=management value=deny>拒绝</button>"#, r#"<p>The app may access mounted resources, call permitted tools, and view, approve or deny confirmation requests, resource sharing and permission changes. Authorization lasts up to 30 days.</p><button type=submit name=management value=yes>Allow MCP access and approval management</button> <button type=submit name=management value=deny>Deny</button>"#).to_owned()
-    } else if manual_callback_available(prefix, &headers, flow) {
+    } else if manual_callback_available(prefix, headers, flow) {
         // Default is unchanged. This second button explicitly selects a
         // manual handoff for browsers that cannot follow a callback chain.
         l.pick("<button type=submit>授权</button> <button type=submit name=return_mode value=manual>授权并手动返回 App</button><p>若自动返回卡住，可以在 App 重新发起连接并选择手动返回。</p>", "<button type=submit>Authorize</button> <button type=submit name=return_mode value=manual>Authorize and return manually</button><p>If the automatic return stalls, start the connection again in the app and choose manual return.</p>").to_owned()
@@ -1514,10 +1617,10 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         .insert(header::CONTENT_SECURITY_POLICY, policy);
     if hosted {
         let now = crate::commerce::now();
-        let existing = (0..CONSENT_SLOTS).find(|&i| tab_key(&headers, i) == Some(key));
+        let existing = (0..CONSENT_SLOTS).find(|&i| tab_key(headers, i) == Some(key));
         let available = existing.or_else(|| {
             (0..CONSENT_SLOTS).find(|&i| {
-                tab_key(&headers, i)
+                tab_key(headers, i)
                     .and_then(|name| pending.get(name))
                     .is_none_or(|p| p.expires <= now)
             })
@@ -1579,6 +1682,20 @@ async fn approve(
     let slot = (prefix == "/ssmcp/oauth")
         .then(|| (0..CONSENT_SLOTS).find(|&i| tab_key(&headers, i) == Some(input.flow.as_str())))
         .flatten();
+    let now = crate::commerce::now();
+    // Idempotently replay the exact callback redirect if the same signed-in user
+    // accidentally double-submits or the browser retries the consent POST.
+    if let Ok(mut completed) = app.protocol.completed.lock() {
+        completed.retain(|_, entry| entry.expires > now);
+        if let Some(entry) = completed
+            .get(input.flow.as_str())
+            .filter(|entry| entry.subject == subject && entry.expires > now)
+        {
+            let mut response = Redirect::to(&entry.location).into_response();
+            clear_consent(&mut response, &headers, input.flow.as_str(), slot);
+            return response;
+        }
+    }
     let Some(key) = slot
         .and_then(|i| tab_key(&headers, i))
         .or_else(|| portal::cookie(&headers, FLOW_COOKIE))
@@ -1591,7 +1708,6 @@ async fn approve(
     let Ok(mut pending) = app.protocol.pending.lock() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let now = crate::commerce::now();
     let Some(flow) = pending
         .remove(key)
         .filter(|flow| flow.expires > now && flow.browser_origin == browser_origin)
@@ -1708,6 +1824,19 @@ async fn approve(
             expires: now + 60,
         },
     );
+    if let Ok(mut completed) = app.protocol.completed.lock() {
+        completed.retain(|_, entry| entry.expires > now);
+        if completed.len() < MAX_PENDING {
+            completed.insert(
+                key.to_owned(),
+                CompletedApproval {
+                    subject: subject.to_owned(),
+                    location: location.clone(),
+                    expires: now + 60,
+                },
+            );
+        }
+    }
     // The code, state, target and expiration are exactly those of the
     // original redirect. The explicitly selected browser presentation only
     // makes the user choose the validated callback link themselves.
@@ -2516,9 +2645,8 @@ mod consent_submit_policy_tests {
         let checksum = data_encoding::BASE64
             .encode(digest::digest(&digest::SHA256, script.as_bytes()).as_ref());
         assert_eq!(policy, format!("; script-src 'sha256-{checksum}'"));
-        assert_eq!(
-            consent_script("/ssmcp/oauth"),
-            (String::new(), String::new())
-        );
+        let (hosted_policy, hosted_html) = consent_script("/ssmcp/oauth");
+        assert_eq!(hosted_policy, format!("; script-src 'sha256-{checksum}'"));
+        assert!(hosted_html.contains("/ssmcp/oauth/consent?check=1"));
     }
 }

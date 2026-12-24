@@ -697,7 +697,15 @@ pub(super) async fn page(
         for (r, g) in state.store.shares(actor) {
             let name = dir.account(&r.owner).name();
             let path = format!("/_users/{name}/~{}{}", r.device, r.path);
-            let displayed = crate::mount_layout::display(&path).unwrap_or_else(|| path.clone());
+            let displayed = if r.owner == actor {
+                if r.path == "/" {
+                    format!("/{}", r.device)
+                } else {
+                    format!("/{}{}", r.device, r.path)
+                }
+            } else {
+                path.clone()
+            };
             let other = dir.account(&g.subject).name();
             let _ = crate::ui_write!(
                 l,
