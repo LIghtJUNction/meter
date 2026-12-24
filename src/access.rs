@@ -2,6 +2,7 @@
 
 mod collaboration;
 mod demo;
+mod inbox;
 mod peer;
 mod sharing;
 mod snapshot;
@@ -241,6 +242,11 @@ fn failure(app: &App, status: StatusCode, message: &str) -> Response {
 pub(super) fn routes(app: &App) -> Router<Arc<App>> {
     let base = prefix(app);
     let human = Router::new()
+        .merge(if crate::site::standalone(app) {
+            inbox::routes()
+        } else {
+            Router::new()
+        })
         .route(&format!("{base}/shares"), get(sharing::manage))
         .route(
             &format!("{base}/actions/{{id}}"),
@@ -1789,6 +1795,12 @@ pub(super) async fn mobile_list(
     let subject = crate::mcp_oauth::management_subject(&app, &headers, &uri)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let (_, account) = owner(&app, subject, None)?;
+    if uri.query() == Some("view=notifications") {
+        if !crate::site::standalone(&app) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        return inbox::mobile(&app, subject, account);
+    }
     if uri.query() == Some("view=account") {
         let admin = crate::manage::web_admin(&app, &headers, subject);
         let current =
@@ -1866,6 +1878,9 @@ pub(super) async fn mobile_submit(
     let subject = crate::mcp_oauth::management_subject(&app, &headers, &uri)
         .ok_or(StatusCode::UNAUTHORIZED)?
         .to_owned();
+    if uri.query() == Some("view=notifications") {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
     if uri.query() == Some("view=account") {
         let (_, account) = owner(&app, &subject, None)?;
         let admin = crate::manage::web_admin(&app, &headers, &subject);
@@ -2225,7 +2240,7 @@ async fn resource_page(
             "<section><h2>Share with a user</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>Recipient (local connection name or user@relay domain)<input name=\"user\" required maxlength=\"320\"></label><label>Permissions<select name=\"permissions\"><option value=\"r--\">Read files</option><option value=\"r-x\">Local read and execute; cross-site directory browsing only</option><option value=\"rwx\">Read, write and execute</option></select></label><label>Validity<select name=\"expires_in\"><option value=\"86400\">1 day</option><option value=\"604800\">7 days</option><option value=\"2592000\">30 days</option><option value=\"0\">Until revoked</option></select></label><button>Review authorization</button></form>"
         );
         if !view.grants.is_empty() {
-            body.push_str(l.pick("<h3>已有授权</h3><ul>", "<h3>Existing grants</h3><ul>"));
+            body.push_str(l.pick("<h3>已有授权</h3><p>撤销须再次确认，仅停止该项授权的后续使用；其他权限仍可能允许访问。已下载的文件不会被收回。</p><ul>", "<h3>Existing grants</h3><p>Review revocation to stop future use of this grant. Other permissions may still allow access. Previously downloaded files cannot be recalled.</p><ul>"));
             for grant in &view.grants {
                 let recipient = app
                     .directory

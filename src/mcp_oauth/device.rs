@@ -386,6 +386,34 @@ pub(super) async fn start(
         .into_response()
 }
 
+/// Recipient-scoped read-only projection; no approval handle or code leaves this module.
+pub(crate) fn notification_expiries(
+    app: &App,
+    subject: &str,
+    origin: &str,
+    prefix: &str,
+) -> std::result::Result<Vec<u64>, StatusCode> {
+    let devices = app
+        .protocol
+        .devices
+        .try_lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let now = crate::commerce::now();
+    Ok(devices
+        .requests
+        .values()
+        .filter(|request| {
+            request.mobile
+                && request.owner.as_deref() == Some(subject)
+                && request.origin == origin
+                && request.prefix == prefix
+                && request.expires > now
+                && matches!(request.decision, Decision::Pending)
+        })
+        .map(|request| request.expires)
+        .collect())
+}
+
 pub(crate) fn mobile_rows(app: &App, subject: &str, origin: &str, prefix: &str) -> Vec<Value> {
     let Ok(mut devices) = app.protocol.devices.lock() else {
         return Vec::new();

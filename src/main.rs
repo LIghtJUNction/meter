@@ -571,8 +571,17 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     } else {
         String::new()
     };
+    let inbox_nav = if site::standalone(&app) {
+        format!(
+            r#"<a href="/account/notifications">{}</a><a href="/account/grants">{}</a>"#,
+            locale.pick("通知", "Notifications"),
+            locale.pick("已授予权限", "Granted access")
+        )
+    } else {
+        String::new()
+    };
     let mut html = format!(
-        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{passkey_nav}{email_nav}{admin}</nav><p>{instructions}</p>{announcement}"#,
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{inbox_nav}{passkey_nav}{email_nav}{admin}</nav><p>{instructions}</p>{announcement}"#,
         navigation=locale.pick("账户导航","Account navigation"), mounts=locale.pick("挂载资源","Browse mounts"),
         settings=locale.pick("个人设置","Profile settings"), context=locale.pick("云端上下文","Cloud context"),
         instructions=locale.pick("发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。","Run <code>ssmcp login</code> with the connection name and host on the publishing device. Authorize the mount in your MCP client."),
@@ -1057,7 +1066,10 @@ async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
     let path = path.strip_prefix("/ssmcp").unwrap_or(path);
     let consent_form = req.method() == axum::http::Method::GET && path == "/oauth/consent";
     let policy = match path {
-        path if path.starts_with("/_/") || (path.starts_with("/oauth/") && !consent_form) => {
+        path if path.starts_with("/_/")
+            || matches!(path, "/account/notifications" | "/account/grants")
+            || (path.starts_with("/oauth/") && !consent_form) =>
+        {
             "no-referrer"
         }
         _ => "same-origin",
