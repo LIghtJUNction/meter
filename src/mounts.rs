@@ -250,7 +250,11 @@ async fn browse(
             Ok(Destination::Public(node)) => {
                 return layout_ui::public_pending(page, virtual_path, &node);
             }
-            Ok(Destination::Canonical(path)) => canonical = path,
+            Ok(
+                Destination::Canonical(path)
+                | Destination::PersonalHome(path)
+                | Destination::LegacyDeviceAlias(path),
+            ) => canonical = path,
             Err(PathError::Invalid) => {
                 return layout_ui::synthetic(
                     page,
@@ -293,7 +297,9 @@ async fn browse(
     let Ok(token) = crate::access::browser_token(&app, subject, &headers) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let view = if query.preview == Some(true) {
+    let personal_home = display_path
+        .is_some_and(|p| matches!(mount_layout::resolve(p), Ok(Destination::PersonalHome(_))));
+    let view = if query.preview == Some(true) && !personal_home {
         View::File
     } else {
         View::Directory
@@ -715,7 +721,35 @@ fn render_layout(
         navigate("/_teams", false)
     );
 
+    let personal_home = displayed.is_some_and(|path| {
+        matches!(
+            mount_layout::resolve(path),
+            Ok(Destination::PersonalHome(_))
+        )
+    });
+    if displayed.is_some_and(|path| {
+        matches!(
+            mount_layout::resolve(path),
+            Ok(Destination::LegacyDeviceAlias(_))
+        )
+    }) {
+        html.push_str(l.pick("<p class=\"status\">旧设备路径兼容入口。设备列表位于 /mnt；原有访问权限保持不变。</p>", "<p class=\"status\">Compatibility device path. Device lists live under /mnt; existing access permissions still apply.</p>"));
+    }
     let (status, message) = match contents {
+        Ok(Contents::Listing(_)) if personal_home => {
+            let devices = layout_ui::url(page, "/mnt", false);
+            let _ = crate::ui_write!(
+                l,
+                html,
+                r#"<p class="status">此账户暂未设置独立个人挂载。<a href="{devices}">浏览自己的设备</a>，或使用上方旧布局查阅已有授权资源。</p>"#,
+                r#"<p class="status">No independent personal mounts are configured for this account. <a href="{devices}">Browse your own devices</a>, or use Legacy layout above for existing authorized resources.</p>"#
+            );
+            (StatusCode::OK, "")
+        }
+        Ok(Contents::Text(_)) if personal_home => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            l.pick("个人目录暂不可用。", "Personal directory is unavailable."),
+        ),
         Ok(Contents::Text(text)) => {
             let _ = write!(
                 html,
@@ -743,18 +777,12 @@ fn render_layout(
             l.pick("此目录为空。", "This directory is empty."),
         ),
         Ok(Contents::Listing(mut listing)) => {
-            if displayed.is_some() {
-                // Only explicit device directories in the user projection.
-                // Access permission and legacy paths remain unchanged.
-                let user_projection = path
-                    .strip_prefix("/_users/")
-                    .is_some_and(|name| !name.is_empty() && !name.contains('/'));
-                listing.entries.retain(|entry| {
-                    (!user_projection
-                        || (entry.kind == Kind::Directory
-                            && user_device_label(path, &entry.name).is_some()))
-                        && mount_layout::display(&child(path, &entry.name)).is_some()
-                });
+            if displayed.is_some() && path != "/_users/me" {
+                // Only reversible display paths. Personal homes are handled
+                // above; do not project device rows into the personal directory.
+                listing
+                    .entries
+                    .retain(|entry| mount_layout::display(&child(path, &entry.name)).is_some());
             }
             let count = listing.entries.len();
             let summary = if path == DEVICES {
@@ -785,7 +813,9 @@ fn render_layout(
                 } else {
                     &entry.name
                 });
-                let label = if path == DEVICES || device_label.is_some() {
+                let label = if displayed.is_some() && target == "/_users/me" {
+                    l.pick("个人上下文", "Personal context")
+                } else if path == DEVICES || device_label.is_some() {
                     l.pick("设备", "Device")
                 } else {
                     entry.label(l)
@@ -1000,6 +1030,9 @@ mod tests {
                     ("ls", DEVICES) => json!({"path":DEVICES,"entries":[
                         {"name":"light","kind":"directory","mode":"0555"}
                     ]}),
+                    ("ls", "/_users/alice") => json!({"path":path,"entries":[
+                        {"name":"~phone","kind":"directory","mode":"0555"}
+                    ]}),
                     ("ls", "/_users/alice/~phone/home") => json!({"path":path,"entries":[
                         {"name":"allowed.txt","kind":"file","mode":"0400"}
                     ]}),
@@ -1175,11 +1208,41 @@ mod tests {
             Ok(Contents::Listing(listing)),
         );
         let document = html(response).await;
-        assert!(document.contains("layout=fhs&amp;path=%2Fhome%2Falice%2Fphone"));
-        assert!(document.contains("path=%2F_users%2Falice%2F%7Ephone"));
-        assert!(document.contains("<span>phone</span>"));
-        assert!(!document.contains("<span>~phone</span>") && !document.contains("~literal.txt"));
-        assert_eq!(document.matches("<span>phone</span>").count(), 1);
+        assert!(document.contains("此账户暂未设置独立个人挂载"));
+        assert!(document.contains("layout=fhs&amp;path=%2Fmnt"));
+        assert!(!document.contains("%2Fhome%2Falice%2Fphone"));
+        assert!(!document.contains("%7Ephone") && !document.contains("~literal.txt"));
+        let listing: super::Listing = serde_json::from_value(json!({
+            "path":"/_users/alice/~phone", "entries":[{"name":"docs","kind":"directory","mode":"0555"}]
+        })).unwrap();
+        let bookmark = html(super::render_layout(
+            "https://standalone.example",
+            super::PAGE,
+            "/_users/alice/~phone",
+            Some("/home/alice/phone"),
+            View::Directory,
+            Ok(Contents::Listing(listing)),
+        ))
+        .await;
+        assert!(bookmark.contains("旧设备路径兼容入口"));
+        assert!(bookmark.contains("%2Fhome%2Falice%2Fphone%2Fdocs"));
+        assert!(bookmark.contains("%2F_users%2Falice%2F%7Ephone"));
+
+        let context_listing: super::Listing = serde_json::from_value(json!({
+            "path":"/_users/me", "entries":[{"name":"AGENTS.md","kind":"file","mode":"0444"}]
+        }))
+        .unwrap();
+        let context = html(super::render_layout(
+            "https://standalone.example",
+            super::PAGE,
+            "/_users/me",
+            Some("/home/me"),
+            View::Directory,
+            Ok(Contents::Listing(context_listing)),
+        ))
+        .await;
+        assert!(context.contains("AGENTS.md"));
+        assert!(context.contains("%2F_users%2Fme%2FAGENTS.md"));
         let denied = super::render_layout(
             "https://standalone.example",
             super::PAGE,
@@ -1211,9 +1274,12 @@ mod tests {
         let client = client().unwrap();
         for (alias, canonical, allowed) in [
             ("/home/alice/phone/home", "/_users/alice/~phone/home", true),
+            ("/home/alice", "/_users/alice", true),
             ("/home/bob", "/_users/bob", false),
         ] {
-            let crate::mount_layout::Destination::Canonical(target) =
+            let (crate::mount_layout::Destination::Canonical(target)
+            | crate::mount_layout::Destination::PersonalHome(target)
+            | crate::mount_layout::Destination::LegacyDeviceAlias(target)) =
                 crate::mount_layout::resolve(alias).unwrap()
             else {
                 panic!("expected canonical route");
@@ -1228,7 +1294,14 @@ mod tests {
                     let Ok(Contents::Listing(listing)) = contents else {
                         panic!("fixture expected allowed listing");
                     };
-                    assert_eq!(listing.entries[0].name, "allowed.txt");
+                    assert_eq!(
+                        listing.entries[0].name,
+                        if canonical == "/_users/alice" {
+                            "~phone"
+                        } else {
+                            "allowed.txt"
+                        }
+                    );
                 } else {
                     assert!(matches!(contents, Err(BrowseError::Denied)));
                 }

@@ -50,6 +50,10 @@ pub(super) enum Destination {
     ServiceCatalog,
     /// Existing, authority-bearing protocol path. This is not authorization.
     Canonical(String),
+    /// Account home; the existing catalog only checks access, not personal mount identity.
+    PersonalHome(String),
+    /// Explicit old bookmark; never enumerate as an account-home child.
+    LegacyDeviceAlias(String),
     /// Requires the verified reserved public principal and explicit dispatcher.
     /// Never treat its display spelling as a device path.
     Public(PublicNode),
@@ -140,9 +144,12 @@ pub(super) fn resolve(path: &str) -> Result<Destination, PathError> {
             Ok(Destination::Public(PublicNode::Tool((*name).to_owned())))
         }
         ["home", "public", ..] => Err(PathError::NotFound),
-        ["home", owner] if username(owner) => canonical(&format!("/_users/{owner}"), &[]),
+        ["home", "me"] => canonical("/_users/me", &[]),
+        ["home", owner] if username(owner) => {
+            join(&format!("/_users/{owner}"), &[]).map(Destination::PersonalHome)
+        }
         ["home", owner, host, rest @ ..] if username(owner) && device(host) => {
-            canonical(&format!("/_users/{owner}/~{host}"), rest)
+            join(&format!("/_users/{owner}/~{host}"), rest).map(Destination::LegacyDeviceAlias)
         }
         ["mnt"] => canonical("/_hosts", &[]),
         ["mnt", host, rest @ ..] if device(host) => canonical(&format!("/_hosts/{host}"), rest),
@@ -182,7 +189,7 @@ pub(super) fn display(canonical: &str) -> Option<String> {
         ["_shared", rest @ ..] => join("/srv/shared", rest).ok()?,
         _ => return None,
     };
-    matches!(resolve(&path), Ok(Destination::Canonical(ref result)) if result == canonical)
+    matches!(resolve(&path), Ok(Destination::Canonical(ref result) | Destination::PersonalHome(ref result) | Destination::LegacyDeviceAlias(ref result)) if result == canonical)
         .then_some(path)
 }
 
@@ -227,7 +234,15 @@ mod tests {
         ] {
             assert_eq!(
                 resolve(fhs),
-                Ok(Destination::Canonical(canonical.to_owned())),
+                Ok(if fhs.starts_with("/home/") {
+                    if fhs.matches('/').count() == 2 {
+                        Destination::PersonalHome(canonical.to_owned())
+                    } else {
+                        Destination::LegacyDeviceAlias(canonical.to_owned())
+                    }
+                } else {
+                    Destination::Canonical(canonical.to_owned())
+                }),
                 "{fhs}"
             );
             assert_eq!(display(canonical).as_deref(), Some(fhs), "{canonical}");
