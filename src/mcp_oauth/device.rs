@@ -186,7 +186,10 @@ fn page(prefix: &str, title: &str, body: &str) -> Response {
 fn entry(prefix: &str, error: bool) -> Response {
     let l = crate::site::Locale::current();
     let message = if error {
-        l.pick("<p role=alert>设备码无效或已过期，请核对新设备显示的短码。</p>", "<p role=alert>The device code is invalid or expired. Check the code displayed on the new device.</p>")
+        l.pick(
+            r#"<p class="signin-notice" role="alert">设备码无效或已过期，请核对新设备显示的短码。</p>"#,
+            r#"<p class="signin-notice" role="alert">The device code is invalid or expired. Check the code displayed on the new device.</p>"#,
+        )
     } else {
         ""
     };
@@ -195,8 +198,8 @@ fn entry(prefix: &str, error: bool) -> Response {
         l.pick("设备码登录", "Device code sign-in"),
         &crate::ui_format!(
             l,
-            "<h1>设备码登录</h1>{message}<p>输入新设备上显示的短码。</p><form method=get action={prefix}/device><label>设备码 <input name=user_code required maxlength=9 autocomplete=off placeholder=ABCD-EFGH></label><button>继续</button></form>",
-            "<h1>Device code sign-in</h1>{message}<p>Enter the short code displayed on the new device.</p><form method=get action={prefix}/device><label>Device code <input name=user_code required maxlength=9 autocomplete=off placeholder=ABCD-EFGH></label><button>Continue</button></form>"
+            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker">SSMCP · DEVICE</p><h1>设备码登录</h1><p>输入新设备或终端上显示的 8 位短码。</p></header>{message}<form class="signin-form" method="get" action="{prefix}/device"><label for="device-user-code">设备码</label><input id="device-user-code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"><button class="signin-primary primary" type="submit"><span>继续</span><span aria-hidden="true">→</span></button></form></div>"#,
+            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker">SSMCP · DEVICE</p><h1>Device code sign-in</h1><p>Enter the 8-character code displayed on the new device.</p></header>{message}<form class="signin-form" method="get" action="{prefix}/device"><label for="device-user-code">Device code</label><input id="device-user-code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"><button class="signin-primary primary" type="submit"><span>Continue</span><span aria-hidden="true">→</span></button></form></div>"#
         ),
     );
     if error {
@@ -702,8 +705,8 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         l.pick("确认设备登录", "Confirm device sign-in"),
         &crate::ui_format!(
             l,
-            "<h1>确认设备登录</h1><p>请核对新设备显示的短码，再确认登录。</p><p><strong>{}</strong></p><dl><dt>当前账号</dt><dd>{}</dd><dt>申请设备</dt><dd>{}</dd><dt>应用</dt><dd>{}</dd><dt>连接地址</dt><dd><code>{}</code></dd><dt>权限</dt><dd>{capability}</dd></dl><form method=post action={prefix}/device><input type=hidden name=flow value=\"{}\"><button name=decision value={approval}>{label}</button><button name=decision value=deny>拒绝</button></form>",
-            "<h1>Confirm device sign-in</h1><p>Compare the short code displayed on the new device before confirming.</p><p><strong>{}</strong></p><dl><dt>Current account</dt><dd>{}</dd><dt>Requesting device</dt><dd>{}</dd><dt>App</dt><dd>{}</dd><dt>Connection endpoint</dt><dd><code>{}</code></dd><dt>Permissions</dt><dd>{capability}</dd></dl><form method=post action={prefix}/device><input type=hidden name=flow value=\"{}\"><button name=decision value={approval}>{label}</button><button name=decision value=deny>Deny</button></form>",
+            r#"<div class="signin auth-consent"><header class="signin-heading"><p class="signin-kicker">SSMCP · DEVICE</p><h1>确认设备登录</h1><p>请核对新设备显示的短码一致后再确认。</p></header><p class="auth-code-badge"><strong>{}</strong></p><dl class="auth-summary"><dt>当前账号</dt><dd><code>{}</code></dd><dt>申请设备</dt><dd>{}</dd><dt>应用</dt><dd>{}</dd><dt>连接地址</dt><dd><code>{}</code></dd><dt>权限范围</dt><dd>{capability}</dd></dl><form class="auth-actions" method="post" action="{prefix}/device"><input type=hidden name=flow value="{}"><button class="primary" name=decision value={approval}>{label}</button><button name=decision value=deny>拒绝</button></form></div>"#,
+            r#"<div class="signin auth-consent"><header class="signin-heading"><p class="signin-kicker">SSMCP · DEVICE</p><h1>Confirm device sign-in</h1><p>Verify the short code matches the new device before approving.</p></header><p class="auth-code-badge"><strong>{}</strong></p><dl class="auth-summary"><dt>Current account</dt><dd><code>{}</code></dd><dt>Requesting device</dt><dd>{}</dd><dt>App</dt><dd>{}</dd><dt>Connection endpoint</dt><dd><code>{}</code></dd><dt>Permissions</dt><dd>{capability}</dd></dl><form class="auth-actions" method="post" action="{prefix}/device"><input type=hidden name=flow value="{}"><button class="primary" name=decision value={approval}>{label}</button><button name=decision value=deny>Deny</button></form></div>"#,
             display_code(&request.user_code),
             escape(&account_name),
             escape(&request.device_name),

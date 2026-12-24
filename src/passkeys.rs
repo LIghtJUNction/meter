@@ -212,14 +212,14 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Resp
         )
     } else {
         format!(
-            r#"<h1>{}</h1><p class="intro">{}</p><p><button id="login" class="primary">{}</button></p>
-            <nav class="alternate-methods"><a href="{github}">{}</a><a href="/account">{}</a></nav>"#,
-            locale.pick("登录 SSMCP", "Sign in to SSMCP"),
+            r#"<header class="signin-heading"><h1>{}</h1><p>{}</p></header><div class="signin-methods"><button id="login" class="signin-primary primary"><span>{}</span><span aria-hidden="true">→</span></button></div>
+            <nav class="signin-alternatives"><a href="{github}">{}</a><a href="/account">{}</a></nav>"#,
+            locale.pick("通行密钥登录", "Passkey sign-in"),
             locale.pick(
-                "首次使用请先登录 GitHub，在账户中添加通行密钥。",
-                "First sign in with GitHub and add a passkey in your account."
+                "使用本设备保存的生物识别或安全密钥直接登录。首次使用请先用 GitHub 登录后添加通行密钥。",
+                "Sign in directly with your device passkey. First-time users: sign in with GitHub first to add a passkey."
             ),
-            locale.pick("使用通行密钥", "Use passkey"),
+            locale.pick("使用通行密钥验证", "Verify with passkey"),
             locale.pick("用 GitHub 登录", "GitHub"),
             locale.pick("其他登录方式", "Other sign-in methods"),
         )
@@ -228,8 +228,9 @@ async fn page(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Resp
         locale,
         locale.pick("通行密钥", "Passkeys"),
         &format!(
-            r#"<p class="eyebrow">SSMCP / PASSKEY</p>{content}
-        <p role="status" id="status"></p><script src="/account/passkeys.js" defer></script>"#
+            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker"><a href="/account">← {}</a></p></header>{content}
+        <p class="signin-notice" role="status" id="status"></p><script src="/account/passkeys.js" defer></script></div>"#,
+            locale.pick("返回登录与账户", "Back to sign-in"),
         ),
     )
     .into_response();

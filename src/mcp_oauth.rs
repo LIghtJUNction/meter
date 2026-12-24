@@ -1609,8 +1609,34 @@ fn render_consent_for_key(
         format!("<button>{button}</button>")
     };
     let flow_expires = flow.expires;
-    let mut response = crate::site::document(title, layout, &format!("<h1>{title}</h1><p>{} {requests} <code>{}</code></p>{detail}<form id=ssmcp-oauth-consent method=post action={prefix}/consent><input type=hidden name=flow value=\"{}\">{controls}</form>{script_html}",
-        escape(&flow.client.client_name), escape(&flow.resource), escape(key))).into_response();
+    let account_label = app
+        .directory
+        .lock()
+        .ok()
+        .map(|directory| directory.account(subject).name())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| subject.to_owned());
+    let detail_block = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="auth-scope-note">{detail}</div>"#)
+    };
+    let mut response = crate::site::document(
+        title,
+        layout,
+        &format!(
+            r#"<div class="signin auth-consent"><header class="signin-heading"><p class="signin-kicker">SSMCP · OAUTH</p><h1>{title}</h1><p>{} {requests}</p></header><dl class="auth-summary"><dt>{app_label}</dt><dd>{}</dd><dt>{res_label}</dt><dd><code>{}</code></dd><dt>{acc_label}</dt><dd><code>{}</code></dd></dl>{detail_block}<form id=ssmcp-oauth-consent method=post action={prefix}/consent><input type=hidden name=flow value="{}">{controls}</form>{script_html}</div>"#,
+            escape(&flow.client.client_name),
+            escape(&flow.client.client_name),
+            escape(&flow.resource),
+            escape(&account_label),
+            escape(key),
+            app_label = l.pick("申请应用", "Application"),
+            res_label = l.pick("目标资源", "Resource"),
+            acc_label = l.pick("当前账号", "Account"),
+        ),
+    )
+    .into_response();
     response
         .headers_mut()
         .insert(header::CONTENT_SECURITY_POLICY, policy);

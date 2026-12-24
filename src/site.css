@@ -192,74 +192,236 @@ summary { cursor: pointer; }
 .documentation .math-error { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 
-/* Sign-in uses one quiet column. Scope to avoid changing authenticated pages. */
+/* Unified Auth & Consent Card System (Sign-in, Email, Passkeys, OAuth Consent, Device Code). */
 .signin {
     --action: #282b27;
     --action-ink: #fffdf8;
     --field: #efede7;
-    max-width: 25rem;
+    --card-bg: color-mix(in srgb, var(--ink) 2.5%, var(--page));
+    max-width: 27rem;
     margin-inline: auto;
+    padding: 1.75rem 1.65rem 1.6rem;
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    background: var(--card-bg);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, .06);
 }
+.signin.auth-consent { max-width: 30rem; }
 @media (prefers-color-scheme: dark) {
-    .signin { --action: #e8e8df; --action-ink: #242622; --field: #25251f; }
+    .signin {
+        --action: #e8e8df;
+        --action-ink: #242622;
+        --field: #25251f;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, .28);
+    }
 }
-.account main:has(> .signin) { padding-top: clamp(2.2rem, 7vw, 5.5rem); }
-.signin-heading { margin-bottom: 2rem; }
+.account main:has(> .signin) {
+    max-width: 34rem;
+    padding-top: clamp(2rem, 6vw, 4.5rem);
+    padding-bottom: clamp(3rem, 8vw, 6rem);
+}
+.signin-heading { margin-bottom: 1.35rem; }
 .signin .signin-kicker {
-    margin: 0 0 .75rem;
-    font-size: .8rem;
-    letter-spacing: .035em;
+    margin: 0 0 .55rem;
+    font: 600 .74rem/1.4 var(--mono);
+    letter-spacing: .08em;
+    text-transform: uppercase;
     color: var(--muted);
 }
-.signin h1 { font-family: system-ui, sans-serif; font-size: clamp(1.9rem, 7vw, 2.65rem); letter-spacing: -.05em; line-height: 1.22; }
-.signin-heading > p:last-child { margin-top: .8rem; font-size: .95rem; line-height: 1.7; }
-.signin h2 { font-family: system-ui, sans-serif; font-size: .88rem; font-weight: 650; margin: 0; }
-.signin h3 { margin: 0; font: 600 .94rem/1.4 system-ui, sans-serif; color: var(--ink); }
-.signin .signin-label { color: var(--muted); margin-bottom: .65rem; }
-.signin .signin-methods { display: grid; gap: .25rem; }
+.signin .signin-kicker a {
+    color: var(--muted);
+    text-decoration: none;
+    text-transform: none;
+    font-family: system-ui, sans-serif;
+    font-size: .82rem;
+    letter-spacing: 0;
+}
+.signin .signin-kicker a:hover { color: var(--ink); text-decoration: underline; }
+.signin h1 {
+    font-family: system-ui, sans-serif;
+    font-size: clamp(1.55rem, 4.5vw, 1.9rem);
+    font-weight: 700;
+    letter-spacing: -.035em;
+    line-height: 1.24;
+    margin: 0;
+}
+.signin-heading > p:last-child {
+    margin-top: .5rem;
+    font-size: .9rem;
+    line-height: 1.6;
+    color: var(--muted);
+}
+.signin h2 {
+    font-family: system-ui, sans-serif;
+    font-size: .84rem;
+    font-weight: 650;
+    margin: 0;
+    color: var(--ink);
+}
+.signin h3 { margin: 0; font: 600 .88rem/1.4 system-ui, sans-serif; color: var(--ink); }
+.signin .signin-label { color: var(--muted); margin-bottom: .55rem; font-size: .8rem; font-weight: 600; }
+.signin .signin-methods { display: grid; gap: .55rem; }
 .signin .signin-primary, .signin .signin-method {
     box-sizing: border-box;
-    min-height: 3rem;
+    min-height: 2.85rem;
     width: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: .8rem;
-    padding: .7rem .95rem;
-    border: 0;
+    padding: .65rem 1rem;
+    border: 1px solid var(--line);
     border-radius: .7rem;
-    font: 600 .95rem/1.4 system-ui, sans-serif;
+    font: 600 .92rem/1.35 system-ui, sans-serif;
     text-align: start;
     text-decoration: none;
     color: var(--ink);
-    background: transparent;
+    background: color-mix(in srgb, var(--ink) 3%, transparent);
     cursor: pointer;
+    transition: background .14s ease, border-color .14s ease, opacity .14s ease;
 }
-.signin .signin-primary { background: var(--action); color: var(--action-ink); }
-.signin .signin-primary:hover { opacity: .88; background: var(--action); }
-.signin .signin-method:hover { background: var(--hover); }
+.signin .signin-primary {
+    border-color: transparent;
+    background: var(--action);
+    color: var(--action-ink);
+}
+.signin .signin-primary:hover { opacity: .9; background: var(--action); }
+.signin .signin-method:hover {
+    background: var(--hover);
+    border-color: color-mix(in srgb, var(--ink) 28%, var(--line));
+}
 .signin .signin-primary:focus-visible, .signin .signin-method:focus-visible,
 .signin .signin-form input:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
 .signin .signin-method span:last-child { color: var(--muted); }
-.signin section { margin-top: 2rem; padding-top: 1.35rem; border-top: 1px solid var(--line); }
-.signin .signin-devices > p, .signin-device-note > p { font-size: .85rem; margin-top: .4rem; line-height: 1.65; }
-.signin .signin-devices > a { margin-top: .45rem; padding-inline: 0; }
-.signin-device-note { margin-top: .65rem; }
+.signin section,
+body[data-surface="standalone"] .signin section {
+    margin-top: 1.25rem;
+    padding-top: 1.15rem;
+    border-top: 1px solid var(--line);
+}
+.signin .signin-devices > p, .signin-device-note > p {
+    font-size: .83rem;
+    margin-top: .35rem;
+    line-height: 1.55;
+    color: var(--muted);
+}
+.signin .signin-devices > a { margin-top: .55rem; }
+.signin-device-note { margin-top: .75rem; }
+.signin .auth-divider {
+    display: flex;
+    align-items: center;
+    gap: .75rem;
+    margin: 1.15rem 0 .85rem;
+    color: var(--muted);
+    font-size: .78rem;
+}
+.signin .auth-divider::before,
+.signin .auth-divider::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--line);
+}
+.signin .auth-context {
+    margin: 0 0 1.1rem;
+    padding: .65rem .85rem;
+    border-radius: .65rem;
+    border: 1px solid color-mix(in srgb, var(--accent, var(--ink)) 28%, var(--line));
+    background: color-mix(in srgb, var(--accent, var(--ink)) 8%, transparent);
+    color: var(--ink);
+    font-size: .84rem;
+    line-height: 1.5;
+}
+.signin .auth-summary {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: .5rem 1rem;
+    margin: 0 0 1.15rem;
+    padding: .9rem 1rem;
+    border: 1px solid var(--line);
+    border-radius: .75rem;
+    background: color-mix(in srgb, var(--ink) 3%, transparent);
+    font-size: .86rem;
+}
+.signin .auth-summary dt { color: var(--muted); white-space: nowrap; }
+.signin .auth-summary dd { margin: 0; color: var(--ink); overflow-wrap: anywhere; font-weight: 500; }
+.signin .auth-summary code {
+    font-size: .82rem;
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    padding: .1rem .35rem;
+    border-radius: .35rem;
+}
+.signin .auth-code-badge {
+    margin: .2rem 0 1.1rem;
+    padding: .75rem 1rem;
+    border: 1px dashed color-mix(in srgb, var(--accent, var(--ink)) 40%, var(--line));
+    border-radius: .75rem;
+    background: color-mix(in srgb, var(--ink) 3.5%, transparent);
+    text-align: center;
+    font: 700 1.45rem/1.2 var(--mono);
+    letter-spacing: .16em;
+    color: var(--ink);
+}
+.signin .auth-scope-note {
+    margin: 0 0 .9rem;
+    padding: .7rem .9rem;
+    border-radius: .65rem;
+    background: color-mix(in srgb, var(--ink) 4%, transparent);
+    border-left: 2px solid var(--accent, var(--muted));
+    font-size: .84rem;
+    line-height: 1.55;
+    color: var(--text);
+}
+.signin .auth-scope-note p { margin: 0; font-size: inherit; line-height: inherit; }
+.signin .auth-scope-note p + p { margin-top: .45rem; }
 .signin form.signin-form { margin: 0; display: grid; gap: .45rem; }
-.signin .signin-form label { margin: .45rem 0 0; font-size: .85rem; font-weight: 550; }
+.signin .signin-form label { margin: .35rem 0 0; font-size: .83rem; font-weight: 600; color: var(--muted); }
 .signin .signin-form input:not([type=hidden]) {
-    width: 100%; min-width: 0; min-height: 3rem; font-size: 1rem; padding: .7rem .85rem;
-    border: 1px solid transparent; border-radius: .7rem; background: var(--field); color: var(--ink);
+    box-sizing: border-box;
+    width: 100%; min-width: 0; min-height: 2.75rem; font-size: .95rem; padding: .6rem .85rem;
+    border: 1px solid var(--line); border-radius: .65rem; background: var(--field); color: var(--ink);
 }
 .signin .signin-form input::placeholder { color: var(--muted); }
-.signin .signin-form button { margin-top: .75rem; }
-.signin .signin-notice { margin: 0 0 1rem; padding-left: .8rem; border-left: 2px solid var(--muted); font-size: .87rem; line-height: 1.6; }
-.signin .signin-switch { font-size: .86rem; text-align: center; margin: 1.05rem 0 0; }
-.signin .signin-alternatives { display: flex; flex-wrap: wrap; justify-content: center; gap: .5rem 1.2rem; font-size: .83rem; margin-top: 2rem; }
-.signin .signin-alternatives a { color: var(--muted); }
-@media (max-width: 390px) {
-    .account main:has(> .signin) { padding-inline: 1.15rem; }
-    .signin-heading { margin-bottom: 1.5rem; }
+.signin .signin-form button { margin-top: .65rem; }
+.signin .signin-notice {
+    margin: 0 0 1rem;
+    padding: .65rem .85rem;
+    border-radius: .6rem;
+    border-left: 2px solid var(--accent, var(--muted));
+    background: color-mix(in srgb, var(--ink) 4%, transparent);
+    font-size: .85rem;
+    line-height: 1.55;
+}
+.signin .signin-switch { font-size: .84rem; text-align: center; margin: .9rem 0 0; color: var(--muted); }
+.signin .signin-alternatives {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: .45rem 1.15rem;
+    font-size: .82rem;
+    margin-top: 1.35rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+}
+.signin .signin-alternatives a { color: var(--muted); text-decoration: none; }
+.signin .signin-alternatives a:hover { color: var(--ink); text-decoration: underline; }
+.signin .auth-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .65rem;
+    margin-top: 1.1rem;
+}
+.signin .auth-actions button {
+    min-height: 2.75rem;
+    padding: .55rem 1.15rem;
+    border-radius: .7rem;
+    font: 600 .9rem/1.3 system-ui, sans-serif;
+}
+@media (max-width: 480px) {
+    .account main:has(> .signin) { padding-inline: 1rem; }
+    .signin { padding: 1.35rem 1.15rem 1.25rem; border-radius: .85rem; }
+    .signin-heading { margin-bottom: 1.15rem; }
 }
 
 /* Explicit preferences override OS colors without scripts or auth state. */
@@ -415,12 +577,25 @@ body[data-surface="standalone"] .account-footer > form button {
     background: transparent;
     text-decoration: underline;
 }
-body[data-surface="standalone"] #ssmcp-oauth-consent {
+body[data-surface="standalone"] #ssmcp-oauth-consent,
+.signin #ssmcp-oauth-consent {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: .8rem 1.25rem;
-    margin-block: 1.8rem 1rem;
+    gap: .65rem .85rem;
+    margin-block: 1rem .25rem;
+}
+body[data-surface="standalone"] .signin #ssmcp-oauth-consent > button {
+    border: 0;
+    border-radius: .7rem;
+    padding: .6rem 1.15rem;
+}
+body[data-surface="standalone"] .signin #ssmcp-oauth-consent > button:not(:first-of-type) {
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+    color: var(--ink);
+}
+body[data-surface="standalone"] .signin #ssmcp-oauth-consent > button:not(:first-of-type):hover {
+    background: color-mix(in srgb, var(--ink) 14%, transparent);
 }
 body[data-surface="standalone"] #ssmcp-oauth-consent > p {
     flex-basis: 100%;

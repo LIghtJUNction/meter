@@ -548,26 +548,55 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         )
     };
     let Some(subject) = app.subject(&headers) else {
-        return site::localized_page(locale, locale.pick("账户", "Account"), &format!(
+        let pending_oauth = app.protocol.pending_browser(&headers)
+            || app
+                .protocol
+                .pending_device(&headers, &app.settings.public_url);
+        let context_banner = if pending_oauth {
+            format!(
+                r#"<p class="auth-context" role="status">{}</p>"#,
+                locale.pick(
+                    "正在进行应用或设备授权：登录完成后将自动返回确认页，无需手动跳转。",
+                    "Authorization in progress: after signing in you will return straight to the approval page."
+                )
+            )
+        } else {
+            String::new()
+        };
+        let inline_email = if app.email.is_some() {
+            format!(
+                r#"<div class="auth-divider"><span>{or_email}</span></div>
+<form class="signin-form" action="/account/email/request" method="post"><input type="hidden" name="purpose" value="login">
+<label for="account-signin-email">{email_label}</label><input id="account-signin-email" required type="email" name="email" maxlength="254" autocomplete="email" inputmode="email" placeholder="you@example.com">
+<button class="signin-method" type="submit"><span>{send_code}</span><span aria-hidden="true">→</span></button></form>
+<p class="signin-switch"><a href="/account/email?verify=1">{have_code}</a> · <a href="/account/email">{email_page}</a></p>"#,
+                or_email = locale.pick("或用已绑定邮箱一步登录", "Or sign in directly with email"),
+                email_label = locale.pick("已绑定邮箱", "Linked email"),
+                send_code = locale.pick("发送邮箱验证码", "Send email code"),
+                have_code = locale.pick("已有验证码？直接填写", "Already have a code?"),
+                email_page = locale.pick("邮箱登录页", "Email sign-in"),
+            )
+        } else {
+            String::new()
+        };
+        let _ = email_login;
+        return site::localized_page(locale, locale.pick("登录与注册", "Sign in"), &format!(
             r#"<div class="signin">
 <header class="signin-heading"><p class="signin-kicker">SSMCP · {account}</p><h1>{title}</h1><p>{description}</p></header>
-<h2 class="signin-label">{browser_title}</h2>
-<div class="signin-methods"><a class="signin-primary" href="{github}">{github_text} <span aria-hidden="true">→</span></a>{passkey_login}{email_login}</div>
+{context_banner}
+<div class="signin-methods"><a class="signin-primary" href="{github}"><span>{github_text}</span><span aria-hidden="true">→</span></a>{passkey_login}</div>
+{inline_email}
 <section class="signin-devices" aria-labelledby="device-approval"><h2 id="device-approval">{device_title}</h2><p>{device_hint}</p>
-<a class="signin-method" href="/oauth/device"><span>{device_text}</span><span aria-hidden="true">→</span></a>
-<div class="signin-device-note"><h3>{mobile_title}</h3><p>{mobile_hint}</p></div></section>
+<a class="signin-method" href="/oauth/device"><span>{device_text}</span><span aria-hidden="true">→</span></a></section>
 {announcement}</div>"#,
             account=locale.pick("账户","Account"),
-            title=locale.pick("欢迎回来","Welcome back"),
-            description=locale.pick("登录后管理设备、挂载资源和流量用量。","Manage devices, mounts and traffic usage."),
-            browser_title=locale.pick("登录账户","Browser sign-in"),
+            title=locale.pick("登录或注册 SSMCP","Sign in to SSMCP"),
+            description=locale.pick("首次用 GitHub 登录即自动创建账户；老用户可直接用 GitHub、通行密钥或邮箱登录。","First GitHub sign-in creates your account automatically; returning users can sign in with GitHub, passkey, or email."),
             github=manage::escape(app.github.login_path()),
-            github_text=locale.pick("用 GitHub 登录","Sign in with GitHub"),
+            github_text=locale.pick("用 GitHub 继续（登录 / 注册）","Continue with GitHub"),
             device_title=locale.pick("为其他设备授权","Authorize another device"),
-            device_hint=locale.pick("已有账户可核对并批准其他设备显示的短码。","Use an existing account to review and approve a code from another device."),
-            device_text=locale.pick("设备码审批","Device code"),
-            mobile_title=locale.pick("手机 App 审批","Mobile app approval"),
-            mobile_hint=locale.pick("在已登录、已授权的 Android App 内确认待审批请求，需要已有账户和连接名。系统通知和轮询可能影响送达时间。","Review requests in the authorized Android app using an existing account and connection name. Notification permissions and polling affect delivery."),
+            device_hint=locale.pick("在新设备或终端看到短码时，直接点此核对并批准。","Review and approve a short code shown on a new device or terminal."),
+            device_text=locale.pick("输入设备码审批","Enter device code"),
         )).into_response();
     };
     let lookup = {
