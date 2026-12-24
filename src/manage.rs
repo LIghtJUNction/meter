@@ -53,17 +53,31 @@ pub(super) fn message(title: &str, text: &str) -> String {
 }
 
 pub(super) fn denied(app: &App, status: StatusCode) -> Response {
+    let l = crate::site::Locale::current();
     let message = if status == StatusCode::UNAUTHORIZED {
-        format!(
+        crate::ui_format!(
+            l,
             r#"请先<a href="{}">用 GitHub 登录</a>。"#,
+            r#"Please <a href="{}">sign in with GitHub</a> first."#,
             app.github.login_path()
         )
     } else {
-        "该操作需要相应的账号权限。".to_owned()
+        l.pick(
+            "该操作需要相应的账号权限。",
+            "This operation requires the corresponding account permissions.",
+        )
+        .to_owned()
     };
     (
         status,
-        page("无法访问", &format!("<h1>无法访问</h1><p>{message}</p>")),
+        page(
+            l.pick("无法访问", "Access unavailable"),
+            &crate::ui_format!(
+                l,
+                "<h1>无法访问</h1><p>{message}</p>",
+                "<h1>Access unavailable</h1><p>{message}</p>"
+            ),
+        ),
     )
         .into_response()
 }
@@ -85,18 +99,44 @@ fn edit_permission(app: &App, headers: &HeaderMap, admin: bool) -> Result<String
 }
 
 fn result(result: Result<(), Problem>, location: &str) -> Response {
+    let l = crate::site::Locale::current();
     let (status, text) = match result {
         Ok(()) => return Redirect::to(location).into_response(),
-        Err(Problem::NameTaken) => (StatusCode::CONFLICT, "这个用户名已被其他账号占用。"),
-        Err(Problem::RenameLimit) => (StatusCode::CONFLICT, "本月已改过名，下个月可再修改。"),
-        Err(Problem::Invalid) => (StatusCode::BAD_REQUEST, "请检查输入的用户名、公告或额度。"),
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "保存失败，请稍后重试。"),
+        Err(Problem::NameTaken) => (
+            StatusCode::CONFLICT,
+            l.pick(
+                "这个用户名已被其他账号占用。",
+                "This username is taken by another account.",
+            ),
+        ),
+        Err(Problem::RenameLimit) => (
+            StatusCode::CONFLICT,
+            l.pick(
+                "本月已改过名，下个月可再修改。",
+                "Your username was changed this month. You can change it again next month.",
+            ),
+        ),
+        Err(Problem::Invalid) => (
+            StatusCode::BAD_REQUEST,
+            l.pick(
+                "请检查输入的用户名、公告或额度。",
+                "Check the username, announcement or quota you entered.",
+            ),
+        ),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            l.pick("保存失败，请稍后重试。", "Could not save. Try again later."),
+        ),
     };
     (
         status,
         page(
-            "未保存",
-            &format!("<h1>未保存</h1><p>{text}</p><p><a href={location}>返回</a></p>"),
+            l.pick("未保存", "Not saved"),
+            &crate::ui_format!(
+                l,
+                "<h1>未保存</h1><p>{text}</p><p><a href={location}>返回</a></p>",
+                "<h1>Not saved</h1><p>{text}</p><p><a href={location}>Back</a></p>"
+            ),
         ),
     )
         .into_response()
@@ -119,6 +159,7 @@ async fn mutate(
 }
 
 async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let l = crate::site::Locale::current();
     let Some(subject) = app.subject(&headers) else {
         return denied(&app, StatusCode::UNAUTHORIZED);
     };
@@ -129,17 +170,21 @@ async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let name = escape(&account.name());
     let policy = app.settings.mobile_username_policy;
     let form = if policy.enabled() && !app.hosted_admin() && !subject.starts_with("oidc-") {
-        format!(
+        crate::ui_format!(
+            l,
             r#"<p>初次设置后每个自然月可以修改一次，旧名仍归当前账号。</p>
         <form method="post" action="/account/settings/name"><label>新用户名 <input name="name" minlength="{}" maxlength="{}" required></label><button>保存用户名</button></form>"#,
-            policy.min, policy.max
+            r#"<p>After initial setup you can change the name once per calendar month; the old name remains associated with this account.</p>
+        <form method="post" action="/account/settings/name"><label>New username <input name="name" minlength="{}" maxlength="{}" required></label><button>Save username</button></form>"#,
+            policy.min,
+            policy.max
         )
     } else {
-        "<p>此账号的用户名由身份提供方或中继管理员管理。</p>".to_owned()
+        l.pick("<p>此账号的用户名由身份提供方或中继管理员管理。</p>", "<p>This account’s username is managed by the identity provider or relay administrator.</p>").to_owned()
     };
     page(
-        "个人设置",
-        &format!(r#"<h1>个人设置</h1><h2>用户名</h2><p>当前连接名 <code>{name}</code></p>{form}"#),
+        l.pick("个人设置", "Profile settings"),
+        &crate::ui_format!(l, r#"<h1>个人设置</h1><h2>用户名</h2><p>当前连接名 <code>{name}</code></p>{form}"#, r#"<h1>Profile settings</h1><h2>Username</h2><p>Current connection name <code>{name}</code></p>{form}"#),
     )
     .into_response()
 }
@@ -188,6 +233,7 @@ async fn rename(
 }
 
 async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    let l = crate::site::Locale::current();
     let Some(subject) = app.subject(&headers) else {
         return denied(&app, StatusCode::UNAUTHORIZED);
     };
@@ -212,15 +258,23 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let base = app.admin_path();
     let mode = app.policy.billing.label();
     let skills = if crate::skills::enabled() && !app.hosted_admin() {
-        r#"<p><a href="/account/admin/skills">编辑 AGENTS.md</a></p>"#
+        l.pick(
+            r#"<p><a href="/account/admin/skills">编辑 AGENTS.md</a></p>"#,
+            r#"<p><a href="/account/admin/skills">Edit AGENTS.md</a></p>"#,
+        )
     } else {
         ""
     };
-    let mut html = format!(
+    let mut html = crate::ui_format!(
+        l,
         r#"<h1>用户管理</h1><p>当前模式 · {mode}</p>
         {skills}
         <h2>服务器公告</h2><form method="post" action="{base}/announcement"><label>公告<br><textarea name="text" rows="5" cols="45" maxlength="2048">{announcement}</textarea></label><br><button>发布公告</button></form>
-        <h2>账号</h2><div class="table-scroll"><table><thead><tr><th>用户名</th><th>账号标识</th><th>状态</th><th>本月剩余额度</th><th>操作</th></tr></thead><tbody>"#
+        <h2>账号</h2><div class="table-scroll"><table><thead><tr><th>用户名</th><th>账号标识</th><th>状态</th><th>本月剩余额度</th><th>操作</th></tr></thead><tbody>"#,
+        r#"<h1>User administration</h1><p>Current mode · {mode}</p>
+        {skills}
+        <h2>Server notice</h2><form method="post" action="{base}/announcement"><label>Notice<br><textarea name="text" rows="5" cols="45" maxlength="2048">{announcement}</textarea></label><br><button>Publish notice</button></form>
+        <h2>Account</h2><div class="table-scroll"><table><thead><tr><th>Username</th><th>Account identifier</th><th>Status</th><th>Remaining quota this month</th><th>Actions</th></tr></thead><tbody>"#
     );
     for (id, account) in directory.accounts() {
         let remaining_bytes = if let Some((period, traffic)) = &quota_info {
@@ -241,16 +295,16 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
                 .parse()
                 .is_ok_and(|n| app.settings.banned_github_ids.contains(&n));
         let status = if blocked {
-            "已封禁"
+            l.pick("已封禁", "Blocked")
         } else if app.is_admin(id) {
-            "管理员"
+            l.pick("管理员", "Administrator")
         } else {
-            "正常"
+            l.pick("正常", "Active")
         };
         let remaining = match remaining_bytes {
-            Some(n) => format!("{n} 字节"),
-            None if app.lmm_wallet.is_some() => "钱包".into(),
-            None => "不限".into(),
+            Some(n) => crate::ui_format!(l, "{n} 字节", "{n} bytes"),
+            None if app.lmm_wallet.is_some() => l.pick("钱包", "Wallet").into(),
+            None => l.pick("不限", "Unlimited").into(),
         };
         let _ = write!(
             html,
@@ -259,23 +313,27 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         );
         if !app.is_admin(id) {
             let (value, label) = if account.banned {
-                ("no", "解封")
+                ("no", l.pick("解封", "Unblock"))
             } else {
-                ("yes", "封禁")
+                ("yes", l.pick("封禁", "Block"))
             };
             let _ = write!(
                 html,
                 r#"<form method="post" action="{base}/users/{id}/ban"><button name="banned" value="{value}">{label}</button></form>"#
             );
-            let _ = write!(
+            let _ = crate::ui_write!(
+                l,
                 html,
-                r#"<details><summary>删除账号</summary><form method="post" action="{base}/users/{id}/delete"><label><input type="checkbox" name="confirm" value="yes" required>确认删除账号资料并撤销访问权限。账单和流量记录将保留。</label><button>永久删除</button></form></details>"#
+                r#"<details><summary>删除账号</summary><form method="post" action="{base}/users/{id}/delete"><label><input type="checkbox" name="confirm" value="yes" required>确认删除账号资料并撤销访问权限。账单和流量记录将保留。</label><button>永久删除</button></form></details>"#,
+                r#"<details><summary>Delete account</summary><form method="post" action="{base}/users/{id}/delete"><label><input type="checkbox" name="confirm" value="yes" required>Confirm deletion of account profile and revocation of access. Billing and traffic records are retained.</label><button>Permanently delete</button></form></details>"#
             );
         }
         if remaining_bytes.is_some() {
-            let _ = write!(
+            let _ = crate::ui_write!(
+                l,
                 html,
-                r#"<form method="post" action="{base}/users/{id}/quota"><label>剩余字节 <input name="bytes" type="number" min="0" required></label><button>更新</button></form>"#
+                r#"<form method="post" action="{base}/users/{id}/quota"><label>剩余字节 <input name="bytes" type="number" min="0" required></label><button>更新</button></form>"#,
+                r#"<form method="post" action="{base}/users/{id}/quota"><label>Remaining bytes <input name="bytes" type="number" min="0" required></label><button>Update</button></form>"#
             );
         }
         html.push_str("</td></tr>");
@@ -286,7 +344,7 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     } else {
         crate::site::Layout::Account
     };
-    crate::site::document("用户管理", layout, &html).into_response()
+    crate::site::document(l.pick("用户管理", "User administration"), layout, &html).into_response()
 }
 
 async fn announcement(

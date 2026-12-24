@@ -184,16 +184,19 @@ fn page(prefix: &str, title: &str, body: &str) -> Response {
 }
 
 fn entry(prefix: &str, error: bool) -> Response {
+    let l = crate::site::Locale::current();
     let message = if error {
-        "<p role=alert>设备码无效或已过期，请核对新设备显示的短码。</p>"
+        l.pick("<p role=alert>设备码无效或已过期，请核对新设备显示的短码。</p>", "<p role=alert>The device code is invalid or expired. Check the code displayed on the new device.</p>")
     } else {
         ""
     };
     let mut response = page(
         prefix,
-        "设备码登录",
-        &format!(
-            "<h1>设备码登录</h1>{message}<p>输入新设备上显示的短码。</p><form method=get action={prefix}/device><label>设备码 <input name=user_code required maxlength=9 autocomplete=off placeholder=ABCD-EFGH></label><button>继续</button></form>"
+        l.pick("设备码登录", "Device code sign-in"),
+        &crate::ui_format!(
+            l,
+            "<h1>设备码登录</h1>{message}<p>输入新设备上显示的短码。</p><form method=get action={prefix}/device><label>设备码 <input name=user_code required maxlength=9 autocomplete=off placeholder=ABCD-EFGH></label><button>继续</button></form>",
+            "<h1>Device code sign-in</h1>{message}<p>Enter the short code displayed on the new device.</p><form method=get action={prefix}/device><label>Device code <input name=user_code required maxlength=9 autocomplete=off placeholder=ABCD-EFGH></label><button>Continue</button></form>"
         ),
     );
     if error {
@@ -497,6 +500,7 @@ pub(super) fn browser_key(
 }
 
 pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
+    let l = crate::site::Locale::current();
     let Some((origin, prefix)) = browser_definition(&app, &headers, &uri) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -590,8 +594,8 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
             if browser.identity_returned {
                 return page(
                     prefix,
-                    "请重新登录",
-                    "<h1>浏览器没有保留登录状态</h1><p>请允许此站点使用 Cookie，在同一浏览器中重试。</p><a href=/ssmcp/oauth/identity>重新登录 LMM API</a>",
+                    l.pick("请重新登录", "Sign in again"),
+                    l.pick("<h1>浏览器没有保留登录状态</h1><p>请允许此站点使用 Cookie，在同一浏览器中重试。</p><a href=/ssmcp/oauth/identity>重新登录 LMM API</a>", "<h1>Browser did not retain the session</h1><p>Allow cookies for this site and try again in the same browser.</p><a href=/ssmcp/oauth/identity>Sign in to LMM API again</a>"),
                 );
             }
             if let Some(frontend) = app.publisher_frontend(&headers) {
@@ -642,24 +646,36 @@ pub(super) async fn verify(State(app): State<Arc<App>>, headers: HeaderMap, uri:
             return failure("invalid_request");
         }
         (
-            "发布所选终端，仅允许当前账号访问",
+            l.pick(
+                "发布所选终端，仅允许当前账号访问",
+                "Publish the selected terminal; only this account may access it",
+            ),
             "terminal",
-            "允许发布终端",
+            l.pick("允许发布终端", "Allow terminal publishing"),
         )
     } else if access {
         (
-            "访问当前账号获准使用的中继资源；不授权发布资源或管理账号",
+            l.pick("访问当前账号获准使用的中继资源；不授权发布资源或管理账号", "Access relay resources this account is authorized to use; does not grant publishing or account management"),
             "access",
-            "允许访问资源",
+            l.pick("允许访问资源", "Allow access to resources"),
         )
     } else {
-        ("发布此设备配置的资源", "approve", "确认登录")
+        (
+            l.pick(
+                "发布此设备配置的资源",
+                "Publish resources configured on this device",
+            ),
+            "approve",
+            l.pick("确认登录", "Confirm sign-in"),
+        )
     };
     let response = page(
         prefix,
-        "确认设备登录",
-        &format!(
+        l.pick("确认设备登录", "Confirm device sign-in"),
+        &crate::ui_format!(
+            l,
             "<h1>确认设备登录</h1><p>请核对新设备显示的短码，再确认登录。</p><p><strong>{}</strong></p><dl><dt>当前账号</dt><dd>{}</dd><dt>申请设备</dt><dd>{}</dd><dt>应用</dt><dd>{}</dd><dt>连接地址</dt><dd><code>{}</code></dd><dt>权限</dt><dd>{capability}</dd></dl><form method=post action={prefix}/device><input type=hidden name=flow value=\"{}\"><button name=decision value={approval}>{label}</button><button name=decision value=deny>拒绝</button></form>",
+            "<h1>Confirm device sign-in</h1><p>Compare the short code displayed on the new device before confirming.</p><p><strong>{}</strong></p><dl><dt>Current account</dt><dd>{}</dd><dt>Requesting device</dt><dd>{}</dd><dt>App</dt><dd>{}</dd><dt>Connection endpoint</dt><dd><code>{}</code></dd><dt>Permissions</dt><dd>{capability}</dd></dl><form method=post action={prefix}/device><input type=hidden name=flow value=\"{}\"><button name=decision value={approval}>{label}</button><button name=decision value=deny>Deny</button></form>",
             display_code(&request.user_code),
             escape(&account_name),
             escape(&request.device_name),
@@ -788,12 +804,13 @@ pub(super) async fn approve(
     devices
         .browsers
         .retain(|_, browser| browser.device != device_key);
+    let l = crate::site::Locale::current();
     let body = if approved {
-        "<h1>已确认登录</h1><p>新设备将自动继续连接，可以关闭此页。</p>"
+        l.pick("<h1>已确认登录</h1><p>新设备将自动继续连接，可以关闭此页。</p>", "<h1>Sign-in approved</h1><p>The new device will continue automatically. You may close this page.</p>")
     } else {
-        "<h1>已拒绝登录</h1><p>此设备码已失效，可以关闭此页。</p>"
+        l.pick("<h1>已拒绝登录</h1><p>此设备码已失效，可以关闭此页。</p>", "<h1>Sign-in denied</h1><p>This device code is no longer valid. You may close this page.</p>")
     };
-    let mut response = page(prefix, "设备登录", body);
+    let mut response = page(prefix, l.pick("设备登录", "Device sign-in"), body);
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookie("", 0));

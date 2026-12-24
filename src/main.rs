@@ -601,13 +601,16 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let Some(quota) = quota else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let remaining = quota
-        .remaining_bytes
-        .map_or_else(|| "不限".to_owned(), |n| format!("剩余 {n} 字节"));
+    let remaining = quota.remaining_bytes.map_or_else(
+        || locale.pick("不限", "Unlimited").to_owned(),
+        |n| crate::ui_format!(locale, "剩余 {n} 字节", "{n} bytes remaining"),
+    );
     use std::fmt::Write as _;
-    let _ = write!(
+    let _ = crate::ui_write!(
+        locale,
         html,
-        "<section><h2>流量用量</h2><p><code>{period}</code> · {remaining}</p></section>"
+        "<section><h2>流量用量</h2><p><code>{period}</code> · {remaining}</p></section>",
+        "<section><h2>Traffic usage</h2><p><code>{period}</code> · {remaining}</p></section>"
     );
     if let Some(billing) = &app.commerce {
         let can_purchase = app.can_purchase_traffic(subject);
@@ -626,13 +629,11 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             .find(|order| order.period == period && order.state == OrderState::Reserved)
         {
             if timestamp < pending.checkout_deadline {
-                html.push_str(&format!(
-                    "<h2>待付款订单</h2><p>你已预留 {} GB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>",
+                html.push_str(&crate::ui_format!(locale, "<h2>待付款订单</h2><p>你已预留 {} GB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>", "<h2>Orders awaiting payment</h2><p>You reserved {} GB. <a href=\"/account/traffic/orders/{}\">View order</a></p>",
                     pending.quantity_gb, pending.id
                 ));
             } else {
-                html.push_str(&format!(
-                    "<h2>待核对订单</h2><p>这笔 {} GB 订单已超过付款窗口，付款结果仍待核对。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>",
+                html.push_str(&crate::ui_format!(locale, "<h2>待核对订单</h2><p>这笔 {} GB 订单已超过付款窗口，付款结果仍待核对。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>", "<h2>Order awaiting reconciliation</h2><p>This {} GB order is past its payment window. The payment result still needs verification. <a href=\"/account/traffic/orders/{}\">View order</a></p>",
                     pending.quantity_gb, pending.id
                 ));
             }
@@ -649,9 +650,9 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             );
             let currency = &billing.config.currency;
             let expiry = commerce::expiry_label(end, offset).unwrap_or_else(|_| period.clone());
-            html.push_str(&format!("<h2>购买流量</h2><p>每 GB {price} {currency}（税前），到期时间 {expiry}。</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>我确认流量在本月末到期。</label><button>创建订单</button></form>"));
+            html.push_str(&crate::ui_format!(locale, "<h2>购买流量</h2><p>每 GB {price} {currency}（税前），到期时间 {expiry}。</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>我确认流量在本月末到期。</label><button>创建订单</button></form>", "<h2>Purchase traffic</h2><p>{price} {currency} per GB before tax; expires {expiry}.</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>I confirm traffic expires at the end of this month.</label><button>Create order</button></form>"));
         }
-        html.push_str("<h2>订单记录</h2><ul>");
+        html.push_str(locale.pick("<h2>订单记录</h2><ul>", "<h2>Order history</h2><ul>"));
         for order in orders {
             use std::fmt::Write;
             let _ = write!(
@@ -788,24 +789,25 @@ async fn order_action(
 }
 
 fn checkout_link(url: &str, detail: &str) -> Response {
+    let l = crate::site::Locale::current();
     let url = manage::escape(url);
-    page("付款", &format!(
-        r#"<h1>付款</h1><p><a href="{url}" rel="noreferrer">前往 Waffo 收银台</a></p><p><a href="{detail}">返回订单</a></p>"#
+    page(l.pick("付款", "Payment"), &crate::ui_format!(l, r#"<h1>付款</h1><p><a href="{url}" rel="noreferrer">前往 Waffo 收银台</a></p><p><a href="{detail}">返回订单</a></p>"#, r#"<h1>Payment</h1><p><a href="{url}" rel="noreferrer">Go to Waffo checkout</a></p><p><a href="{detail}">Back to order</a></p>"#
     )).into_response()
 }
 
 fn order_failure(error: Error, detail: &str) -> Response {
+    let l = crate::site::Locale::current();
     let message = match error {
-        Error::Expired => "付款链接已过期。若已经付款，请等待到账；若已取消，可在订单页核对。",
+        Error::Expired => l.pick("付款链接已过期。若已经付款，请等待到账；若已取消，可在订单页核对。", "The payment link expired. If you paid, wait for the balance to arrive; if cancelled, verify on the order page."),
         Error::CancellationUnconfirmed => {
-            "支付平台还没有确认订单已取消。请在收银台取消后，再回到订单页核对。"
+            l.pick("支付平台还没有确认订单已取消。请在收银台取消后，再回到订单页核对。", "The payment provider has not confirmed cancellation. Cancel at checkout, then return here to verify.")
         }
-        Error::Conflict => "订单状态已变化，请返回订单页查看。",
-        _ => "暂时无法打开收银台，订单仍可在订单页查看。",
+        Error::Conflict => l.pick("订单状态已变化，请返回订单页查看。", "The order status changed. Return to the order page."),
+        _ => l.pick("暂时无法打开收银台，订单仍可在订单页查看。", "Cannot open checkout right now. The order remains available on its page."),
     };
     let mut reply = page(
-        "订单暂未完成",
-        &format!(r#"<h1>订单暂未完成</h1><p>{message}</p><p><a href="{detail}">返回订单</a></p>"#),
+        l.pick("订单暂未完成", "Order not complete"),
+        &crate::ui_format!(l, r#"<h1>订单暂未完成</h1><p>{message}</p><p><a href="{detail}">返回订单</a></p>"#, r#"<h1>Order not complete</h1><p>{message}</p><p><a href="{detail}">Back to order</a></p>"#),
     )
     .into_response();
     *reply.status_mut() = failure(error).status();
@@ -813,21 +815,28 @@ fn order_failure(error: Error, detail: &str) -> Response {
 }
 
 fn order_state(order: &Order, timestamp: u64) -> &'static str {
+    let l = crate::site::Locale::current();
     match order.state {
-        OrderState::Reserved if timestamp >= order.checkout_deadline => "付款窗口已结束，待核对",
-        OrderState::Reserved => "待付款",
-        OrderState::Paid => "已付款",
-        OrderState::Granted => "已到账",
-        OrderState::PaidExpired => "已付款，流量已过期",
-        OrderState::Cancelled => "已取消",
+        OrderState::Reserved if timestamp >= order.checkout_deadline => l.pick(
+            "付款窗口已结束，待核对",
+            "Payment window closed; verification pending",
+        ),
+        OrderState::Reserved => l.pick("待付款", "Awaiting payment"),
+        OrderState::Paid => l.pick("已付款", "Paid"),
+        OrderState::Granted => l.pick("已到账", "Credited"),
+        OrderState::PaidExpired => l.pick("已付款，流量已过期", "Paid, traffic expired"),
+        OrderState::Cancelled => l.pick("已取消", "Cancelled"),
     }
 }
 
 fn order_page(order: &Order, detail: &str) -> Response {
+    let l = crate::site::Locale::current();
     let timestamp = commerce::now();
     let base = commerce::amount(order.base_minor, order.currency_decimals);
-    let mut html = format!(
+    let mut html = crate::ui_format!(
+        l,
         "<h1>订单</h1><p>{} GB，{} {}（税前），{}</p>",
+        "<h1>Order</h1><p>{} GB，{} {} (before tax)，{}</p>",
         order.quantity_gb,
         base,
         order.currency,
@@ -837,28 +846,33 @@ fn order_page(order: &Order, detail: &str) -> Response {
         if let Ok(deadline) =
             commerce::expiry_label(order.checkout_deadline, order.utc_offset_minutes)
         {
-            html.push_str(&format!("<p>付款入口截止：{deadline}</p>"));
+            html.push_str(&crate::ui_format!(
+                l,
+                "<p>付款入口截止：{deadline}</p>",
+                "<p>Checkout deadline: {deadline}</p>"
+            ));
         }
         if timestamp < order.checkout_deadline {
-            html.push_str(&format!(
-                r#"<form method="post" action="{detail}/checkout"><button>打开收银台</button></form>"#
+            html.push_str(&crate::ui_format!(l, r#"<form method="post" action="{detail}/checkout"><button>打开收银台</button></form>"#, r#"<form method="post" action="{detail}/checkout"><button>Open checkout</button></form>"#
             ));
         } else {
-            html.push_str("<p>本订单已超过付款窗口，付款结果仍待支付平台确认。若已付款但迟迟未到账，请联系管理员并提供本订单链接与支付凭证。</p>");
+            html.push_str(l.pick("<p>本订单已超过付款窗口，付款结果仍待支付平台确认。若已付款但迟迟未到账，请联系管理员并提供本订单链接与支付凭证。</p>", "<p>The payment window has closed and the payment provider still needs to confirm the result. If paid but not credited, contact the administrator with this order link and payment receipt.</p>"));
             if order.session_id.is_none() || order.session_expires_at.is_none() {
-                html.push_str("<p>此订单暂时无法自动核对，请联系管理员并提供订单链接。</p>");
+                html.push_str(l.pick("<p>此订单暂时无法自动核对，请联系管理员并提供订单链接。</p>", "<p>This order cannot currently be reconciled automatically. Contact the administrator with the order link.</p>"));
             } else if order
                 .session_expires_at
                 .is_some_and(|expiry| timestamp >= expiry.saturating_add(60))
             {
-                html.push_str(&format!(
-                    r#"<form method="post" action="{detail}/reconcile"><button>核对已取消订单</button></form>"#
+                html.push_str(&crate::ui_format!(l, r#"<form method="post" action="{detail}/reconcile"><button>核对已取消订单</button></form>"#, r#"<form method="post" action="{detail}/reconcile"><button>Verify cancelled order</button></form>"#
                 ));
             }
         }
     }
-    html.push_str(r#"<p><a href="/account/traffic">返回流量与订单</a></p>"#);
-    page("订单", &html).into_response()
+    html.push_str(l.pick(
+        r#"<p><a href="/account/traffic">返回流量与订单</a></p>"#,
+        r#"<p><a href="/account/traffic">Back to traffic and orders</a></p>"#,
+    ));
+    page(l.pick("订单", "Order"), &html).into_response()
 }
 
 async fn order(
