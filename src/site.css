@@ -491,3 +491,27 @@ body[data-surface="standalone"] .notification-review {
     font-weight: 600;
 }
 body[data-surface="standalone"] .notification-count { font-size: 1.25rem; font-weight: 600; }
+
+body[data-surface="standalone"] .notification-preferences {
+    display: grid;
+    gap: .5rem;
+    margin-block: 1.25rem;
+}
+body[data-surface="standalone"] .notification-preferences label {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: .7rem;
+    min-height: 2.75rem;
+    line-height: 1.45;
+}
+body[data-surface="standalone"] .notification-preferences input[type="checkbox"] {
+    inline-size: 1.15rem;
+    block-size: 1.15rem;
+    margin: 0;
+}
+body[data-surface="standalone"] .notification-preferences button {
+    justify-self: start;
+    min-height: 2.75rem;
+    padding-inline: 1rem;
+}

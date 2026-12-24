@@ -4,6 +4,18 @@ use super::*;
 use axum::http::header::{CACHE_CONTROL, REFERRER_POLICY};
 
 const PAGE: usize = 100;
+fn short_utc(timestamp: u64) -> String {
+    crate::commerce::expiry_label(timestamp, 0)
+        .ok()
+        .and_then(|s| s.get(..16).map(|prefix| format!("{prefix} UTC")))
+        .unwrap_or_else(|| timestamp.to_string())
+}
+fn grant_mask(bits: u8) -> String {
+    [(4, 'r'), (2, 'w'), (1, 'x')]
+        .into_iter()
+        .map(|(mask, ch)| if bits & mask != 0 { ch } else { '-' })
+        .collect()
+}
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -133,7 +145,7 @@ async fn web(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> R
         let title = escape(row["title"].as_str().unwrap_or_default());
         let expiry = row["expires_at"]
             .as_u64()
-            .and_then(|value| crate::commerce::expiry_label(value, 0).ok())
+            .map(short_utc)
             .unwrap_or_default();
         let _ = write!(
             body,
@@ -221,8 +233,7 @@ async fn grants(
         let expiry = if grant.expires_at == 0 {
             l.pick("直到撤销", "Until revoked").to_owned()
         } else {
-            crate::commerce::expiry_label(grant.expires_at, 0)
-                .unwrap_or_else(|_| grant.expires_at.to_string())
+            short_utc(grant.expires_at)
         };
         let _ = write!(
             body,
@@ -230,7 +241,7 @@ async fn grants(
             escape(&resource.device),
             escape(&resource.path),
             escape(&recipient),
-            grant.permissions,
+            grant_mask(grant.permissions),
             escape(&expiry),
             escape(&browser_access_url(&app, &name, &resource)),
             l.pick("查看或撤销", "Review or revoke")

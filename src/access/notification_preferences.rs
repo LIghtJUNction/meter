@@ -83,7 +83,7 @@ async fn admin_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMa
         &app,
         title,
         &format!(
-            "<h1>{title}</h1><p>{}</p><form method=\"post\" action=\"/account/admin/notifications\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"in_app\" value=\"yes\" {inapp}>{}</label><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {email}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
+            "<h1>{title}</h1><p>{}</p><form class=\"access-form notification-preferences\" method=\"post\" action=\"/account/admin/notifications\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"in_app\" value=\"yes\" {inapp}>{}</label><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {email}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
             if app.settings.notification_mail_dispatch {
                 l.pick("独立设置通知渠道，不会修改任何授权。邮件仅在用户另行同意且绑定有效时尝试投递。","Set channels independently; no approval permissions change. Email attempts require the user's separate consent and current verified binding.")
             } else {
@@ -168,7 +168,7 @@ async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap
         &app,
         title,
         &format!(
-            "<h1>{title}</h1><p>{}</p><p>{}</p><form method=\"post\" action=\"/account/notification-settings\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"review\" value=\"{}\"><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {checked} {dis}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
+            "<h1>{title}</h1><p>{}</p><p>{}</p><form class=\"access-form notification-preferences\" method=\"post\" action=\"/account/notification-settings\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"review\" value=\"{}\"><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {checked} {dis}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
             if app.settings.notification_mail_dispatch {
                 l.pick("邮件仅向本人已验证的绑定邮箱尝试投递。可随时取消，重新绑定邮箱后须重新同意。已经发出的邮件无法收回。","Email attempts use your own verified linked address. Opt out any time; relinking requires fresh consent. Previously sent mail cannot be recalled.")
             } else {
