@@ -4,6 +4,8 @@ mod collaboration;
 mod demo;
 mod inbox;
 mod peer;
+#[cfg(test)]
+mod route_registry;
 mod sharing;
 mod snapshot;
 pub(crate) use snapshot::start as start_snapshots;

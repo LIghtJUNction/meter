@@ -1,0 +1,61 @@
+# Immutable personal route identity (storage/contract fixture only)
+
+The current publisher credential authenticates an account and relay audience;
+it does not prove a particular installation or native resource registration.
+A connected device name, advertised hostname, tunnel session or the primary
+device may change or be reused. The current legacy resource tuple
+(owner, device, path) remains the authority for existing resource checks, but
+must not be treated as an immutable physical publisher identity.
+
+The fixture in access/route_registry.rs is compiled only by tests. It does
+not enable a registry on a server, publish new RPCs, alter any user's existing
+configuration or grant any access. The next stage must negotiate a new
+publisher identity protocol and keep the legacy publisher API intact.
+
+## Requirements for the future negotiated protocol
+
+- The publisher generates a persistent installation signing key and opaque
+  local mount keys; the keys are independent of hardware serial numbers,
+  hostnames, native path strings and environment settings. Replacing a mount
+  source must rotate its local mount key. Do not log the private signing key,
+  source path or credential. Reuse the existing protected publisher storage
+  pattern for the key. There is no migration of an unverified old device name
+  to an installation identity.
+- The receiver obtains the owner from authenticated publisher authorization,
+  issues a short-lived single-use challenge for that exact owner and configured
+  relay origin, and verifies a signature over the versioned mount manifest.
+  The trusted current route catalog must be checked under the corresponding
+  connection/registration lease. The fixture models that catalog constraint;
+  it does not implement the network challenge lifecycle yet.
+- A new registration requires an independent explicit owner human confirmation
+  bound to the exact verified manifest and registry revision. The server then
+  allocates an opaque route ID and persists the owner, installation key
+  fingerprint, mount key, canonical declared target and current device display
+  name. A verified reconnect may keep its route ID only when those immutable
+  fields match; a new installation or replaced mount requires a new approved
+  registration. Reuse of an older active legacy device name must not take over
+  its route. Rotation/recovery of an installation signing key is a future
+  separately reviewed flow.
+- A personal alias binds an opaque registered route ID, not a display name.
+  The owner must separately review the exact alias and registration ID with
+  revision CAS. Reject reserved paths, duplicate/overlapping aliases and
+  collisions with registered and legacy device names. Check the trusted
+  catalog again on resolution so a newly appearing legacy device cannot be
+  silently remapped. Retirement prevents implicit reactivation; a new route
+  with the same display name must not revive an old alias.
+- The future reader obtains a canonical resource only after the registry
+  verifies this exact owner binding; it must then invoke the existing resource
+  ACL, publisher constraints, lock checks and per-operation permissions.
+  Registry identity is never an authorization grant. An alias must not bypass
+  those checks, inherit broad account permissions or address a host filesystem.
+- Persist the registry under existing instance-private state ownership,
+  single-writer lease, bounded regular-file validation and atomic durable
+  replacement. Established registry loss/corruption must fail closed, never
+  silently start a replacement. Until a full independent migration and recovery
+  design is reviewed, no production registry file or listener is created.
+
+Current schema-2 client-side alias declarations remain pending owner binding;
+the read-only FHS view presents empty personal directories rather than
+automatic device mirrors. Old explicit device paths and old clients remain
+unchanged. Do not advertise runtime home aliases before actual negotiated
+publisher proof, owner authorization, collision checks and paired tests pass.
