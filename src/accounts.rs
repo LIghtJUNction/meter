@@ -33,6 +33,9 @@ pub(super) struct Account {
     pub(super) webauthn_keys: Option<crate::passkeys::Keys>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) handle: Option<String>,
+    /// A suggested onboarding choice only; the access store is the authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) discovery_setup_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) lmm_user: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +76,12 @@ pub(super) struct Directory {
 }
 
 impl Account {
+    pub(super) fn public_handle(&self) -> Option<&str> {
+        let handle = self.handle.as_deref()?;
+        (handle != "public" && username::normalize(handle).ok().as_deref() == Some(handle))
+            .then_some(handle)
+    }
+
     pub(super) fn name(&self) -> String {
         self.handle.clone().unwrap_or_else(|| {
             if self.subject.starts_with("oidc-") {
@@ -165,6 +174,18 @@ impl Directory {
             .iter()
             .filter(|(subject, _)| self.allowed(subject))
             .map(|(subject, account)| (subject.clone(), account.name()))
+            .collect()
+    }
+
+    /// Only an explicitly chosen current handle is eligible for discovery.
+    pub(super) fn discoverable_names(&self) -> Vec<(String, String)> {
+        self.db
+            .accounts
+            .iter()
+            .filter(|(subject, _)| self.allowed(subject))
+            .filter_map(|(subject, account)| {
+                Some((subject.clone(), account.public_handle()?.to_owned()))
+            })
             .collect()
     }
 
@@ -270,7 +291,12 @@ impl Directory {
         &self.db.announcement
     }
 
+    #[cfg(test)]
     pub(super) fn register(&mut self, subject: &str) -> Result<()> {
+        self.register_with_discovery(subject, false)
+    }
+
+    pub(super) fn register_with_discovery(&mut self, subject: &str, suggest: bool) -> Result<()> {
         if !self.allowed(subject) {
             return Err("account cannot register".into());
         }
@@ -278,8 +304,24 @@ impl Directory {
             return Ok(());
         }
         let mut next = self.db.clone();
+        let mut account = self.account(subject);
+        account.discovery_setup_pending = suggest;
+        next.accounts.insert(subject.to_owned(), account);
+        self.save(next)
+    }
+
+    pub(super) fn clear_discovery_pending(&mut self, subject: &str) -> Result<()> {
+        if !self.allowed(subject) {
+            return Err("account unavailable".into());
+        }
+        if !self.account(subject).discovery_setup_pending {
+            return Ok(());
+        }
+        let mut next = self.db.clone();
         next.accounts
-            .insert(subject.to_owned(), self.account(subject));
+            .get_mut(subject)
+            .ok_or("account unavailable")?
+            .discovery_setup_pending = false;
         self.save(next)
     }
 
@@ -300,10 +342,20 @@ impl Directory {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn register_connection(
         &mut self,
         subject: &str,
         name: &str,
+    ) -> std::result::Result<(), Problem> {
+        self.register_connection_with_discovery(subject, name, false)
+    }
+
+    pub(super) fn register_connection_with_discovery(
+        &mut self,
+        subject: &str,
+        name: &str,
+        suggest: bool,
     ) -> std::result::Result<(), Problem> {
         if !self.allowed(subject) {
             return Err(Problem::Invalid);
@@ -316,6 +368,9 @@ impl Directory {
             return Err(Problem::NameTaken);
         }
         let mut account = self.account(subject);
+        if !self.db.accounts.contains_key(subject) {
+            account.discovery_setup_pending = suggest;
+        }
         if account.handle.is_none() {
             account.handle = Some(name);
         } else if account.aliases.len() >= MAX_ALIASES {

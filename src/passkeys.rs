@@ -299,7 +299,7 @@ fn perform(app: &App, headers: &HeaderMap, action: &str, input: Input) -> Option
             let (id, session_hash) = primary(app, headers)?;
             let account = {
                 let mut dir = app.directory.lock().ok()?;
-                dir.register(id).ok()?;
+                dir.register_with_discovery(id, !app.hosted_admin()).ok()?;
                 dir.account(id)
             };
             let name = account.name();

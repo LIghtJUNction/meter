@@ -465,7 +465,7 @@ pub(crate) fn mobile_decide(
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         };
         directory
-            .register_connection(subject, &name)
+            .register_connection_with_discovery(subject, &name, !app.hosted_admin())
             .map_err(|_| StatusCode::BAD_REQUEST)?;
     }
     devices
@@ -780,7 +780,7 @@ pub(super) async fn approve(
                 return failure("account_handle_mismatch");
             }
         } else {
-            directory.register_connection(subject, name)
+            directory.register_connection_with_discovery(subject, name, !app.hosted_admin())
         };
         if let Err(problem) = registration {
             return failure(match problem {

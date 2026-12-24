@@ -772,6 +772,14 @@ fn new_action(
             .directory
             .lock()
             .map_err(|_| "account directory unavailable")?;
+        if spec.kind == "visibility"
+            && spec.visible == Some(true)
+            && !app.hosted_admin()
+            && directory.account(actor).discovery_setup_pending
+            && directory.account(actor).public_handle().is_none()
+        {
+            return Err("choose a connection name first".into());
+        }
         let group = spec.group.as_deref().unwrap_or_default();
         if group.len() > 128 {
             return Err("group has too many members".into());
@@ -1119,8 +1127,14 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
             .directory
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        let mut users = directory.access_names();
-        if !users.iter().any(|(id, _)| id == actor) {
+        let mut users = if app.hosted_admin() {
+            directory.access_names()
+        } else {
+            directory.discoverable_names()
+        };
+        // Hosted/legacy portal compatibility. Standalone discovery lists
+        // explicit current handles only, never generated subject-derived names.
+        if app.hosted_admin() && !users.iter().any(|(id, _)| id == actor) {
             users.push((actor.to_owned(), directory.account(actor).name()));
         }
         let mut entries = users
@@ -2405,21 +2419,46 @@ async fn profile_page(ExtractState(app): ExtractState<Arc<App>>, headers: Header
         .access
         .lock()
         .is_ok_and(|state| state.store.visible(actor));
+    let onboarding = !app.hosted_admin()
+        && app
+            .directory
+            .lock()
+            .is_ok_and(|directory| directory.account(actor).discovery_setup_pending);
+    let has_handle = app
+        .directory
+        .lock()
+        .is_ok_and(|directory| directory.account(actor).public_handle().is_some());
     let csrf = match form_csrf(&app, &headers) {
         Ok(value) => value,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     let l = crate::site::Locale::current();
     let title = l.pick("用户可见性", "Profile visibility");
-    let intro=l.pick("公开连接名后，其他人可在 <code>/_users/</code> 看见你的名字。访问资源仍需独立授权。", "When your connection name is public, others can see it in <code>/_users/</code>. Access to resources still requires separate authorization.");
+    let intro = if onboarding {
+        l.pick("新账户建议公开自行选择的连接名，默认勾选；必须经你确认才会公开。取消勾选可保持私密。其他已登录用户只能发现连接名，邮箱、设备、资源和权限不会因此公开。", "New accounts are offered discovery of their chosen connection name, preselected by default. It remains private until you explicitly confirm. Uncheck to opt out. Other signed-in users can discover the name only; email, devices, resources, and permissions are not published.")
+    } else {
+        l.pick("公开连接名后，其他人可在 <code>/_users/</code> 看见你的名字。访问资源仍需独立授权。", "When your connection name is public, others can see it in <code>/_users/</code>. Access to resources still requires separate authorization.")
+    };
+    let handle_note = if onboarding && !has_handle {
+        l.pick(
+            "请先设置有效连接名，再选择公开；目前不会展示任何标识。",
+            "Choose a valid connection name first; no identifier is displayed now.",
+        )
+    } else {
+        ""
+    };
     let label = l.pick("公开显示我的连接名", "Show my connection name publicly");
     let confirm = l.pick("查看确认", "Review confirmation");
     let back = l.pick("返回挂载资源", "Back to mounts");
     let body = format!(
-        "<h1>{title}</h1><p class=\"intro\">{intro}</p><form method=\"post\" action=\"{}/profile\" class=\"access-form\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"visible\" value=\"yes\" {}>{label}</label><button>{confirm}</button></form><p><a href=\"{}\">{back}</a></p>",
+        "<h1>{title}</h1><p class=\"intro\">{intro}</p><p>{handle_note}</p><form method=\"post\" action=\"{}/profile\" class=\"access-form\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"visible\" value=\"yes\" {}>{label}</label><button>{confirm}</button></form><p><a href=\"{}\">{back}</a></p>",
         prefix(&app),
         escape(&csrf),
-        if visible { "checked" } else { "" },
+        if visible || (onboarding && has_handle) {
+            "checked"
+        } else {
+            ""
+        },
         browser_page(&app)
     );
     document(&app, title, &body)
@@ -2473,6 +2512,21 @@ async fn profile_action(
             .access
             .lock()
             .map_err(|_| "access state unavailable")?;
+        if !task_app.hosted_admin() {
+            let mut directory = task_app
+                .directory
+                .lock()
+                .map_err(|_| "account directory unavailable")?;
+            if directory.account(&actor).discovery_setup_pending {
+                if visible && directory.account(&actor).public_handle().is_none() {
+                    return Err("choose a connection name first".into());
+                }
+                // The owner has submitted an explicit choice. This consumes the
+                // suggestion, not the visibility decision, which remains private
+                // until the existing human action is approved.
+                directory.clear_discovery_pending(&actor)?;
+            }
+        }
         new_action(
             &task_app,
             &mut state,
@@ -2820,6 +2874,72 @@ mod tests {
             .check("42", &client, &resource, Operation::Inspect);
         assert!(unlock_target(&inspect, Operation::Inspect).is_none());
         assert!(state.actions.is_empty());
+        drop(state);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn new_discovery_suggestion_is_not_a_visibility_grant_and_old_records_stay_private() {
+        let (mut state, path) = state();
+        let root = File::open(&path).unwrap();
+        let mut directory = crate::accounts::Directory::open(&root, false).unwrap();
+        directory.register("7").unwrap();
+        directory.register_connection("7", "legacy-alice").unwrap();
+        state.store.set_visibility("7", "7", true, 0).unwrap();
+        state
+            .store
+            .set_visibility("7", "7", false, state.store.revision())
+            .unwrap();
+        directory.register_with_discovery("7", true).unwrap();
+        assert!(!directory.account("7").discovery_setup_pending);
+        directory
+            .register_connection_with_discovery("8", "new-bob", true)
+            .unwrap();
+        directory
+            .register_connection_with_discovery("8", "new-alias", true)
+            .unwrap();
+        directory
+            .register_connection_with_discovery("9", "public", true)
+            .unwrap();
+        directory.register_with_discovery("10", true).unwrap();
+        assert!(directory.account("8").discovery_setup_pending);
+        let current = directory.discoverable_names();
+        assert_eq!(
+            current,
+            vec![
+                ("7".into(), "legacy-alice".into()),
+                ("8".into(), "new-bob".into())
+            ]
+        );
+        assert!(!state.store.visible("7") && !state.store.visible("8"));
+        directory.clear_discovery_pending("8").unwrap();
+        directory.register_with_discovery("8", true).unwrap();
+        assert!(!directory.account("8").discovery_setup_pending);
+        state
+            .store
+            .set_visibility("8", "8", true, state.store.revision())
+            .unwrap();
+        let resource = Resource {
+            owner: "8".into(),
+            device: "fixture".into(),
+            path: "/private".into(),
+        };
+        assert!(
+            !state
+                .store
+                .check("7", &"a".repeat(64), &resource, Operation::Read)
+                .allowed
+        );
+        state
+            .store
+            .set_visibility("8", "8", false, state.store.revision())
+            .unwrap();
+        drop(directory);
+        let directory = crate::accounts::Directory::open(&root, true).unwrap();
+        assert!(!directory.account("7").discovery_setup_pending);
+        assert!(!directory.account("8").discovery_setup_pending);
+        assert!(!state.store.visible("8"));
+        drop(directory);
         drop(state);
         std::fs::remove_dir_all(path).unwrap();
     }
