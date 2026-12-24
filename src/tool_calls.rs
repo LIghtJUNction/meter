@@ -354,6 +354,26 @@ pub(super) async fn accept(
     if !app.verify_meter(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    // The metering credential is necessary but not sufficient: this endpoint
+    // admits only root consumer MCP credentials. Publishing credentials also
+    // use /internal/reserve, but must never contribute to these statistics.
+    let Some(token) = super::mcp_oauth::bearer_value(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some((_, signed)) = app.receiver.verify(token) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let audience = data_encoding::BASE64URL_NOPAD.encode(
+        ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("{}/mcp", app.settings.public_url).as_bytes(),
+        )
+        .as_ref(),
+    );
+    let parts: Vec<_> = signed.split('~').collect();
+    if !matches!(parts.len(), 3 | 4) || parts[1] != "mcp" || parts[2] != audience {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let workload = app.workload(&headers);
     let Some(subject) = workload
         .as_ref()
