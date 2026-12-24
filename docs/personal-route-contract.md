@@ -114,6 +114,10 @@ device/target remains prohibited. Proof, human approval and commit all expire
 with the challenge, and in-memory approval is lost at restart.
 
 A publisher reconnect may keep its route ID only when the installation and
-mount key still match. For a future alias read, the receiver must derive the
+mount key still match. If an earlier commit response was lost, a fresh
+one-shot proof for the exact existing active owner/installation/mount key/
+device/target and current revision may explicitly recover that existing
+route receipt. Recovery is read-only, cannot rename or register a route, and
+cannot grant access. A blind duplicate commit is not attempted. For a future alias read, the receiver must derive the
 current live receipt and enforce the existing per-operation canonical ACL;
 the current bridge does not expose any alias resolver or remote execution.

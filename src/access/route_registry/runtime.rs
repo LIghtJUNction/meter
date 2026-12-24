@@ -110,6 +110,30 @@ enum Request {
     Commit {
         nonce: String,
     },
+    Recover {
+        nonce: String,
+    },
+}
+
+fn recovery_route<'a>(
+    runtime: &'a Runtime,
+    ticket: &AwaitingCommit,
+) -> Option<(&'a String, &'a Route)> {
+    let manifest = &ticket.verified.manifest;
+    if runtime.registry.failed
+        || manifest.route_id.is_some()
+        || manifest.expected_revision != runtime.registry.revision()
+    {
+        return None;
+    }
+    runtime.registry.state.routes.iter().find(|(_, route)| {
+        !route.retired
+            && route.owner == ticket.verified.owner
+            && route.installation == ticket.verified.installation
+            && route.mount_key == manifest.mount_key
+            && route.device == manifest.device
+            && route.target == manifest.target
+    })
 }
 
 fn process(
@@ -143,8 +167,39 @@ fn process(
                 .flow
                 .submit(live, &nonce, manifest, &public_key, &proof, time)
                 .map_err(reject)?;
-            Ok(json!({"receipt":receipt,"review_required":new,
-                "review_url":new.then(||format!("{origin}{REVIEW_BASE}/{nonce}"))}))
+            let recover = runtime
+                .flow
+                .verified
+                .get(&nonce)
+                .is_some_and(|ticket| recovery_route(runtime, ticket).is_some());
+            let review = new && !recover;
+            Ok(
+                json!({"receipt":receipt,"review_required":review,"recovery_available":recover,
+                "review_url":review.then(||format!("{origin}{REVIEW_BASE}/{nonce}"))}),
+            )
+        }
+        Request::Recover { nonce } => {
+            let ticket = runtime
+                .flow
+                .verified
+                .get(&nonce)
+                .ok_or(StatusCode::NOT_FOUND)?;
+            if ticket.lease != live.identity {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            // Unknown-response recovery is lookup only, using a newly
+            // verified one-shot proof for the exact existing identity.
+            let ticket = runtime
+                .flow
+                .verified
+                .remove(&nonce)
+                .ok_or(StatusCode::NOT_FOUND)?;
+            runtime.approvals.remove(&nonce);
+            if !live.accepts_mount(&ticket.target, &ticket.verified.manifest.mount_key) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let (id, route) = recovery_route(runtime, &ticket).ok_or(StatusCode::FORBIDDEN)?;
+            Ok(json!({"route_id":id,"mount_key":route.mount_key,"installation":route.installation}))
         }
         Request::Commit { nonce } => {
             let ticket = runtime
@@ -162,6 +217,11 @@ fn process(
                 runtime.approvals.remove(&nonce);
                 return Err(StatusCode::FORBIDDEN);
             }
+            if recovery_route(runtime, ticket).is_some() {
+                // Do not blindly try another registration when an earlier
+                // commit response was lost. Explicit recovery is read-only.
+                return Ok(json!({"recovery_required":true}));
+            }
             if ticket.verified.manifest.route_id.is_none()
                 && !runtime.approvals.contains_key(&nonce)
             {
@@ -178,6 +238,20 @@ fn process(
             )
         }
     }
+}
+
+fn lock_then_authorize<T>(
+    runtime: &std::sync::Mutex<Runtime>,
+    authorized: impl FnOnce() -> bool,
+    operation: impl FnOnce(&mut Runtime) -> std::result::Result<T, StatusCode>,
+) -> std::result::Result<T, StatusCode> {
+    let mut state = runtime
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if !authorized() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    operation(&mut state)
 }
 
 async fn internal(
@@ -206,25 +280,25 @@ async fn internal(
         return StatusCode::BAD_REQUEST.into_response();
     };
     match tokio::task::spawn_blocking(move || {
-        // Recheck the signed scope and current account immediately before
-        // registry work; an in-flight request cannot outlive revoked identity.
-        if crate::mcp_oauth::personal_route_publisher(&app, &headers, &input.publish_resource)
-            != Some(owner.as_str())
-        {
-            return Err(StatusCode::FORBIDDEN);
-        }
-        let mut runtime = app
-            .personal_routes
-            .as_ref()
-            .ok_or(StatusCode::NOT_FOUND)?
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        process(
-            &mut runtime,
-            &app.settings.public_url,
-            &live,
-            input.request,
-            now(),
+        let runtime = app.personal_routes.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+        lock_then_authorize(
+            runtime,
+            // Do this after waiting for any prior durable operation, not before
+            // the mutex. No code holds the directory lock while waiting on
+            // Runtime; the exact current scope and owner are rechecked here.
+            || {
+                crate::mcp_oauth::personal_route_publisher(&app, &headers, &input.publish_resource)
+                    == Some(owner.as_str())
+            },
+            |runtime| {
+                process(
+                    runtime,
+                    &app.settings.public_url,
+                    &live,
+                    input.request,
+                    now(),
+                )
+            },
         )
     })
     .await
@@ -254,6 +328,7 @@ fn review_ticket<'a>(runtime: &'a Runtime, owner: &str, nonce: &str) -> Option<&
             && ticket.verified.manifest.route_id.is_none()
             && ticket.verified.manifest.expected_revision == runtime.registry.revision()
             && !runtime.approvals.contains_key(nonce)
+            && recovery_route(runtime, ticket).is_none()
     })
 }
 
@@ -346,4 +421,71 @@ pub(crate) fn routes() -> Router<Arc<App>> {
             &format!("{REVIEW_BASE}/{{nonce}}"),
             get(review).post(approve).layer(DefaultBodyLimit::max(2048)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        os::unix::fs::DirBuilderExt,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
+    #[test]
+    fn queued_operation_rechecks_expired_or_revoked_authority_after_registry_lock() {
+        let path = std::env::temp_dir().join(format!("meter-route-wait-{}", random().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = File::open(&path).unwrap();
+        let runtime = Arc::new(Mutex::new(Runtime {
+            registry: Registry::open(&dir, true).unwrap(),
+            flow: RegistrationFlow::default(),
+            approvals: BTreeMap::new(),
+        }));
+        let credentials = crate::auth::Credentials::new(b"synthetic-route-queued-expiry-key");
+        let token = credentials
+            .sign("route-fixture", "123", Duration::from_secs(1))
+            .unwrap();
+        assert!(credentials.verify(&token).is_some());
+        let held = runtime.lock().unwrap();
+        let (started, wait) = mpsc::channel();
+        let queued = runtime.clone();
+        let owned_token = token.clone();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            lock_then_authorize(
+                &queued,
+                || credentials.verify(&owned_token).is_some(),
+                |_| -> std::result::Result<(), StatusCode> { panic!("expired operation executed") },
+            )
+        });
+        wait.recv().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        drop(held);
+        assert_eq!(worker.join().unwrap(), Err(StatusCode::FORBIDDEN));
+        let allowed = Arc::new(AtomicBool::new(true));
+        let held = runtime.lock().unwrap();
+        let queued = runtime.clone();
+        let flag = allowed.clone();
+        let (started, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            lock_then_authorize(
+                &queued,
+                || flag.load(Ordering::Acquire),
+                |_| -> std::result::Result<(), StatusCode> { panic!("revoked operation executed") },
+            )
+        });
+        wait.recv().unwrap();
+        allowed.store(false, Ordering::Release);
+        drop(held);
+        assert_eq!(worker.join().unwrap(), Err(StatusCode::FORBIDDEN));
+        assert_eq!(runtime.lock().unwrap().registry.revision(), 0);
+        drop(runtime);
+        fs::remove_dir_all(path).unwrap();
+    }
 }

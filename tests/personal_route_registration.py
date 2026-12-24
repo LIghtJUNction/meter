@@ -108,6 +108,17 @@ def main(binary):
             state=json.loads(registry.read_text())
             assert state["revision"]==1 and state["aliases"]=={} and state["routes"][route]["owner"]=="123"
             assert internal(defer)[0]==404
+            # A lost commit response may be safely recovered only by fresh
+            # exact proof. No second owner approval or registry write.
+            before=registry.read_bytes()
+            nonce,recovery=submit(lease)
+            assert recovery["recovery_available"] and not recovery["review_required"] and recovery["review_url"] is None
+            assert internal(dict(op="commit",nonce=nonce))==(200,{"recovery_required":True})
+            assert internal(dict(op="recover",nonce=nonce),snap=dict(lease,connection=os.urandom(16).hex()))[0]==403
+            status,recovered=internal(dict(op="recover",nonce=nonce))
+            assert status==200 and recovered["route_id"]==route
+            assert internal(dict(op="recover",nonce=nonce))[0]==404
+            assert registry.read_bytes()==before
             # Reconnect under different lease, same installation and source; no new consent.
             renamed=dict(lease,connection=os.urandom(16).hex(),device="renamed")
             nonce,result=submit(renamed,route)
