@@ -123,10 +123,12 @@ mod tests {
             "https://github.com/LIghtJUNction/meter/blob/main/LICENSE",
             "/account/traffic",
             "ssmcp@lmm.best",
+            "It remains private until the account owner explicitly confirms",
+            "Existing account visibility settings remain unchanged",
         ] {
             assert!(policy.contains(text), "missing {text}");
         }
-        assert_eq!(policy.matches("<p lang=\"en\">").count(), 6);
+        assert_eq!(policy.matches("<p lang=\"en\">").count(), 7);
         assert!(!policy.contains("<script"));
     }
 }
