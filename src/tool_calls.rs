@@ -120,7 +120,10 @@ impl Counts {
                 recent_time(key).is_some_and(|at| {
                     at >= self.floor.saturating_sub(WINDOW)
                         && at <= self.floor.saturating_add(FUTURE)
-                })
+                }) && key
+                    .splitn(3, ':')
+                    .nth(2)
+                    .is_some_and(|subject| self.users.contains_key(subject))
             })
     }
     fn apply(&mut self, at: u64, subject: &str, id: &str) -> crate::Result<()> {
@@ -346,23 +349,12 @@ impl Ledger {
 pub(super) struct Admission {
     event: String,
 }
-pub(super) async fn accept(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
-    Json(input): Json<Admission>,
-) -> Response {
-    if !app.verify_meter(&headers) {
-        return StatusCode::UNAUTHORIZED.into_response();
+fn consumer_subject(app: &App, headers: &HeaderMap) -> Option<String> {
+    if !app.verify_meter(headers) {
+        return None;
     }
-    // The metering credential is necessary but not sufficient: this endpoint
-    // admits only root consumer MCP credentials. Publishing credentials also
-    // use /internal/reserve, but must never contribute to these statistics.
-    let Some(token) = super::mcp_oauth::bearer_value(&headers) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Some((_, signed)) = app.receiver.verify(token) else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
+    let token = super::mcp_oauth::bearer_value(headers)?;
+    let (_, signed) = app.receiver.verify(token)?;
     let audience = data_encoding::BASE64URL_NOPAD.encode(
         ring::digest::digest(
             &ring::digest::SHA256,
@@ -372,21 +364,39 @@ pub(super) async fn accept(
     );
     let parts: Vec<_> = signed.split('~').collect();
     if !matches!(parts.len(), 3 | 4) || parts[1] != "mcp" || parts[2] != audience {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return None;
     }
-    let workload = app.workload(&headers);
-    let Some(subject) = workload
+    let workload = app.workload(headers);
+    workload
         .as_ref()
         .map(|grant| grant.owner.as_str())
-        .or_else(|| super::mcp_oauth::meter_subject(&app.receiver, &headers))
+        .or_else(|| super::mcp_oauth::meter_subject(&app.receiver, headers))
         .filter(|subject| app.allowed(subject))
-    else {
+        .map(str::to_owned)
+}
+// Internal version negotiation. No capability or per-user statistics are
+// exposed to callers lacking both the trusted Meter key and root MCP bearer.
+pub(super) async fn capability(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if consumer_subject(&app, &headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if app.tool_calls.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    (StatusCode::NO_CONTENT, [("x-ssmcp-tool-calls", "v1")]).into_response()
+}
+
+pub(super) async fn accept(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(input): Json<Admission>,
+) -> Response {
+    let Some(subject) = consumer_subject(&app, &headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
     if app.tool_calls.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let subject = subject.to_owned();
     let result = tokio::task::spawn_blocking(move || {
         let ledger = app.tool_calls.as_ref().ok_or(StatusCode::NOT_FOUND)?;
         let mut ledger = ledger.lock().map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -406,16 +416,25 @@ pub(super) async fn accept(
     }
 }
 
+fn try_read(
+    ledger: &std::sync::Mutex<Ledger>,
+) -> Result<std::sync::MutexGuard<'_, Ledger>, StatusCode> {
+    let guard = ledger
+        .try_lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if guard.failed {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(guard)
+}
+
 pub(super) async fn public(State(app): State<Arc<App>>) -> Response {
     let Some(ledger) = &app.tool_calls else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(ledger) = ledger.lock() else {
+    let Ok(ledger) = try_read(ledger) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if ledger.failed {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     Json(json!({"accepted_tool_calls":ledger.total(),"since_unix":ledger.since()})).into_response()
 }
 pub(super) async fn own(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
@@ -425,12 +444,9 @@ pub(super) async fn own(State(app): State<Arc<App>>, headers: HeaderMap) -> Resp
     let Some(ledger) = &app.tool_calls else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(ledger) = ledger.lock() else {
+    let Ok(ledger) = try_read(ledger) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if ledger.failed {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     Json(json!({"accepted_tool_calls":ledger.count(subject),"since_unix":ledger.since()}))
         .into_response()
 }
@@ -464,12 +480,9 @@ pub(super) async fn admin(
     let Some(ledger) = &app.tool_calls else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(ledger) = ledger.lock() else {
+    let Ok(ledger) = try_read(ledger) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if ledger.failed {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let count = query
         .subject
         .as_deref()
@@ -480,17 +493,18 @@ pub(super) fn display(app: &App, subject: Option<&str>) -> String {
     let Some(ledger) = &app.tool_calls else {
         return String::new();
     };
-    let Ok(ledger) = ledger.lock() else {
-        return String::new();
-    };
-    if ledger.failed {
-        return String::new();
-    }
     let l = crate::site::Locale::current();
     let title = if subject.is_some() {
         l.pick("我的工具调用", "My tool calls")
     } else {
         l.pick("全站工具调用", "Server tool calls")
+    };
+    let Ok(ledger) = try_read(ledger) else {
+        let notice = l.pick(
+            "统计暂不可用，请稍后刷新。",
+            "Statistics temporarily unavailable. Refresh later.",
+        );
+        return format!("<section><h2>{title}</h2><p>{notice}</p></section>");
     };
     let count = subject.map_or(ledger.total(), |s| ledger.count(s));
     let explanation = l.pick(
@@ -600,6 +614,44 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn busy_writer_read_is_immediate_and_never_reports_zero() {
+        let tmp = Temp::new();
+        let ledger = std::sync::Mutex::new(Ledger::open(&tmp.dir()).unwrap());
+        let _writer = ledger.lock().unwrap();
+        let start = std::time::Instant::now();
+        assert!(matches!(
+            try_read(&ledger),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        assert!(start.elapsed() < std::time::Duration::from_millis(50));
+    }
+
+    #[test]
+    fn capacity_failure_after_prune_cannot_duplicate_after_clock_rollback_or_restart() {
+        let tmp = Temp::new();
+        let dir = tmp.dir();
+        let mut l = Ledger::open(&dir).unwrap();
+        let at = l.since();
+        let old = id(at, 1);
+        l.record_at(&dir, "123", &old, at).unwrap();
+        // Model the checked admission capacity limit without filling 64 MiB.
+        l.state.total = u64::MAX;
+        let future = at + WINDOW + 1;
+        assert!(l.record_at(&dir, "123", &id(future, 2), future).is_err());
+        assert!(l.state.recent.is_empty() && l.state.floor == future);
+        assert!(l.record_at(&dir, "123", &old, at).is_err());
+        l.state.total = 1;
+        drop(l);
+        // The failed write never checkpointed the prune. On restart the prior
+        // durable replay entry still protects the count even with a rolled clock.
+        let mut l = Ledger::open(&dir).unwrap();
+        l.record_at(&dir, "123", &old, at).unwrap();
+        assert_eq!(l.total(), 1);
+        l.record_at(&dir, "123", &id(future, 2), future).unwrap();
+        assert_eq!(l.total(), 2);
+    }
+
     #[test]
     fn concurrent_duplicate_and_distinct_admissions_are_serialized() {
         let tmp = Temp::new();

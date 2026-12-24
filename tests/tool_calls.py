@@ -3,6 +3,8 @@
 import http.client
 import hashlib
 import base64
+import concurrent.futures
+import threading
 import json
 import os
 from pathlib import Path
@@ -28,7 +30,7 @@ def main(binary):
             owner=signed_cookie(keys["MOUNT_TEST_SESSION"],"gh-web1","github-123")
             guest=signed_cookie(keys["MOUNT_TEST_SESSION"],"gh-web1","github-456")
             for cookie in (owner,guest):assert site.request("/account",cookie)[0]==200
-            def call(subject,event,key=True,scope="mcp",resource=None):
+            def call(subject,event,key=True,scope="mcp",resource=None,capability=False):
                 # Exact signed test bearer and local receiver credential; no tool args.
                 audience=base64.urlsafe_b64encode(hashlib.sha256((resource or site.origin+"/mcp").encode()).digest()).decode().rstrip("=")
                 auth=signed_cookie(keys["MOUNT_TEST_RECEIVER"],"gh-oauth1",subject+"~"+scope+"~"+audience).split("=",1)[1]
@@ -36,8 +38,11 @@ def main(binary):
                 if key:headers["x-meter-key"]=keys["MOUNT_TEST_INTERNAL"]
                 connection=http.client.HTTPConnection("127.0.0.1",site.port,timeout=10)
                 try:
-                    connection.request("POST","/internal/tool-calls",json.dumps({"event":event}),headers)
-                    response=connection.getresponse();response.read();return response.status
+                    if capability: connection.request("GET","/internal/tool-calls/capability",headers=headers)
+                    else: connection.request("POST","/internal/tool-calls",json.dumps({"event":event}),headers)
+                    response=connection.getresponse();response.read();
+                    if capability and response.status==204: assert response.headers.get_all("x-ssmcp-tool-calls")==["v1"]
+                    return response.status
                 finally:connection.close()
             def count(path,cookie=None):
                 status,_,body=site.request(path,cookie)
@@ -47,6 +52,9 @@ def main(binary):
             assert count("/tool-calls")==0
             event=f"{int(time.time()):020}:"+os.urandom(16).hex()
             assert call("123",event,False)==401
+            assert call("123",event,capability=True)==204
+            assert call("123",event,key=False,capability=True)==401
+            assert call("123",event,scope="publish",capability=True)==401
             assert call("123",event,scope="publish")==401
             assert call("123",event,resource=site.origin+"/other")==401
             assert call("123","invalid")==400
@@ -64,6 +72,36 @@ def main(binary):
             assert "全站工具调用" in body and "<strong>2</strong>" in body
             assert "github-123" not in body and "github-456" not in body
             assert "我的工具调用" in site.request("/account",owner)[2]
+            # Exercise actual HTTP while independent writer workers fsync.
+            # Read requests must respond promptly, or return explicit busy 503,
+            # never block the current-thread runtime or fabricate a zero count.
+            start=threading.Barrier(9)
+            def writer(worker):
+                start.wait()
+                for i in range(8):
+                    event=f"{int(time.time()):020}:"+os.urandom(16).hex()
+                    assert call("123",event)==204
+            worst=0; observed=2; samples=0
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                jobs=[pool.submit(writer,n) for n in range(8)]
+                start.wait()
+                while not all(job.done() for job in jobs):
+                    before=time.monotonic()
+                    assert site.request("/healthz")[0]==200
+                    worst=max(worst,time.monotonic()-before)
+                    before=time.monotonic()
+                    status,_,body=site.request("/tool-calls")
+                    worst=max(worst,time.monotonic()-before)
+                    assert status in (200,503)
+                    if status==200:
+                        value=json.loads(body)["accepted_tool_calls"]
+                        assert value>=observed
+                        observed=value
+                    samples+=1
+                for job in jobs:job.result()
+            assert samples and worst<2.0,(samples,worst)
+            assert count("/tool-calls")==66
+            print(f"PASS concurrent HTTP admissions/read/health: {samples} samples, max latency {worst:.3f}s")
             print("PASS public aggregate, own account and scoped admin query, internal authentication and idempotency")
         finally:
             site.close()

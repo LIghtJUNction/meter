@@ -1162,6 +1162,10 @@ fn router(app: Arc<App>) -> Router {
                 "/internal/tool-calls",
                 post(tool_calls::accept).layer(DefaultBodyLimit::max(1024)),
             )
+            .route(
+                "/internal/tool-calls/capability",
+                get(tool_calls::capability),
+            )
             .route("/tool-calls", get(tool_calls::public))
             .route("/account/tool-calls", get(tool_calls::own))
             .route("/account/admin/tool-calls", get(tool_calls::admin))
