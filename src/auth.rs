@@ -60,6 +60,12 @@ impl Credentials {
         Some((kind, value))
     }
 
+    /// Non-authorizing, account-bound opaque identifiers for local browser preferences.
+    pub(super) fn mount_preference_id(&self, origin: &str, subject: &str, path: &str) -> String {
+        let input = format!("meter/mount-preferences/v1\0{origin}\0{subject}\0{path}");
+        data_encoding::HEXLOWER.encode(hmac::sign(&self.0, input.as_bytes()).as_ref())
+    }
+
     pub(super) fn email_budget_mailbox(&self, address: &str) -> String {
         let input = format!("meter/email-delivery-budget/v1\0{address}");
         data_encoding::HEXLOWER.encode(hmac::sign(&self.0, input.as_bytes()).as_ref())

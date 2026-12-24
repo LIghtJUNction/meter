@@ -314,7 +314,17 @@ async fn browse(
         View::Directory
     };
     let contents = load(&app.mounts_client, &endpoint, &token, path, view).await;
-    if let Some(display) = display_path {
+    if page == PAGE {
+        render_layout_account(
+            origin,
+            page,
+            path,
+            display_path,
+            view,
+            contents,
+            Some((&app.sessions, subject)),
+        )
+    } else if let Some(display) = display_path {
         render_layout(origin, page, path, Some(display), view, contents)
     } else {
         render(origin, page, path, view, contents)
@@ -473,11 +483,13 @@ async fn load(
             if structured["path"] != path {
                 return Err(BrowseError::InvalidReply);
             }
-            return structured["text"]
-                .take()
+            let text = structured["text"]
                 .as_str()
-                .map(|text| Contents::Text(text.to_owned()))
-                .ok_or(BrowseError::InvalidReply);
+                .ok_or(BrowseError::InvalidReply)?;
+            if text.len() > 256 * 1024 {
+                return Err(BrowseError::TextUnavailable);
+            }
+            return Ok(Contents::Text(text.to_owned()));
         }
         let mut listing: Listing =
             serde_json::from_value(structured).map_err(|_| BrowseError::InvalidReply)?;
@@ -617,7 +629,22 @@ fn render_layout(
     view: View,
     contents: std::result::Result<Contents, BrowseError>,
 ) -> Response {
+    render_layout_account(origin, page, path, displayed, view, contents, None)
+}
+
+const LOCAL_BROWSER_SCRIPT: &str = include_str!("mount-browser-local.js");
+
+fn render_layout_account(
+    origin: &str,
+    page: &str,
+    path: &str,
+    displayed: Option<&str>,
+    view: View,
+    contents: std::result::Result<Contents, BrowseError>,
+    preferences: Option<(&crate::auth::Credentials, &str)>,
+) -> Response {
     let l = crate::site::Locale::current();
+    let mut local_controls = false;
     // Authority-bearing operations keep their canonical path. Only navigation
     // and breadcrumbs use the reversible virtual display projection.
     let navigate = |target: &str, preview: bool| {
@@ -824,6 +851,16 @@ fn render_layout(
                 format!("{count} {}", l.pick("项", "items"))
             };
             let _ = write!(html, r#"<p class="summary">{summary}</p>"#);
+            if let Some((credentials, subject)) = preferences {
+                local_controls = true;
+                let key = credentials.mount_preference_id(origin, subject, "");
+                let _ = crate::ui_write!(
+                    l,
+                    html,
+                    r#"<section class="local-browser" data-local-key="{key}" hidden><label for="mount-filter">搜索当前目录</label><input id="mount-filter" type="search" placeholder="按名称筛选" autocomplete="off"><div class="local-browser-actions" role="group" aria-label="目录视图"><button type="button" data-filter="all" aria-pressed="true">全部</button><button type="button" data-filter="favorite" aria-pressed="false">收藏</button><button type="button" data-filter="recent" aria-pressed="false">最近打开</button><button type="button" class="local-clear">清除本机记录</button></div><p class="status local-note" data-star="收藏" data-unstar="取消收藏" data-empty="当前目录没有匹配项" data-unavailable="本机存储不可用，仅本页有效">仅当前已加载目录；收藏及最近打开记录保存在此浏览器。</p><p class="local-result" role="status"></p></section>"#,
+                    r#"<section class="local-browser" data-local-key="{key}" hidden><label for="mount-filter">Search this folder</label><input id="mount-filter" type="search" placeholder="Filter by name" autocomplete="off"><div class="local-browser-actions" role="group" aria-label="Folder view"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="favorite" aria-pressed="false">Starred</button><button type="button" data-filter="recent" aria-pressed="false">Recently opened</button><button type="button" class="local-clear">Clear local history</button></div><p class="status local-note" data-star="Star" data-unstar="Unstar" data-empty="No matches in this folder" data-unavailable="Local storage unavailable; changes last on this page only">Only this loaded folder; stars and recent opens stay in this browser.</p><p class="local-result" role="status"></p></section>"#
+                );
+            }
             html.push_str(l.pick(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#,r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#));
             for entry in listing.entries {
                 let target = child(path, &entry.name);
@@ -867,14 +904,26 @@ fn render_layout(
                         )
                     }
                     Kind::File if valid_path(&target) => {
+                        let preview = l.pick("预览", "Preview");
                         format!(
-                            r#"<a class="entry-name" href="{}"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></a>"#,
+                            r#"<a class="entry-name" href="{}" title="{preview}" aria-label="{preview} {name}"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></a>"#,
                             navigate(&target, true)
                         )
                     }
                     _ => format!(
                         r#"<span class="entry-name"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></span>"#
                     ),
+                };
+                let local_star = if let Some((credentials, subject)) = preferences
+                    && valid_path(&target)
+                    && !entry.locked
+                {
+                    let id = credentials.mount_preference_id(origin, subject, &target);
+                    format!(
+                        r#"<button type="button" class="local-star" data-local-id="{id}" aria-pressed="false" hidden>☆</button>"#
+                    )
+                } else {
+                    String::new()
                 };
                 let collaboration = if target.starts_with("/_users/")
                     && !target.starts_with("/_users/me/")
@@ -909,8 +958,8 @@ fn render_layout(
                 let _ = crate::ui_write!(
                     l,
                     html,
-                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#,
-                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">Modified</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">Permissions</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
+                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{local_star}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">修改时间</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">权限</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#,
+                    r#"<tr role="row"><td role="cell"><div class="entry-heading">{name}{local_star}{access}{collaboration}</div></td><td role="cell">{label}</td><td role="cell" data-empty="{empty_modified}"><span class="cell-label" aria-hidden="true">Modified</span>{modified}</td><td role="cell" data-empty="false"><span class="cell-label" aria-hidden="true">Permissions</span>{permissions}</td><td role="cell" data-empty="{empty_detail}"><code>{detail}</code></td></tr>"#
                 );
             }
             html.push_str("</tbody></table>");
@@ -990,7 +1039,10 @@ fn render_layout(
         let _ = write!(html, r#"<p class="status">{message}</p>"#);
     }
     html.push_str("</div>");
-    (
+    if local_controls {
+        let _ = write!(html, "<script>{LOCAL_BROWSER_SCRIPT}</script>");
+    }
+    let mut response = (
         status,
         crate::site::document(
             l.pick("挂载资源", "Mounts"),
@@ -1002,7 +1054,16 @@ fn render_layout(
             &html,
         ),
     )
-        .into_response()
+        .into_response();
+    if local_controls {
+        let checksum = data_encoding::BASE64.encode(
+            ring::digest::digest(&ring::digest::SHA256, LOCAL_BROWSER_SCRIPT.as_bytes()).as_ref(),
+        );
+        if let Ok(policy) = format!("default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; script-src 'sha256-{checksum}'").parse() {
+            response.headers_mut().insert(header::CONTENT_SECURITY_POLICY, policy);
+        }
+    }
+    response
 }
 
 #[cfg(test)]
@@ -1025,6 +1086,54 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn fixture_mount_preferences_server() -> crate::Result<()> {
+        let Some(path) = std::env::var_os("METER_MOUNT_PREFS_TEST_CONFIG") else {
+            return Ok(());
+        };
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config: crate::Config = toml::from_str(&std::fs::read_to_string(path)?)?;
+        assert_eq!(config.listen.ip().to_string(), "127.0.0.1");
+        let origin = reqwest::Url::parse(&config.public_url)?;
+        assert_eq!(origin.scheme(), "https");
+        assert_eq!(origin.host_str(), Some("localhost"));
+        let listen = config.listen;
+        let mut app = crate::App::open(config)?;
+        let ca = std::path::PathBuf::from(std::env::var("METER_MOUNT_PREFS_TEST_CA")?);
+        app.mounts_client = crate::http_client::builder_with_ca(Some(&ca))?
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build()?;
+        let listener = TcpListener::bind(listen).await?;
+        axum::serve(
+            listener,
+            crate::router(Arc::new(app))
+                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[test]
+    fn mount_preferences_authenticated_http() -> crate::Result<()> {
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mount_preferences.py");
+        let output = std::process::Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg(script)
+            .arg("--test-executable")
+            .arg(std::env::current_exe()?)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
 
     const ID: &str = "aabbccdd00112233aabbccdd00112233";
     const FILE: &str = "/文档/<draft>.txt";
