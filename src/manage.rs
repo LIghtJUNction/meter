@@ -272,7 +272,12 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
                 r#"<details><summary>删除账号</summary><form method="post" action="{base}/users/{id}/delete"><label><input type="checkbox" name="confirm" value="yes" required>确认删除账号资料并撤销访问权限。账单和流量记录将保留。</label><button>永久删除</button></form></details>"#
             );
         }
-        if remaining_bytes.is_some() {
+        if remaining_bytes.is_some() && !app.settings.system_resources_v1 {
+            let _ = write!(
+                html,
+                r#"<form method="post" action="{base}/users/{id}/quota"><label>剩余字节 <input name="bytes" type="number" min="0" step="1" required></label><button>设置剩余额度</button></form>"#
+            );
+        } else if remaining_bytes.is_some() {
             let Some((period, _traffic)) = &quota_info else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
@@ -390,7 +395,10 @@ pub(crate) async fn adjust_quota(
     mode: crate::traffic::QuotaMode,
     bytes: u64,
 ) -> Result<crate::traffic::AdminAdjustment, Problem> {
-    if !app.policy.billing.local_quota() || !app.is_admin(&actor) {
+    if !app.settings.system_resources_v1
+        || !app.policy.billing.local_quota()
+        || !app.is_admin(&actor)
+    {
         return Err(Problem::Invalid);
     }
     tokio::task::spawn_blocking(move || {
@@ -420,6 +428,38 @@ pub(crate) async fn adjust_quota(
     .map_err(|_| Problem::Storage)?
 }
 
+pub(crate) async fn set_legacy_quota(
+    app: Arc<App>,
+    actor: String,
+    target: String,
+    bytes: u64,
+) -> Result<(), Problem> {
+    if !app.policy.billing.local_quota() || !app.is_admin(&actor) {
+        return Err(Problem::Invalid);
+    }
+    tokio::task::spawn_blocking(move || {
+        let db = app.directory.lock().map_err(|_| Problem::Storage)?;
+        let budget = app.budget(&target);
+        if !db.allowed(&actor) || !db.accounts().contains_key(&target) || budget.unlimited {
+            return Err(Problem::Invalid);
+        }
+        let (period, _) = app.period().map_err(|_| Problem::Storage)?;
+        app.traffic
+            .lock()
+            .map_err(|_| Problem::Storage)?
+            .set_remaining(
+                &app.state_dir,
+                &target,
+                &period,
+                app.settings.commerce.utc_offset_minutes,
+                bytes,
+                budget.free_bytes,
+            )
+    })
+    .await
+    .map_err(|_| Problem::Storage)?
+}
+
 async fn quota(
     State(app): State<Arc<App>>,
     Path(target): Path<String>,
@@ -434,6 +474,12 @@ async fn quota(
         return StatusCode::FORBIDDEN.into_response();
     }
     let base = app.admin_path();
+    if !app.settings.system_resources_v1 {
+        if form.period.is_some() || form.request_id.is_some() || form.mode.is_some() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return result(set_legacy_quota(app, actor, target, form.bytes).await, base);
+    }
     let (period, request_id, mode) = match (form.period, form.request_id, form.mode) {
         (Some(period), Some(id), Some(mode)) => (period, id, mode),
         // Legacy browser form remains an explicit overwrite; new forms use

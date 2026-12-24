@@ -142,3 +142,36 @@ GitHub accounts keep their existing names, credentials, and traffic records.
 ## License
 
 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)
+
+### Safe standalone rollout of system resources v1
+
+The new public namespace and v1 quota adjustment receipts are **off by default**.
+The reader-first Meter can be installed with its previous configuration and
+continues the legacy account/name and overwrite quota behavior without writing
+v1 administrative journal records. A compatible SSMCP receiver must also opt
+in with `[meter].system_resources_v1 = true`; the Meter setting is top-level
+`system_resources_v1 = true`. The receiver negotiates this version through its
+authenticated Meter channel. Both peers must opt in to expose the new virtual
+namespace; the old user catalogue remains available to a legacy receiver.
+
+For an existing standalone instance, schedule a maintenance window and quiesce
+its writer. Run the new reader-first binary against the existing private
+configuration with `meter --system-resources-preflight CONFIG.toml`. This
+read-only probe holds a shared **existing** file lease and only emits version
+and boolean compatibility indicators. It checks for historical public account
+name/alias collisions and whether the journal contains the new record format.
+It is not an activation command or a complete ledger replay; normal startup
+still validates the entire ledger. A collision blocks activation and leaves
+the existing account unchanged. Resolve it with the account owner before
+trying again. The probe refuses a running writer and never prints names,
+balances, credentials or raw records.
+
+Before activation, verify the matching receiver's build and retain the new
+reader-first Meter binary as the rollback artifact. Enable the feature only
+when the owner explicitly approves the operator change. After the first v1
+adjustment, the old pre-reader binary cannot read the journal or its compacted
+snapshot. To roll back feature behavior, disable the flag with the reader-first
+or newer compatible binary and keep the complete current journal. Never
+restore an earlier traffic snapshot or truncate committed usage. The preflight
+reports `journal_requires_v1_reader` and deliberately cannot certify the
+receiver or rollback deployment.

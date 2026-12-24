@@ -91,6 +91,8 @@ struct Config {
     #[serde(default)]
     existing_ledger: bool,
     #[serde(default)]
+    system_resources_v1: bool,
+    #[serde(default)]
     banned_github_ids: BTreeSet<u64>,
     #[serde(default)]
     admin_github_ids: BTreeSet<u64>,
@@ -252,7 +254,8 @@ impl App {
             return Err("account state already has a writer".into());
         }
 
-        let directory = accounts::Directory::open(&state_dir, settings.existing_ledger)?;
+        let mut directory = accounts::Directory::open(&state_dir, settings.existing_ledger)?;
+        directory.enable_system_resources(settings.system_resources_v1)?;
         let access = access::State::open(&state_dir)?;
         let docs = docs::Repository::open(settings.docs.as_ref())?;
         let github = oauth::Github::new(settings.oauth.clone(), &settings.public_url)?;
@@ -1075,14 +1078,82 @@ fn router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+/// Requires a quiesced existing state directory. Open only existing private
+/// files and take a read-only shared lease; no create, repair, or network IO.
+fn system_resources_preflight(settings: &Config) -> Result<()> {
+    if !settings.state_dir.is_absolute()
+        || settings
+            .state_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        || settings
+            .state_dir
+            .ancestors()
+            .any(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink()))
+    {
+        return Err("invalid state directory".into());
+    }
+    let state = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&settings.state_dir)?;
+    let metadata = state.metadata()?;
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o777 != 0o700 {
+        return Err("state directory must be private".into());
+    }
+    let path = PathBuf::from(format!("/proc/self/fd/{}", state.as_raw_fd())).join("accounts.lock");
+    let lease = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    private_file(&lease)?;
+    if unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return Err("stop the existing state writer before rollout preflight".into());
+    }
+    let directory = accounts::Directory::open(&state, true)
+        .map_err(|_| "cannot validate existing account directory")?;
+    let journal_requires_v1 = traffic::TrafficLedger::requires_admin_reader(&state)
+        .map_err(|_| "cannot validate existing traffic journal format")?;
+    println!(
+        "{}",
+        serde_json::json!({
+            "system_resources_version":1,
+            "configured_enabled":settings.system_resources_v1,
+            "public_name_conflict":directory.public_name_conflict(),
+            "journal_requires_v1_reader":journal_requires_v1,
+            "receiver_compatibility_verified":false,
+            "requires_operator_receiver_and_rollback_verification":true
+        })
+    );
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let path = args.next().ok_or("usage: meter CONFIG.toml")?;
+    let first = args
+        .next()
+        .ok_or("usage: meter CONFIG.toml | meter --system-resources-preflight CONFIG.toml")?;
+    let preflight = first == "--system-resources-preflight";
+    let path = if preflight {
+        args.next().ok_or("missing preflight configuration")?
+    } else {
+        first
+    };
     if args.next().is_some() {
         return Err("usage: meter CONFIG.toml".into());
     }
-    let settings = toml::from_str(&fs::read_to_string(path)?)?;
+    let settings = if preflight {
+        toml::from_str(
+            &fs::read_to_string(path).map_err(|_| "cannot read preflight configuration")?,
+        )
+        .map_err(|_| "invalid preflight configuration")?
+    } else {
+        toml::from_str(&fs::read_to_string(path)?)?
+    };
+    if preflight {
+        return system_resources_preflight(&settings);
+    }
     let app = Arc::new(App::open(settings)?);
     if let Some(billing) = &app.commerce {
         let granted = billing.storage(|s| s.granted()).await?;

@@ -190,6 +190,14 @@ pub(super) fn dispatch(
     if !args.is_object() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if path == "/" && req.verb == "capabilities" && args == json!({}) {
+        return Ok(
+            json!({"system_resources_version":1,"enabled":app.settings.system_resources_v1}),
+        );
+    }
+    if !app.settings.system_resources_v1 {
+        return Err(StatusCode::NOT_FOUND);
+    }
     if path == PUBLIC || path.starts_with("/_users/public/") {
         if req.verb != "read" && !args.as_object().is_some_and(|a| a.is_empty()) {
             return Err(StatusCode::BAD_REQUEST);

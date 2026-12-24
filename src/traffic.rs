@@ -355,6 +355,48 @@ pub(super) struct TrafficLedger {
 }
 
 impl TrafficLedger {
+    /// Offline read-only rollout probe; never calls the repairing/writing
+    /// ledger opener or dumps account, usage or receipt data.
+    pub(super) fn requires_admin_reader(directory: &File) -> crate::Result<bool> {
+        let path =
+            PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd())).join(FILE_NAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        private_file(&file)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_JOURNAL + 1).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_JOURNAL || bytes.last() != Some(&b'\n') {
+            return Err("traffic journal needs normal reader validation before rollout".into());
+        }
+        let mut requires_v1 = false;
+        for (index, line) in bytes[..bytes.len() - 1]
+            .split(|byte| *byte == b'\n')
+            .enumerate()
+        {
+            if line.is_empty() || line.len() > if index == 0 { MAX_SNAPSHOT } else { 4096 } {
+                return Err("invalid traffic journal record size".into());
+            }
+            let record: Record =
+                serde_json::from_slice(line).map_err(|_| "invalid traffic journal record")?;
+            match record {
+                Record::Snapshot {
+                    version: 1 | 2,
+                    state,
+                } if index == 0 => {
+                    state.validate().map_err(|_| "invalid traffic snapshot")?;
+                    requires_v1 |= !state.admin_adjustments.is_empty();
+                }
+                Record::Snapshot { .. } => return Err("invalid traffic snapshot position".into()),
+                Record::AdminAdjusted { .. } if index > 0 => requires_v1 = true,
+                _ if index == 0 => return Err("traffic journal missing snapshot".into()),
+                _ => {}
+            }
+        }
+        Ok(requires_v1)
+    }
+
     #[cfg(test)]
     pub(super) fn open(directory: &File) -> crate::Result<Self> {
         Self::open_for_store(directory, false)
@@ -581,7 +623,6 @@ impl TrafficLedger {
         )
     }
 
-    #[cfg(test)]
     pub(super) fn set_remaining(
         &mut self,
         directory: &File,

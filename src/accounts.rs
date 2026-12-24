@@ -110,6 +110,7 @@ pub(super) struct Directory {
     root: PathBuf,
     db: Accounts,
     failed: bool,
+    system_resources_v1: bool,
 }
 
 impl Account {
@@ -180,11 +181,30 @@ impl Directory {
             root,
             db,
             failed: false,
+            system_resources_v1: false,
         })
     }
 
     pub(super) fn deleted(&self, subject: &str) -> bool {
         !self.failed && self.db.deleted_subjects.contains(subject)
+    }
+
+    pub(super) fn enable_system_resources(&mut self, enabled: bool) -> Result<()> {
+        if enabled && self.public_name_conflict() {
+            return Err(
+                "system resource activation blocked by historical public name collision".into(),
+            );
+        }
+        self.system_resources_v1 = enabled;
+        Ok(())
+    }
+
+    fn normalize_name(&self, raw: &str) -> std::result::Result<String, String> {
+        let name = username::normalize(raw)?;
+        if self.system_resources_v1 && name == "public" {
+            return Err("this username is reserved by the server; choose another name".into());
+        }
+        Ok(name)
     }
 
     pub(super) fn public_name_conflict(&self) -> bool {
@@ -289,7 +309,7 @@ impl Directory {
         {
             return ("verify", None);
         }
-        match username::normalize(name) {
+        match self.normalize_name(name) {
             Ok(_) => ("available", None),
             Err(reason) => ("invalid", Some(reason)),
         }
@@ -306,7 +326,7 @@ impl Directory {
         if self.matches_name(subject, name) {
             return Ok(());
         }
-        let name = username::normalize(name).map_err(|_| Problem::Invalid)?;
+        let name = self.normalize_name(name).map_err(|_| Problem::Invalid)?;
         if self.name_taken(subject, &name) {
             return Err(Problem::NameTaken);
         }
@@ -332,7 +352,7 @@ impl Directory {
         if !self.allowed(subject) {
             return Err(Problem::Invalid);
         }
-        let handle = username::normalize(handle).map_err(|_| Problem::Invalid)?;
+        let handle = self.normalize_name(handle).map_err(|_| Problem::Invalid)?;
         if self.name_taken(subject, &handle) {
             return Err(Problem::NameTaken);
         }
@@ -368,7 +388,9 @@ impl Directory {
         name: &str,
         period: &str,
     ) -> std::result::Result<(), Problem> {
-        let name = username::normalize(name.trim()).map_err(|_| Problem::Invalid)?;
+        let name = self
+            .normalize_name(name.trim())
+            .map_err(|_| Problem::Invalid)?;
         let mut account = self.account(subject);
         if account.handle.as_deref() == Some(name.as_str()) {
             return Ok(());
@@ -417,7 +439,9 @@ impl Directory {
             after_sha256: sha256(&text),
         };
         next.announcement = text;
-        append_admin_audit(&mut next, actor, change)?;
+        if self.system_resources_v1 {
+            append_admin_audit(&mut next, actor, change)?;
+        }
         self.save(next).map_err(|_| Problem::Storage)
     }
 
@@ -434,15 +458,17 @@ impl Directory {
             return Ok(());
         }
         account.banned = banned;
-        append_admin_audit(
-            &mut next,
-            actor,
-            AdminChange::Ban {
-                target: subject.into(),
-                before,
-                after: banned,
-            },
-        )?;
+        if self.system_resources_v1 {
+            append_admin_audit(
+                &mut next,
+                actor,
+                AdminChange::Ban {
+                    target: subject.into(),
+                    before,
+                    after: banned,
+                },
+            )?;
+        }
         self.save(next).map_err(|_| Problem::Storage)
     }
 
@@ -457,13 +483,15 @@ impl Directory {
         let mut next = self.db.clone();
         next.accounts.remove(subject).ok_or(Problem::Invalid)?;
         next.deleted_subjects.insert(subject.to_owned());
-        append_admin_audit(
-            &mut next,
-            actor,
-            AdminChange::Delete {
-                target: subject.into(),
-            },
-        )?;
+        if self.system_resources_v1 {
+            append_admin_audit(
+                &mut next,
+                actor,
+                AdminChange::Delete {
+                    target: subject.into(),
+                },
+            )?;
+        }
         self.save(next).map_err(|_| Problem::Storage)
     }
 

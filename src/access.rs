@@ -1013,7 +1013,7 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
         .access
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if query.op == "users" {
+    if matches!(query.op.as_str(), "users" | "users_v1") {
         let directory = app
             .directory
             .lock()
@@ -1034,7 +1034,10 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
                 "kind":"directory","mode":"0555"})
             })
             .collect::<Vec<_>>();
-        if !directory.public_name_conflict() {
+        if query.op == "users_v1"
+            && app.settings.system_resources_v1
+            && !directory.public_name_conflict()
+        {
             entries.push(
                 json!({"name":"public","path":"/_users/public","kind":"directory","mode":"0555"}),
             );

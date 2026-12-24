@@ -317,6 +317,14 @@ pub(crate) async fn account(
         Action::Quota {
             subject: target,
             bytes,
+        } if admin && app.policy.billing.local_quota() && !app.settings.system_resources_v1 => {
+            super::set_legacy_quota(app, subject, target, bytes)
+                .await
+                .map_err(problem)?;
+        }
+        Action::Quota {
+            subject: target,
+            bytes,
         } if admin && app.policy.billing.local_quota() => {
             let (period, _) = app.period().map_err(status)?;
             let id = crate::random().map_err(|_| BUSY)?;
@@ -338,7 +346,7 @@ pub(crate) async fn account(
             request_id,
             mode,
             bytes,
-        } if admin && app.policy.billing.local_quota() => {
+        } if admin && app.policy.billing.local_quota() && app.settings.system_resources_v1 => {
             let receipt = super::adjust_quota(
                 app,
                 subject,

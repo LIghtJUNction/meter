@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import base64
+import subprocess
 import hashlib
 import http.client
 import json
@@ -81,7 +82,39 @@ def checks(binary):
     cookies = {v:signed_cookie(keys["TEST_SESSION"],"gh-web1","github-"+v) for v in (ADMIN,ALICE,BOB)}
     with tempfile.TemporaryDirectory(prefix="meter-system-fixture-") as tmp:
         root=Path(tmp)
+        # Reader-first stage: original names and overwrite remain legal, no v1 writes.
         with relay(binary,root,keys) as site:
+            for actor,cookie in cookies.items():
+                assert request(site,"/account",cookie=cookie)[0]==200
+            assert request(site,"/account/settings/name",cookie=cookies[ALICE],origin=ORIGIN,fields={"name":"public"})[0]==303
+            assert request(site,BASE+"/users/"+ALICE+"/quota",cookie=cookies[ADMIN],origin=ORIGIN,fields={"bytes":50})[0]==303
+            assert request(site,BASE+"/users/"+ALICE+"/quota",cookie=cookies[ADMIN],origin=ORIGIN,fields={"bytes":50,"mode":"set","period":"2026-01","request_id":"fixture_wrong_0001"})[0]==403
+            token=access_token(site,cookies[ADMIN])
+            assert access(site,keys,token,"/","capabilities")[1]=={"system_resources_version":1,"enabled":False}
+            assert access(site,keys,token,PUBLIC,"ls")[0]==404
+            live=subprocess.run([binary,"--system-resources-preflight",root/"meter.toml"],env=keys,capture_output=True,text=True,timeout=5)
+            assert live.returncode!=0 and not live.stdout and "stop the existing state writer" in live.stderr
+
+        records=[json.loads(line) for line in (root/"state"/"traffic.jsonl").read_text().splitlines()]
+        assert not any(r["type"]=="admin_adjusted" or r.get("state",{}).get("admin_adjustments") for r in records)
+        def preflight():
+            paths=[root/"state"/name for name in ("accounts.json","traffic.jsonl","accounts.lock")]
+            before=[p.read_bytes() for p in paths]
+            result=subprocess.run([binary,"--system-resources-preflight",root/"meter.toml"],env=keys,capture_output=True,text=True,timeout=5)
+            assert result.returncode==0,result.stderr
+            assert before==[p.read_bytes() for p in paths]
+            return json.loads(result.stdout)
+        before=preflight()
+        assert before["public_name_conflict"] and not before["journal_requires_v1_reader"] and not before["receiver_compatibility_verified"]
+        with relay(binary,root,keys,policy="system_resources_v1 = true",error="historical public name collision"):
+            pass
+        # Fixture-only reset of the historical test account name; production collision
+        # must be resolved explicitly by its actual owner, not automatically by startup.
+        accounts=root/"state"/"accounts.json"
+        saved=json.loads(accounts.read_text())
+        saved["accounts"][ALICE]["handle"]="alice-fixture"
+        accounts.write_text(json.dumps(saved)); accounts.chmod(0o600)
+        with relay(binary,root,keys,policy="system_resources_v1 = true") as site:
             for actor,cookie in cookies.items():
                 assert request(site,"/account",cookie=cookie)[0]==200
             for name in ("public","PUBLIC"):
@@ -169,12 +202,16 @@ def checks(binary):
         accounts=root/"state"/"accounts.json"
         db=json.loads(accounts.read_text())
         assert [a["change"]["operation"] for a in db["admin_audit"]]==["announcement","ban"]
-        # Existing historical public name is preserved and blocks the virtual namespace.
-        db["accounts"][ALICE]["handle"]="public"
-        accounts.write_text(json.dumps(db)); accounts.chmod(0o600)
+        # Roll back functionality, not journal: the reader-first binary must still
+        # open and account for every v1 adjustment on the current ledger.
+        after=preflight()
+        assert not after["public_name_conflict"] and after["journal_requires_v1_reader"]
         with relay(binary,root,keys) as site:
-            assert access(site,keys,tokens[ADMIN],PUBLIC,"ls")[0]==409
-        assert json.loads(accounts.read_text())["accounts"][ALICE]["handle"]=="public"
+            assert access(site,keys,tokens[ADMIN],PUBLIC,"ls")[0]==404
+            assert "100 字节" in request(site,"/account",cookie=cookies[ALICE])[2]
+            assert request(site,BASE+"/users/"+ALICE+"/quota",cookie=cookies[ADMIN],origin=ORIGIN,fields={"bytes":99})[0]==303
+            assert "99 字节" in request(site,"/account",cookie=cookies[ALICE])[2]
+        assert preflight()["journal_requires_v1_reader"]
     print("PASS real Meter public/administrator: independent roles, management token, quota atomic/idempotency/concurrency/audit, collision")
 
 
