@@ -2,6 +2,7 @@
 
 mod collaboration;
 mod demo;
+mod inbox;
 mod peer;
 mod sharing;
 mod snapshot;
@@ -262,6 +263,11 @@ pub(super) fn routes(app: &App) -> Router<Arc<App>> {
         .route(&format!("{accounts}/resource"), get(resource_page))
         .route(&format!("{accounts}/profile"), get(profile_page))
         .route(&format!("{pages}/collaboration"), get(collaboration::page))
+        .merge(if crate::site::standalone(app) {
+            inbox::routes()
+        } else {
+            Router::new()
+        })
         .route(&format!("{base}/shares"), get(sharing::manage))
         .route(
             &format!("{base}/actions/{{id}}"),
@@ -678,7 +684,11 @@ fn summary_localized(action: &Action, l: crate::site::Locale) -> String {
             l,
             "撤销 {} 对 {resource} 的授权",
             "Revoke access for {} to {resource}",
-            action.spec.user.as_deref().unwrap_or("")
+            action
+                .spec
+                .user
+                .as_deref()
+                .unwrap_or(l.pick("接收人不可用", "recipient unavailable"))
         ),
         "set_password" => {
             crate::ui_format!(l, "为 {resource} 设置口令", "Set password for {resource}")
@@ -841,6 +851,13 @@ fn new_action(
         } else {
             None
         };
+        if spec.kind == "revoke" {
+            // Retain the exact immutable recipient on Action::recipient.
+            // Human-visible summary uses only an explicit current handle.
+            spec.user = recipient
+                .as_deref()
+                .and_then(|id| recipient_handle(&directory, id));
+        }
         (group, recipient)
     };
     let action = Action {
@@ -1080,6 +1097,13 @@ fn unlock_target(decision: &store::Decision, permission: Operation) -> Option<Re
     }
 }
 
+fn recipient_handle(directory: &crate::accounts::Directory, subject: &str) -> Option<String> {
+    if !directory.allowed(subject) {
+        return None;
+    }
+    directory.accounts().get(subject)?.handle.clone()
+}
+
 fn revocation_recipient(
     directory: &crate::accounts::Directory,
     grants: &[Grant],
@@ -1087,13 +1111,15 @@ fn revocation_recipient(
 ) -> Option<String> {
     grants
         .iter()
-        .find(|grant| {
-            grant.subject == name
-                || directory
+        .find(|grant| grant.subject == name)
+        .or_else(|| {
+            grants.iter().find(|grant| {
+                directory
                     .account(&grant.subject)
                     .name()
                     .eq_ignore_ascii_case(name)
-                || directory.matches_name(&grant.subject, name)
+                    || directory.matches_name(&grant.subject, name)
+            })
         })
         .map(|grant| grant.subject.clone())
 }
@@ -1838,6 +1864,12 @@ pub(super) async fn mobile_list(
     let subject = crate::mcp_oauth::management_subject(&app, &headers, &uri)
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let (_, account) = owner(&app, subject, None)?;
+    if uri.query() == Some("view=notifications") {
+        if !crate::site::standalone(&app) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        return inbox::mobile(&app, subject, account);
+    }
     if uri.query() == Some("view=account") {
         let admin = crate::manage::web_admin(&app, &headers, subject);
         let current =
@@ -1915,6 +1947,9 @@ pub(super) async fn mobile_submit(
     let subject = crate::mcp_oauth::management_subject(&app, &headers, &uri)
         .ok_or(StatusCode::UNAUTHORIZED)?
         .to_owned();
+    if uri.query() == Some("view=notifications") {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
     if uri.query() == Some("view=account") {
         let (_, account) = owner(&app, &subject, None)?;
         let admin = crate::manage::web_admin(&app, &headers, &subject);
@@ -1982,17 +2017,18 @@ async fn submit_action(
     let Some(subject) = app.subject(&headers).map(str::to_owned) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    // The visibility action remains bound to its authenticated owner, and
-    // complete() still checks the one-time action nonce and expiry.
-    let own_visibility = app.access.lock().is_ok_and(|state| {
+    // Only these owner-only actions use the verified same-origin browser
+    // navigation compatibility path. The existing confirmation still checks
+    // the one-time action nonce, exact owner, expiry and policy revision.
+    let own_review = app.access.lock().is_ok_and(|state| {
         state.actions.get(&id).is_some_and(|action| {
-            action.spec.kind == "visibility"
+            matches!(action.spec.kind.as_str(), "visibility" | "revoke")
                 && action.approver == subject
                 && action.requester == subject
                 && action.resource.owner == subject
         })
     });
-    let accepted_origin = if own_visibility {
+    let accepted_origin = if own_review {
         visibility_form_origin(&app, &headers)
     } else {
         app.check_origin(&headers)
@@ -2274,13 +2310,14 @@ async fn resource_page(
             "<section><h2>Share with a user</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>Recipient (local connection name or user@relay domain)<input name=\"user\" required maxlength=\"320\"></label><label>Permissions<select name=\"permissions\"><option value=\"r--\">Read files</option><option value=\"r-x\">Local read and execute; cross-site directory browsing only</option><option value=\"rwx\">Read, write and execute</option></select></label><label>Validity<select name=\"expires_in\"><option value=\"86400\">1 day</option><option value=\"604800\">7 days</option><option value=\"2592000\">30 days</option><option value=\"0\">Until revoked</option></select></label><button>Review authorization</button></form>"
         );
         if !view.grants.is_empty() {
-            body.push_str(l.pick("<h3>已有授权</h3><ul>", "<h3>Existing grants</h3><ul>"));
+            body.push_str(l.pick("<h3>已有授权</h3><p>撤销须再次确认，仅停止该项授权的后续使用；其他权限仍可能允许访问。已下载的文件不会被收回。</p><ul>", "<h3>Existing grants</h3><p>Review revocation to stop future use of this grant. Other permissions may still allow access. Previously downloaded files cannot be recalled.</p><ul>"));
             for grant in &view.grants {
                 let recipient = app
                     .directory
                     .lock()
-                    .map(|directory| directory.account(&grant.subject).name())
-                    .unwrap_or_default();
+                    .ok()
+                    .and_then(|directory| recipient_handle(&directory, &grant.subject))
+                    .unwrap_or_else(|| l.pick("接收人不可用", "Recipient unavailable").to_owned());
                 let _ = crate::ui_write!(
                     l,
                     body,
@@ -2288,7 +2325,7 @@ async fn resource_page(
                     "<li>{} · Permissions {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">Revoke access</button></form></li>",
                     escape(&recipient),
                     grant.permissions,
-                    escape(&recipient)
+                    escape(&grant.subject)
                 );
             }
             body.push_str("</ul>");
@@ -2333,7 +2370,13 @@ async fn resource_action(
     let Some(actor) = app.subject(&headers).map(str::to_owned) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !verify_form(&app, &headers, &form.csrf) {
+    let revoke = form.kind == "revoke";
+    let form_valid = if revoke {
+        visibility_form_origin(&app, &headers) && verify_form_csrf(&app, &headers, &form.csrf)
+    } else {
+        verify_form(&app, &headers, &form.csrf)
+    };
+    if !form_valid {
         return StatusCode::FORBIDDEN.into_response();
     }
     let (mut resource, name) = match resource_from_query(
@@ -2348,6 +2391,9 @@ async fn resource_action(
         Ok(value) => value,
         Err(status) => return status.into_response(),
     };
+    if revoke && resource.owner != actor {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let token = match browser_token(&app, &actor, &headers) {
         Ok(value) => value,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),

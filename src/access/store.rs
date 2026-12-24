@@ -545,6 +545,39 @@ impl Store {
             })
     }
 
+    /// List only the authenticated owner's explicit grants. Bounded, ordered
+    /// projection of the authoritative store; never inherited or invented grants.
+    pub(super) fn owner_grants(
+        &self,
+        owner: &str,
+        offset: usize,
+        limit: usize,
+        now: u64,
+    ) -> crate::Result<(Vec<(Resource, Grant)>, bool)> {
+        if self.failed || !valid_subject(owner) {
+            return Err(invalid("access store unavailable"));
+        }
+        let mut rows = self
+            .state
+            .rules
+            .iter()
+            .filter(|(resource, _)| resource.owner == owner)
+            .flat_map(|(resource, policy)| {
+                policy
+                    .grants
+                    .iter()
+                    .filter(move |grant| active(grant, now))
+                    .map(move |grant| (resource, grant))
+            })
+            .skip(offset)
+            .take(limit + 1)
+            .map(|(resource, grant)| (resource.clone(), grant.clone()))
+            .collect::<Vec<_>>();
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        Ok((rows, more))
+    }
+
     pub fn revision(&self) -> u64 {
         self.state.revision
     }
@@ -1298,6 +1331,90 @@ mod tests {
                 store.revision(),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn owner_grant_projection_tracks_revoke_and_excludes_foreign_or_expired() {
+        let fixture = TestDirectory::new();
+        let mut store = fixture.store();
+        let clock = crate::commerce::now() + 120;
+        share(&mut store, "/docs/a", "alice", READ);
+        share(&mut store, "/docs/b", "bob", WRITE);
+        let target = Resource {
+            owner: "other".into(),
+            ..resource("/secret")
+        };
+        store
+            .grant(
+                "other",
+                &target,
+                Grant {
+                    subject: "alice".into(),
+                    permissions: READ,
+                    expires_at: 0,
+                    permission_version: PERMISSION_VERSION,
+                },
+                store.revision(),
+            )
+            .unwrap();
+        store
+            .grant(
+                "owner",
+                &resource("/expired"),
+                Grant {
+                    subject: "alice".into(),
+                    permissions: READ,
+                    expires_at: clock - 60,
+                    permission_version: PERMISSION_VERSION,
+                },
+                store.revision(),
+            )
+            .unwrap();
+        let (rows, more) = store.owner_grants("owner", 0, 1, clock).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0.path, "/docs/a");
+        assert!(more);
+        let (rows, more) = store.owner_grants("owner", 1, 1, clock).unwrap();
+        assert_eq!(rows[0].0.path, "/docs/b");
+        assert!(!more);
+        assert_eq!(
+            store.owner_grants("alice", 0, 100, clock).unwrap().0.len(),
+            0
+        );
+        let stale = store.revision() - 1;
+        assert!(
+            store
+                .revoke("other", &resource("/docs/a"), "alice", store.revision())
+                .is_err()
+        );
+        assert!(
+            store
+                .revoke("owner", &resource("/docs/a"), "alice", stale)
+                .is_err()
+        );
+        store
+            .revoke("owner", &resource("/docs/a"), "alice", store.revision())
+            .unwrap();
+        assert_eq!(
+            store.owner_grants("owner", 0, 100, clock).unwrap().0.len(),
+            1
+        );
+        assert!(
+            store
+                .revoke("owner", &resource("/docs/a"), "alice", store.revision())
+                .is_err()
+        );
+        drop(store);
+        assert_eq!(
+            fixture
+                .store()
+                .owner_grants("owner", 0, 100, clock)
+                .unwrap()
+                .0[0]
+                .0
+                .path,
+            "/docs/b"
+        );
     }
 
     #[test]

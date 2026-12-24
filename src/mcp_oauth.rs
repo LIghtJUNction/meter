@@ -1963,7 +1963,9 @@ pub(super) fn management_subject<'a>(
         });
     let subject = match uri.query() {
         Some("view=account") => account,
-        None => account.or_else(|| verify_management(&app.sessions, token, &audience)),
+        None | Some("view=notifications") => {
+            account.or_else(|| verify_management(&app.sessions, token, &audience))
+        }
         _ => None,
     }?;
     app.allowed(subject).then_some(subject)

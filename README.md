@@ -140,3 +140,27 @@ GitHub accounts keep their existing names, credentials, and traffic records.
 ## License
 
 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)
+
+### Current notifications and granted access (standalone)
+
+Use `/account/notifications` to see your own pending and recently handled human
+approval requests. The list is derived from current authorization records, not
+a durable mail archive: expired records and restarts may remove entries. The
+counter means pending decisions, not unseen messages. Reviewing a row does not
+approve it. Device requests remain in the existing authorized phone approval
+flow; the notification list does not include device codes or decision handles.
+
+An already consented management bearer can GET
+`/oauth/mobile?view=notifications`. This returns `account`, `notifications`,
+`pending_count`, and `has_more`; each row has `kind`, `status`, `title`,
+`expires_at`, and the same-relay `review_url` (null for device sign-in).
+Maximum 100 recent rows, pending first; no state-changing method or new scope.
+Existing clients can use their existing approvals list, including device
+review, if a relay does not yet implement this view.
+
+Use `/account/grants` to list your explicit, unexpired local grants. Select the
+resource to review its existing revoke form. Revocation still requires the
+current owner and confirmation; it stops subsequent use of that grant but does
+not remove other independent permissions or previously downloaded data. A
+request already admitted before revocation may complete. No token or global
+account revocation is implied.
