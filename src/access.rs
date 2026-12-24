@@ -1948,17 +1948,18 @@ async fn submit_action(
     let Some(subject) = app.subject(&headers).map(str::to_owned) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    // The visibility action remains bound to its authenticated owner, and
-    // complete() still checks the one-time action nonce and expiry.
-    let own_visibility = app.access.lock().is_ok_and(|state| {
+    // Only these owner-only actions use the verified same-origin browser
+    // navigation compatibility path. The existing confirmation still checks
+    // the one-time action nonce, exact owner, expiry and policy revision.
+    let own_review = app.access.lock().is_ok_and(|state| {
         state.actions.get(&id).is_some_and(|action| {
-            action.spec.kind == "visibility"
+            matches!(action.spec.kind.as_str(), "visibility" | "revoke")
                 && action.approver == subject
                 && action.requester == subject
                 && action.resource.owner == subject
         })
     });
-    let accepted_origin = if own_visibility {
+    let accepted_origin = if own_review {
         visibility_form_origin(&app, &headers)
     } else {
         app.check_origin(&headers)
@@ -2299,7 +2300,13 @@ async fn resource_action(
     let Some(actor) = app.subject(&headers).map(str::to_owned) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !verify_form(&app, &headers, &form.csrf) {
+    let revoke = form.kind == "revoke";
+    let form_valid = if revoke {
+        visibility_form_origin(&app, &headers) && verify_form_csrf(&app, &headers, &form.csrf)
+    } else {
+        verify_form(&app, &headers, &form.csrf)
+    };
+    if !form_valid {
         return StatusCode::FORBIDDEN.into_response();
     }
     let (mut resource, name) = match resource_from_query(
@@ -2314,6 +2321,9 @@ async fn resource_action(
         Ok(value) => value,
         Err(status) => return status.into_response(),
     };
+    if revoke && resource.owner != actor {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let token = match browser_token(&app, &actor, &headers) {
         Ok(value) => value,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
