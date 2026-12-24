@@ -52,6 +52,7 @@ struct AdminForm {
 #[serde(deny_unknown_fields)]
 struct UserForm {
     csrf: String,
+    review: String,
     email: Option<String>,
     confirm: String,
 }
@@ -132,7 +133,11 @@ async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap
     if !db.allowed(subject) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let verified = db.email_generation(subject).is_some();
+    let Some(review) = db.notification_review(subject) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let mailbox = db.notification_mailbox_summary(subject);
+    let verified = mailbox.is_some();
     let opted_in = db.notification_email_opted_in(subject);
     drop(db);
     let Ok(csrf) = form_csrf(&app, &headers) else {
@@ -142,7 +147,7 @@ async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap
     let title = l.pick("通知设置", "Notification preferences");
     let checked = if opted_in { "checked" } else { "" };
     let dis = if verified { "" } else { "disabled" };
-    document(&app,title,&format!("<h1>{title}</h1><p>{}</p><p>{}</p><form method=\"post\" action=\"/account/notification-settings\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {checked} {dis}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",l.pick("邮件仅向本人已验证的绑定邮箱发送。可随时取消，重新绑定邮箱后须重新同意。当前投递功能尚未启用。","Email is limited to your own verified linked address. Opt out any time; relinking requires fresh consent. Delivery is not yet available."),if verified {l.pick("已验证邮箱","Verified email linked")} else {l.pick("请先绑定并验证邮箱。","Link and verify an email first.")},escape(&csrf),l.pick("同意接收授权请求相关邮件","Opt in to approval-related email"),l.pick("确认保存我的选择","Confirm my choice"),l.pick("保存","Save")))
+    document(&app,title,&format!("<h1>{title}</h1><p>{}</p><p>{}</p><form method=\"post\" action=\"/account/notification-settings\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"review\" value=\"{}\"><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {checked} {dis}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",l.pick("邮件仅向本人已验证的绑定邮箱发送。可随时取消，重新绑定邮箱后须重新同意。当前投递功能尚未启用。","Email is limited to your own verified linked address. Opt out any time; relinking requires fresh consent. Delivery is not yet available."),mailbox.map(|m|format!("{} · {}",l.pick("已验证邮箱","Verified email linked"),escape(&m))).unwrap_or_else(||l.pick("请先绑定并验证邮箱。","Link and verify an email first.").to_owned()),escape(&csrf),escape(&review),l.pick("同意接收授权请求相关邮件","Opt in to approval-related email"),l.pick("确认保存我的选择","Confirm my choice"),l.pick("保存","Save")))
 }
 
 async fn user_save(
@@ -170,7 +175,10 @@ async fn user_save(
         if !db.allowed(&subject) || (email && db.email_generation(&subject).is_none()) {
             return Err(StatusCode::FORBIDDEN);
         }
-        db.set_notification_email_opt_in(&subject, email)
+        if db.notification_review(&subject).as_deref() != Some(form.review.as_str()) {
+            return Err(StatusCode::CONFLICT);
+        }
+        db.set_notification_email_opt_in(&subject, email, &form.review)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
     })
     .await;

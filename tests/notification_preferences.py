@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fixture admin/own preference checks; no mail provider or real addresses."""
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -28,7 +29,7 @@ def main(binary):
             status,_,body=site.request(path,admin)
             assert status==200 and 'name="in_app" value="yes" checked' in body and 'name="email" value="yes" checked' not in body
             csrf=CSRF.search(body)[1]
-            fields={"csrf":csrf,"confirm":"yes","email":"yes"}
+            fields={"csrf":csrf,"review":review,"confirm":"yes","email":"yes"}
             assert request_http(site,path,user,fields,origin)[0]==403
             assert request_http(site,path,admin,fields,[("Origin","https://foreign.invalid")])[0]==403
             assert request_http(site,path,admin,{**fields,"csrf":"bad"},origin)[0]==403
@@ -47,10 +48,11 @@ def main(binary):
             action,nonce=begin(site,user,False,origin,read_profile(site,user,True))
             assert site.request(action,user)[0]==200
             assert request_http(site,action,user,{"csrf":nonce,"decision":"reject"},origin)[0]==200
-            body=site.request(own,user)[2];csrf=CSRF.search(body)[1]
+            body=site.request(own,user)[2];csrf=CSRF.search(body)[1];review=re.search(r'name="review" value="([^"]+)"',body)[1]
             assert "请先绑定并验证邮箱" in body
+            assert request_http(site,own,user,{"csrf":csrf,"review":"a"*64,"confirm":"yes"},origin)[0]==409
             assert request_http(site,own,user,{"csrf":csrf,"confirm":"yes","email":"yes"},origin)[0]==403
-            assert request_http(site,own,user,{"csrf":csrf,"confirm":"yes"},origin)[0]==303
+            assert request_http(site,own,user,{"csrf":csrf,"review":review,"confirm":"yes"},origin)[0]==303
         finally:site.close()
     print("PASS admin channel isolation, explicit confirmation, duplicate guard, unverified account opt-out, and approvals unchanged")
 if __name__=="__main__":main(Path(sys.argv[1]).resolve())

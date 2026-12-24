@@ -66,6 +66,8 @@ pub(super) struct Account {
     verified_login_email: Option<VerifiedEmail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notification_email_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_email_revision: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "BTreeSet::is_empty",
@@ -300,6 +302,7 @@ impl Directory {
             .get_mut(subject)
             .ok_or("registered account required")?;
         account.notification_email_generation = None;
+        account.notification_email_revision = Some(random()?);
         account.verified_login_email = match address {
             Some(address) => Some(VerifiedEmail {
                 address,
@@ -338,13 +341,62 @@ impl Directory {
             .is_some_and(|a| a.notification_email_generation.as_deref() == Some(generation))
     }
 
+    /// A review digest binds the exact current verified mailbox generation and
+    /// consent revision. The browser never receives the raw generation.
+    pub(super) fn notification_review(&self, subject: &str) -> Option<String> {
+        if !self.allowed(subject) {
+            return None;
+        }
+        let a = self.db.accounts.get(subject)?;
+        let binding = a
+            .verified_login_email
+            .as_ref()
+            .map(|e| e.generation.as_str())
+            .unwrap_or("");
+        let revision = a.notification_email_revision.as_deref().unwrap_or("");
+        let payload = format!("{subject}\0{binding}\0{revision}");
+        Some(
+            data_encoding::HEXLOWER
+                .encode(ring::digest::digest(&ring::digest::SHA256, payload.as_bytes()).as_ref()),
+        )
+    }
+
+    pub(super) fn notification_mailbox_summary(&self, subject: &str) -> Option<String> {
+        if !self.allowed(subject) {
+            return None;
+        }
+        let address = &self
+            .db
+            .accounts
+            .get(subject)?
+            .verified_login_email
+            .as_ref()?
+            .address;
+        let (local, domain) = address.split_once('@')?;
+        Some(format!("{}•••@{domain}", local.chars().next()?))
+    }
+
+    /// Internal delivery epoch. Relink, opt-out and new opt-in change it, so
+    /// queued intents for a prior consent cannot be resumed.
+    pub(super) fn notification_consent_epoch(&self, subject: &str) -> Option<&str> {
+        if !self.notification_email_opted_in(subject) {
+            return None;
+        }
+        self.db
+            .accounts
+            .get(subject)?
+            .notification_email_revision
+            .as_deref()
+    }
+
     pub(super) fn set_notification_email_opt_in(
         &mut self,
         subject: &str,
         enabled: bool,
+        expected: &str,
     ) -> Result<()> {
-        if !self.allowed(subject) || !self.db.accounts.contains_key(subject) {
-            return Err("registered account required".into());
+        if self.notification_review(subject).as_deref() != Some(expected) {
+            return Err("notification consent review expired".into());
         }
         let generation = if enabled {
             Some(
@@ -356,10 +408,17 @@ impl Directory {
             None
         };
         let mut next = self.db.clone();
-        next.accounts
+        let account = next
+            .accounts
             .get_mut(subject)
-            .ok_or("registered account required")?
-            .notification_email_generation = generation;
+            .ok_or("registered account required")?;
+        if account.notification_email_generation == generation
+            && account.notification_email_revision.is_some()
+        {
+            return Ok(());
+        }
+        account.notification_email_generation = generation;
+        account.notification_email_revision = Some(random()?);
         self.save(next)
     }
 
@@ -664,10 +723,14 @@ mod notification_preference_tests {
             db.notification_channels().unwrap(),
             NotificationChannels::default()
         );
-        assert!(db.set_notification_email_opt_in("123", true).is_err());
+        assert!(
+            db.set_notification_email_opt_in("123", true, &db.notification_review("123").unwrap())
+                .is_err()
+        );
         db.set_login_email("123", Some("fixture@example.invalid".into()))
             .unwrap();
-        db.set_notification_email_opt_in("123", true).unwrap();
+        db.set_notification_email_opt_in("123", true, &db.notification_review("123").unwrap())
+            .unwrap();
         assert!(db.notification_email_opted_in("123"));
         assert!(!db.notification_email_opted_in("456"));
         db.set_notification_channels(NotificationChannels {
@@ -685,14 +748,37 @@ mod notification_preference_tests {
                 email: true
             }
         );
+        let old_review = db.notification_review("123").unwrap();
+        let old_epoch = db.notification_consent_epoch("123").unwrap().to_owned();
         db.set_login_email("123", Some("fixture@example.invalid".into()))
             .unwrap();
+        assert!(
+            db.set_notification_email_opt_in("123", true, &old_review)
+                .is_err()
+        );
         assert!(!db.notification_email_opted_in("123"));
-        db.set_notification_email_opt_in("123", true).unwrap();
-        db.set_notification_email_opt_in("123", false).unwrap();
+        db.set_notification_email_opt_in("123", true, &db.notification_review("123").unwrap())
+            .unwrap();
+        let opted_review = db.notification_review("123").unwrap();
+        let opted_epoch = db.notification_consent_epoch("123").unwrap().to_owned();
+        assert_ne!(old_epoch, opted_epoch);
+        db.set_notification_email_opt_in("123", false, &opted_review)
+            .unwrap();
         assert!(!db.notification_email_opted_in("123"));
+        assert!(db.notification_consent_epoch("123").is_none());
+        assert!(
+            db.set_notification_email_opt_in("123", true, &opted_review)
+                .is_err()
+        );
+        db.set_notification_email_opt_in("123", true, &db.notification_review("123").unwrap())
+            .unwrap();
+        assert_ne!(db.notification_consent_epoch("123").unwrap(), opted_epoch);
+
         db.set_login_email("123", None).unwrap();
-        assert!(db.set_notification_email_opt_in("123", true).is_err());
+        assert!(
+            db.set_notification_email_opt_in("123", true, &db.notification_review("123").unwrap())
+                .is_err()
+        );
         drop(db);
         fs::remove_dir_all(root).unwrap();
     }
