@@ -344,15 +344,58 @@ fn form_csrf(app: &App, headers: &HeaderMap) -> Result<String> {
     )
 }
 
-fn verify_form(app: &App, headers: &HeaderMap, token: &str) -> bool {
+// Chromium can serialize the Origin of a same-origin navigation as null
+// when the form page is served with Referrer-Policy: no-referrer. Keep
+// exact Origin as the normal path and accept only an unambiguous browser
+// navigation for this specific visibility workflow. The two existing CSRF
+// checks and authenticated owner/action checks still govern each POST.
+fn visibility_form_origin(app: &App, headers: &HeaderMap) -> bool {
+    if ["sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest"]
+        .into_iter()
+        .any(|name| headers.get_all(name).iter().count() > 1)
+    {
+        return false;
+    }
+    if app.check_origin(headers) {
+        return true;
+    }
+    // The compatibility branch is limited to the configured standalone
+    // authority. It is not available on other hosts or the hosted relay.
+    let mut hosts = headers.get_all(header::HOST).iter();
+    if hosted(app)
+        || !hosts.next().is_some_and(|host| {
+            host.to_str().is_ok_and(|value| {
+                value.eq_ignore_ascii_case(app.settings.public_url.trim_start_matches("https://"))
+            })
+        })
+        || hosts.next().is_some()
+    {
+        return false;
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin = origins.next();
+    let unique = |name: &'static str, expected: &'static str| {
+        let mut values = headers.get_all(name).iter();
+        values.next().is_some_and(|value| value == expected) && values.next().is_none()
+    };
+    origins.next().is_none()
+        && origin.is_none_or(|value| value == "null")
+        && unique("sec-fetch-site", "same-origin")
+        && unique("sec-fetch-mode", "navigate")
+        && unique("sec-fetch-dest", "document")
+}
+
+fn verify_form_csrf(app: &App, headers: &HeaderMap, token: &str) -> bool {
     let Some(cookie) = crate::portal::cookie(headers, crate::portal::COOKIE) else {
         return false;
     };
-    app.check_origin(headers)
-        && app
-            .sessions
-            .verify(token)
-            .is_some_and(|(kind, value)| kind == "access-form1" && value == hash(cookie.as_bytes()))
+    app.sessions
+        .verify(token)
+        .is_some_and(|(kind, value)| kind == "access-form1" && value == hash(cookie.as_bytes()))
+}
+
+fn verify_form(app: &App, headers: &HeaderMap, token: &str) -> bool {
+    app.check_origin(headers) && verify_form_csrf(app, headers, token)
 }
 
 fn receiver_key(subject: &str) -> String {
@@ -1779,8 +1822,27 @@ async fn submit_action(
     let Some(subject) = app.subject(&headers).map(str::to_owned) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !app.check_origin(&headers) {
-        return StatusCode::FORBIDDEN.into_response();
+    // The visibility action remains bound to its authenticated owner, and
+    // complete() still checks the one-time action nonce and expiry.
+    let own_visibility = app.access.lock().is_ok_and(|state| {
+        state.actions.get(&id).is_some_and(|action| {
+            action.spec.kind == "visibility"
+                && action.approver == subject
+                && action.requester == subject
+                && action.resource.owner == subject
+        })
+    });
+    let accepted_origin = if own_visibility {
+        visibility_form_origin(&app, &headers)
+    } else {
+        app.check_origin(&headers)
+    };
+    if !accepted_origin {
+        return failure(
+            &app,
+            StatusCode::FORBIDDEN,
+            "确认来源校验未通过。请通过本站重新打开请求。",
+        );
     }
     let task_app = app.clone();
     let submission = {
@@ -2235,9 +2297,24 @@ async fn profile_action(
     let Some(actor) = app.subject(&headers).map(str::to_owned) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    if !verify_form(&app, &headers, &form.csrf) {
-        return StatusCode::FORBIDDEN.into_response();
+    if !visibility_form_origin(&app, &headers) || !verify_form_csrf(&app, &headers, &form.csrf) {
+        return failure(
+            &app,
+            StatusCode::FORBIDDEN,
+            "表单来源或会话校验未通过。请返回挂载资源，重新打开可见性设置。",
+        );
     }
+    let visible = match form.visible.as_deref() {
+        Some("yes") => true,
+        None => false,
+        Some(_) => {
+            return failure(
+                &app,
+                StatusCode::BAD_REQUEST,
+                "可见性选项无效。请重新打开设置。",
+            );
+        }
+    };
     let token = match browser_token(&app, &actor, &headers) {
         Ok(value) => value,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -2266,7 +2343,7 @@ async fn profile_action(
             name,
             ActionSpec {
                 kind: "visibility".into(),
-                visible: Some(form.visible.as_deref() == Some("yes")),
+                visible: Some(visible),
                 ..Default::default()
             },
         )
