@@ -19,11 +19,35 @@ const MAX_NOTICE_CHARS: usize = 2048;
 struct Accounts {
     #[serde(default)]
     announcement: String,
+    #[serde(default, skip_serializing_if = "NotificationChannels::is_default")]
+    notification_channels: NotificationChannels,
     accounts: BTreeMap<String, Account>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     deleted_subjects: BTreeSet<String>,
     #[serde(flatten)]
     previous_fields: BTreeMap<String, Value>,
+}
+
+/// Notification channel preferences, not approval permissions. Defaults preserve
+/// the existing in-app view and require explicit administrative mail enablement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NotificationChannels {
+    pub(super) in_app: bool,
+    pub(super) email: bool,
+}
+impl Default for NotificationChannels {
+    fn default() -> Self {
+        Self {
+            in_app: true,
+            email: false,
+        }
+    }
+}
+impl NotificationChannels {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -40,6 +64,8 @@ pub(super) struct Account {
     pub(super) lmm_user: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     verified_login_email: Option<VerifiedEmail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_email_generation: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "BTreeSet::is_empty",
@@ -273,6 +299,7 @@ impl Directory {
             .accounts
             .get_mut(subject)
             .ok_or("registered account required")?;
+        account.notification_email_generation = None;
         account.verified_login_email = match address {
             Some(address) => Some(VerifiedEmail {
                 address,
@@ -280,6 +307,59 @@ impl Directory {
             }),
             None => None,
         };
+        self.save(next)
+    }
+
+    pub(super) fn notification_channels(&self) -> Result<NotificationChannels> {
+        if self.failed {
+            return Err("account directory unavailable".into());
+        }
+        Ok(self.db.notification_channels)
+    }
+
+    pub(super) fn set_notification_channels(
+        &mut self,
+        channels: NotificationChannels,
+    ) -> Result<()> {
+        let mut next = self.db.clone();
+        next.notification_channels = channels;
+        self.save(next)
+    }
+
+    /// Consent is bound to one verified mailbox generation; rebind/unbind
+    /// automatically revokes old consent, including queued delivery eligibility.
+    pub(super) fn notification_email_opted_in(&self, subject: &str) -> bool {
+        let Some(generation) = self.email_generation(subject) else {
+            return false;
+        };
+        self.db
+            .accounts
+            .get(subject)
+            .is_some_and(|a| a.notification_email_generation.as_deref() == Some(generation))
+    }
+
+    pub(super) fn set_notification_email_opt_in(
+        &mut self,
+        subject: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        if !self.allowed(subject) || !self.db.accounts.contains_key(subject) {
+            return Err("registered account required".into());
+        }
+        let generation = if enabled {
+            Some(
+                self.email_generation(subject)
+                    .ok_or("verified email required")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let mut next = self.db.clone();
+        next.accounts
+            .get_mut(subject)
+            .ok_or("registered account required")?
+            .notification_email_generation = generation;
         self.save(next)
     }
 
@@ -565,4 +645,55 @@ fn notice(text: &str) -> std::result::Result<String, Problem> {
         return Err(Problem::Invalid);
     }
     Ok(text.trim().to_owned())
+}
+
+#[cfg(test)]
+mod notification_preference_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn notification_preferences_persist_and_rebinding_invalidates_consent() {
+        let root = std::env::temp_dir().join(format!("meter-notify-prefs-{}", random().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let file = File::open(&root).unwrap();
+        let mut db = Directory::open(&file, false).unwrap();
+        db.register("123").unwrap();
+        db.register("456").unwrap();
+        assert_eq!(
+            db.notification_channels().unwrap(),
+            NotificationChannels::default()
+        );
+        assert!(db.set_notification_email_opt_in("123", true).is_err());
+        db.set_login_email("123", Some("fixture@example.invalid".into()))
+            .unwrap();
+        db.set_notification_email_opt_in("123", true).unwrap();
+        assert!(db.notification_email_opted_in("123"));
+        assert!(!db.notification_email_opted_in("456"));
+        db.set_notification_channels(NotificationChannels {
+            in_app: false,
+            email: true,
+        })
+        .unwrap();
+        drop(db);
+        let mut db = Directory::open(&file, true).unwrap();
+        assert!(db.notification_email_opted_in("123"));
+        assert_eq!(
+            db.notification_channels().unwrap(),
+            NotificationChannels {
+                in_app: false,
+                email: true
+            }
+        );
+        db.set_login_email("123", Some("fixture@example.invalid".into()))
+            .unwrap();
+        assert!(!db.notification_email_opted_in("123"));
+        db.set_notification_email_opt_in("123", true).unwrap();
+        db.set_notification_email_opt_in("123", false).unwrap();
+        assert!(!db.notification_email_opted_in("123"));
+        db.set_login_email("123", None).unwrap();
+        assert!(db.set_notification_email_opt_in("123", true).is_err());
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

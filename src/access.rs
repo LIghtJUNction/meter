@@ -3,6 +3,7 @@
 mod collaboration;
 mod demo;
 mod inbox;
+mod notification_preferences;
 mod peer;
 mod sharing;
 mod snapshot;
@@ -264,7 +265,7 @@ pub(super) fn routes(app: &App) -> Router<Arc<App>> {
         .route(&format!("{accounts}/profile"), get(profile_page))
         .route(&format!("{pages}/collaboration"), get(collaboration::page))
         .merge(if crate::site::standalone(app) {
-            inbox::routes()
+            inbox::routes().merge(notification_preferences::routes())
         } else {
             Router::new()
         })

@@ -265,14 +265,22 @@ async fn admin(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     } else {
         ""
     };
+    let notification_link = if crate::site::standalone(&app) {
+        l.pick(
+            r#"<p><a href="/account/admin/notifications">通知渠道</a></p>"#,
+            r#"<p><a href="/account/admin/notifications">Notification channels</a></p>"#,
+        )
+    } else {
+        ""
+    };
     let mut html = crate::ui_format!(
         l,
         r#"<h1>用户管理</h1><p>当前模式 · {mode}</p>
-        {skills}
+        {skills}{notification_link}
         <h2>服务器公告</h2><form method="post" action="{base}/announcement"><label>公告<br><textarea name="text" rows="5" cols="45" maxlength="2048">{announcement}</textarea></label><br><button>发布公告</button></form>
         <h2>账号</h2><div class="table-scroll"><table><thead><tr><th>用户名</th><th>账号标识</th><th>状态</th><th>本月剩余额度</th><th>操作</th></tr></thead><tbody>"#,
         r#"<h1>User administration</h1><p>Current mode · {mode}</p>
-        {skills}
+        {skills}{notification_link}
         <h2>Server notice</h2><form method="post" action="{base}/announcement"><label>Notice<br><textarea name="text" rows="5" cols="45" maxlength="2048">{announcement}</textarea></label><br><button>Publish notice</button></form>
         <h2>Account</h2><div class="table-scroll"><table><thead><tr><th>Username</th><th>Account identifier</th><th>Status</th><th>Remaining quota this month</th><th>Actions</th></tr></thead><tbody>"#
     );

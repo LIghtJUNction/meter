@@ -1,0 +1,178 @@
+//! Standalone notification-channel preferences. This stage deliberately has no
+//! mail dispatcher or arbitrary recipient/address input. Existing approvals remain separate.
+use super::*;
+use crate::accounts::NotificationChannels;
+
+pub(super) fn routes() -> Router<Arc<App>> {
+    Router::new()
+        .route(
+            "/account/notification-settings",
+            get(user_page).post(user_save),
+        )
+        .route(
+            "/account/admin/notifications",
+            get(admin_page).post(admin_save),
+        )
+}
+
+pub(super) fn channels(app: &App) -> std::result::Result<NotificationChannels, StatusCode> {
+    app.directory
+        .try_lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .notification_channels()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn admin_subject<'a>(
+    app: &App,
+    headers: &'a HeaderMap,
+) -> std::result::Result<&'a str, StatusCode> {
+    let subject = app.subject(headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    if !crate::manage::web_admin(app, headers, subject)
+        || crate::email_auth::primary(app, headers) != Some(subject)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(subject)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminForm {
+    csrf: String,
+    in_app: Option<String>,
+    email: Option<String>,
+    confirm: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserForm {
+    csrf: String,
+    email: Option<String>,
+    confirm: String,
+}
+
+fn flag(value: Option<&str>) -> std::result::Result<bool, StatusCode> {
+    match value {
+        None => Ok(false),
+        Some("yes") => Ok(true),
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn admin_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> Response {
+    if let Err(status) = admin_subject(&app, &headers) {
+        return status.into_response();
+    }
+    let Ok(flags) = channels(&app) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let Ok(csrf) = form_csrf(&app, &headers) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let l = crate::site::Locale::current();
+    let title = l.pick("通知渠道", "Notification channels");
+    let inapp = if flags.in_app { "checked" } else { "" };
+    let email = if flags.email { "checked" } else { "" };
+    document(&app,title,&format!("<h1>{title}</h1><p>{}</p><form method=\"post\" action=\"/account/admin/notifications\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"in_app\" value=\"yes\" {inapp}>{}</label><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {email}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
+        l.pick("独立设置通知渠道，不会修改任何授权。邮件开关仅保存配置，投递服务尚未启用。","Set channels independently; no approval permissions change. The email switch stores a preference only; delivery is not yet available."),
+        escape(&csrf),l.pick("站内通知","In-app notifications"),l.pick("允许邮件通知（待投递功能）","Permit email notifications (delivery pending)"),l.pick("确认更新渠道设置","Confirm channel settings"),l.pick("保存","Save")))
+}
+
+async fn admin_save(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Form(form): Form<AdminForm>,
+) -> Response {
+    let subject = match admin_subject(&app, &headers) {
+        Ok(s) => s.to_owned(),
+        Err(status) => return status.into_response(),
+    };
+    if !verify_form(&app, &headers, &form.csrf) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if form.confirm != "yes" {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let (Ok(in_app), Ok(email)) = (flag(form.in_app.as_deref()), flag(form.email.as_deref()))
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut db = app
+            .directory
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !db.allowed(&subject) || !app.is_admin(&subject) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        db.set_notification_channels(NotificationChannels { in_app, email })
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => Redirect::to("/account/admin/notifications").into_response(),
+        Ok(Err(status)) => status.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> Response {
+    let Some(subject) = app.subject(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let db = match app.directory.try_lock() {
+        Ok(d) => d,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    if !db.allowed(subject) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let verified = db.email_generation(subject).is_some();
+    let opted_in = db.notification_email_opted_in(subject);
+    drop(db);
+    let Ok(csrf) = form_csrf(&app, &headers) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let l = crate::site::Locale::current();
+    let title = l.pick("通知设置", "Notification preferences");
+    let checked = if opted_in { "checked" } else { "" };
+    let dis = if verified { "" } else { "disabled" };
+    document(&app,title,&format!("<h1>{title}</h1><p>{}</p><p>{}</p><form method=\"post\" action=\"/account/notification-settings\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {checked} {dis}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",l.pick("邮件仅向本人已验证的绑定邮箱发送。可随时取消，重新绑定邮箱后须重新同意。当前投递功能尚未启用。","Email is limited to your own verified linked address. Opt out any time; relinking requires fresh consent. Delivery is not yet available."),if verified {l.pick("已验证邮箱","Verified email linked")} else {l.pick("请先绑定并验证邮箱。","Link and verify an email first.")},escape(&csrf),l.pick("同意接收授权请求相关邮件","Opt in to approval-related email"),l.pick("确认保存我的选择","Confirm my choice"),l.pick("保存","Save")))
+}
+
+async fn user_save(
+    ExtractState(app): ExtractState<Arc<App>>,
+    headers: HeaderMap,
+    Form(form): Form<UserForm>,
+) -> Response {
+    let Some(subject) = app.subject(&headers).map(str::to_owned) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if !verify_form(&app, &headers, &form.csrf) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if form.confirm != "yes" {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(email) = flag(form.email.as_deref()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut db = app
+            .directory
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !db.allowed(&subject) || (email && db.email_generation(&subject).is_none()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        db.set_notification_email_opt_in(&subject, email)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => Redirect::to("/account/notification-settings").into_response(),
+        Ok(Err(status)) => status.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}

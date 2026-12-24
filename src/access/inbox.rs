@@ -84,9 +84,14 @@ pub(super) fn mobile(
     subject: &str,
     account: String,
 ) -> std::result::Result<Json<Value>, StatusCode> {
-    let (items, pending, more) = rows(app, subject)?;
+    let enabled = notification_preferences::channels(app)?.in_app;
+    let (items, pending, more) = if enabled {
+        rows(app, subject)?
+    } else {
+        (Vec::new(), 0, false)
+    };
     Ok(Json(
-        json!({"account":account,"notifications":items,"pending_count":pending,"has_more":more}),
+        json!({"account":account,"notifications":items,"pending_count":pending,"has_more":more,"in_app_enabled":enabled}),
     ))
 }
 
@@ -96,6 +101,14 @@ async fn web(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> R
     };
     if let Err(status) = owner(&app, subject, None) {
         return status.into_response();
+    }
+    match notification_preferences::channels(&app) {
+        Ok(channels) if !channels.in_app => {
+            let l = crate::site::Locale::current();
+            return private(document(&app,l.pick("通知","Notifications"),l.pick("<h1>通知</h1><p>管理员已关闭站内通知展示。原审批与访问权限不受影响。</p><p><a href=\"/account/notification-settings\">通知设置</a> · <a href=\"/srv/collaboration\">申请或邀请</a></p>","<h1>Notifications</h1><p>In-app notifications are disabled by the administrator. Existing approval and access flows remain available.</p><p><a href=\"/account/notification-settings\">Notification preferences</a> · <a href=\"/srv/collaboration\">Request or invite</a></p>")));
+        }
+        Ok(_) => {}
+        Err(status) => return status.into_response(),
     }
     let (items, pending, more) = match rows(&app, subject) {
         Ok(value) => value,
@@ -136,6 +149,10 @@ async fn web(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> R
         body.push_str("</li>");
     }
     body.push_str("</ul>");
+    body.push_str(l.pick(
+        "<p><a href=\"/account/notification-settings\">通知设置</a></p>",
+        "<p><a href=\"/account/notification-settings\">Notification settings</a></p>",
+    ));
     if more {
         body.push_str(l.pick(
             "<p>还有较早请求。此视图仅展示最近100条。</p>",

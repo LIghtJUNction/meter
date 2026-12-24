@@ -202,3 +202,19 @@ Reads return a consistent value or promptly report temporary unavailability rath
 than waiting on an active durable write. Replay IDs are pruned after a short window and checkpoints
 bound journal storage. If enabled admission storage is unavailable, the
 receiver returns 503 before dispatch; existing traffic accounting is unchanged.
+
+
+### Notification channel settings (delivery preparation)
+
+Standalone administrators can configure in-app presentation and email eligibility
+independently at `/account/admin/notifications`, with a primary browser session
+and explicit CSRF-protected confirmation. Defaults: in-app enabled, email off.
+Disabling in-app presentation never changes the original approval, grant, or
+revocation flows. The mobile view includes `in_app_enabled` so a disabled view
+is not mistaken for an empty mailbox.
+
+Users can explicitly consent at `/account/notification-settings` only after
+binding a verified email. Consent follows the verified binding generation;
+relinking or removing the address revokes it. The email switch currently
+persists configuration only: no dispatcher, delivery, or arbitrary
+recipient address is available in this stage.
