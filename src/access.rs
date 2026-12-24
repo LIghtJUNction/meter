@@ -1101,7 +1101,11 @@ fn recipient_handle(directory: &crate::accounts::Directory, subject: &str) -> Op
     if !directory.allowed(subject) {
         return None;
     }
-    directory.accounts().get(subject)?.handle.clone()
+    directory
+        .accounts()
+        .get(subject)?
+        .public_handle()
+        .map(str::to_owned)
 }
 
 fn revocation_recipient(
