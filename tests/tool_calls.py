@@ -72,6 +72,10 @@ def main(binary):
             assert "全站工具调用" in body and "<strong>2</strong>" in body
             assert "累计统计启用期间已接受的工具调用" in body
             assert "首次启用时间" in body and "UTC+00:00" in body
+            english=site.request("/", "ssmcp_appearance=en.dark")[2]
+            assert "Server tool calls" in english and "<strong>2</strong>" in english
+            assert "Cumulative accepted tool calls during periods when statistics were enabled" in english
+            assert "First enabled" in english and "UTC+00:00" in english
             assert "github-123" not in body and "github-456" not in body
             assert "我的工具调用" in site.request("/account",owner)[2]
             # Exercise actual HTTP while independent writer workers fsync.
