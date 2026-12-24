@@ -87,9 +87,11 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: .35rem;
+    gap: .2rem;
     overflow-wrap: anywhere;
     color: var(--muted);
+    font-family: var(--mono);
+    font-size: .86rem;
 }
 
 .toolbar nav a {
@@ -134,13 +136,61 @@
     background: var(--hover);
 }
 
-.actions a.toggle-check {
-    color: var(--muted);
+.more-menu {
+    position: relative;
 }
 
-.actions a.toggle-check[aria-checked="true"] {
+.more-menu summary {
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    height: 2rem;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+}
+
+.more-menu summary::-webkit-details-marker { display: none; }
+
+.more-menu summary:hover,
+.more-menu[open] summary {
+    background: var(--hover);
+    border-color: var(--line);
     color: var(--ink);
-    border-color: color-mix(in srgb, var(--ink) 28%, var(--line));
+}
+
+.more-menu .menu-pop {
+    position: absolute;
+    right: 0;
+    top: calc(100% + .35rem);
+    min-width: 11.5rem;
+    padding: .35rem;
+    border: 1px solid var(--line);
+    border-radius: .65rem;
+    background: var(--bg, #181818);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .35);
+    z-index: 30;
+}
+
+.more-menu .menu-item {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    padding: .48rem .65rem;
+    border: 0;
+    border-radius: .45rem;
+    font-size: .83rem;
+    color: var(--ink);
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.more-menu .menu-item:hover {
+    background: var(--hover);
 }
 
 table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: left; }

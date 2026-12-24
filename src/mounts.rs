@@ -339,24 +339,44 @@ async fn browse(
     };
     let hide_special = query.special != Some(1);
     let mut contents = load(&app.mounts_client, &endpoint, &token, &canonical, view).await;
-    // When the user unchecks "Hide special folders" at personal root `/`, also surface
+    // When the user unchecks "Hide special folders" at personal root `/`, surface
     // server-reserved `/_...` directories (excluding removed legacy `/_host`).
     if !hide_special
         && matches!(view, View::Directory)
         && canonical == DEVICES
         && let Ok(Contents::Listing(ref mut list)) = contents
-        && let Ok(Contents::Listing(root_list)) =
-            load(&app.mounts_client, &endpoint, &token, "/", View::Directory).await
     {
-        for entry in root_list.entries {
-            if entry.name.starts_with('_')
-                && entry.name != "_host"
-                && !list
-                    .entries
-                    .iter()
-                    .any(|existing| existing.name == entry.name)
+        if let Ok(Contents::Listing(root_list)) =
+            load(&app.mounts_client, &endpoint, &token, "/", View::Directory).await
+        {
+            for entry in root_list.entries {
+                if entry.name.starts_with('_')
+                    && entry.name != "_host"
+                    && !list
+                        .entries
+                        .iter()
+                        .any(|existing| existing.name == entry.name)
+                {
+                    list.entries.push(entry);
+                }
+            }
+        }
+        for reserved in ["_hosts", "_users", "_teams", "_shared"] {
+            if !list
+                .entries
+                .iter()
+                .any(|existing| existing.name == reserved)
             {
-                list.entries.push(entry);
+                list.entries.push(Entry {
+                    name: reserved.to_owned(),
+                    kind: Kind::Directory,
+                    mode: "0555".to_owned(),
+                    modified_at: None,
+                    size: None,
+                    locked: false,
+                    can_manage: false,
+                    access_url: None,
+                });
             }
         }
     }
@@ -621,27 +641,16 @@ fn user_device_label<'a>(parent: &str, segment: &'a str) -> Option<&'a str> {
         .filter(|name| !name.is_empty())
 }
 
-fn push_breadcrumbs(
-    html: &mut String,
-    canonical: &str,
-    page: &str,
-    show_special: bool,
-    l: crate::site::Locale,
-) {
+fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, hide_special: bool) {
     let display = to_display(canonical);
     if display == "/" {
-        let _ = write!(
-            html,
-            r#"<span aria-current="page">{}</span>"#,
-            l.pick("我的资源", "My Resources")
-        );
+        html.push_str(r#"<span aria-current="page">/</span>"#);
         return;
     }
     let _ = write!(
         html,
-        r#"<a href="{}">{}</a>"#,
-        escape(&link_opts(page, DEVICES, show_special)),
-        l.pick("我的资源", "My Resources")
+        r#"<a href="{}">/</a>"#,
+        escape(&link_opts(page, DEVICES, hide_special))
     );
     let mut built_canonical = if canonical.starts_with("/_hosts/") {
         DEVICES.to_owned()
@@ -651,18 +660,15 @@ fn push_breadcrumbs(
     let tail = display.trim_start_matches('/');
     let mut parts = tail.split('/').peekable();
     while let Some(part) = parts.next() {
-        let label = escape(user_device_label(&built_canonical, part).unwrap_or(part));
+        let label = escape(part);
         built_canonical = child(&built_canonical, part);
         if parts.peek().is_none() {
-            let _ = write!(
-                html,
-                r#" <span aria-hidden="true">/</span> <span aria-current="page">{label}</span>"#
-            );
+            let _ = write!(html, r#"<span aria-current="page">/{label}</span>"#);
         } else {
             let _ = write!(
                 html,
-                r#" <span aria-hidden="true">/</span> <a href="{}">{label}</a>"#,
-                escape(&link_opts(page, &built_canonical, show_special))
+                r#"<a href="{}">/{label}</a>"#,
+                escape(&link_opts(page, &built_canonical, hide_special))
             );
         }
     }
@@ -681,6 +687,7 @@ const ICON_FILE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="tr
 const ICON_LOCK: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"#;
 const ICON_CHECK_BOX: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/></svg>"#;
 const ICON_EMPTY_BOX: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/></svg>"#;
+const ICON_MORE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none"/></svg>"#;
 
 pub(super) fn shell(page: &str, active_tab: Tab, inner: &str) -> String {
     let l = crate::site::Locale::current();
@@ -836,21 +843,8 @@ fn render_with_options(
         r#"<div class="toolbar"><nav aria-label="{}">"#,
         l.pick("当前路径", "Current path")
     );
-    push_breadcrumbs(&mut html, path, page, hide_special, l);
+    push_breadcrumbs(&mut html, path, page, hide_special);
     html.push_str(r#"</nav><div class="actions">"#);
-    if matches!(view, View::Directory) {
-        let toggle_href = escape(&link_opts(page, path, !hide_special));
-        let toggle_icon = if hide_special {
-            ICON_CHECK_BOX
-        } else {
-            ICON_EMPTY_BOX
-        };
-        let _ = write!(
-            html,
-            r#"<a class="toggle-check" href="{toggle_href}" role="checkbox" aria-checked="{hide_special}">{toggle_icon}<span>{}</span></a>"#,
-            l.pick("隐藏特殊文件夹", "Hide special folders")
-        );
-    }
     if display != "/" {
         let _ = write!(
             html,
@@ -861,9 +855,25 @@ fn render_with_options(
     }
     let _ = write!(
         html,
-        r#"<a href="{current}">{}</a></div></div>"#,
+        r#"<a href="{current}">{}</a>"#,
         l.pick("刷新", "Refresh")
     );
+    if matches!(view, View::Directory) {
+        let toggle_href = escape(&link_opts(page, path, !hide_special));
+        let toggle_icon = if hide_special {
+            ICON_CHECK_BOX
+        } else {
+            ICON_EMPTY_BOX
+        };
+        let _ = write!(
+            html,
+            r#"<details class="more-menu"><summary aria-label="{}" title="{}">{ICON_MORE}</summary><div class="menu-pop"><a class="menu-item" href="{toggle_href}" role="menuitemcheckbox" aria-checked="{hide_special}">{toggle_icon}<span>{}</span></a></div></details>"#,
+            l.pick("更多选项", "More options"),
+            l.pick("更多选项", "More options"),
+            l.pick("隐藏特殊文件夹", "Hide special folders")
+        );
+    }
+    html.push_str(r#"</div></div>"#);
 
     let (status, message) = match contents {
         Ok(Contents::Text(text)) => {
