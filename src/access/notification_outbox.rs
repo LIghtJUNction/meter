@@ -78,6 +78,7 @@ struct Key {
     kind: Kind,
     recipient: String,
     binding: String,
+    consent_epoch: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -114,6 +115,7 @@ fn valid_key(key: &Key) -> bool {
     super::valid_id(&key.action)
         && crate::commerce::valid_subject(&key.recipient)
         && crate::email_auth::valid_generation(&key.binding)
+        && crate::email_auth::valid_generation(&key.consent_epoch)
 }
 
 fn valid_item(item: &Item) -> bool {
@@ -239,7 +241,9 @@ impl Outbox {
         }
         let mut next = self.items.clone();
         next.retain(|_, item| item.expires > now || item.created.saturating_add(RATE_WINDOW) > now);
-        if next.contains_key(&key) {
+        if next.keys().any(|known| {
+            known.action == key.action && known.kind == key.kind && known.recipient == key.recipient
+        }) {
             return Ok(false);
         }
         if next
@@ -395,6 +399,7 @@ mod tests {
             kind,
             recipient: "123".into(),
             binding: "a".repeat(32),
+            consent_epoch: "b".repeat(32),
         };
         let mut q = Outbox::open(&dir).unwrap();
         let first = key(1, Kind::Request);
@@ -417,6 +422,23 @@ mod tests {
         assert!(!q.enqueue(key(6, Kind::Invite), 132, 700, true).unwrap());
         // Revoked consent cancels pending rows without a sender invocation.
         assert!(q.claim(133, |_| false).unwrap().is_none());
+        // A renewed consent epoch never revives old pending intents.
+        // A separate recipient keeps the rate-limit fixture independent.
+        let mut stale = key(20, Kind::Invite);
+        stale.recipient = "789".into();
+        assert!(q.enqueue(stale.clone(), 133, 700, true).unwrap());
+        let new_epoch = "c".repeat(32);
+        assert!(
+            q.claim(134, |intent| intent.consent_epoch == new_epoch)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(q.items[&stale].status, Status::Cancelled);
+        let mut renewed = stale.clone();
+        renewed.consent_epoch = new_epoch.clone();
+        // Same action under a later opt-in must not get a second delivery.
+        assert!(!q.enqueue(renewed, 134, 700, true).unwrap());
+
         let mut crash = key(7, Kind::Withdraw);
         crash.recipient = "456".into();
         assert!(q.enqueue(crash.clone(), 134, 700, true).unwrap());
