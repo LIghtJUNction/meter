@@ -149,7 +149,7 @@ def complete_http(test_exe):
         server = threading.Thread(target=mock.serve_forever, daemon=True)
         server.start()
         try:
-            for mode in ("browser", "device", "notice"):
+            for mode in ("browser", "device", "notice", "corrupt-notice"):
                 http_scenario(test_exe, f"http://127.0.0.1:{mock.server_port}/send", delivery, mode)
         finally:
             mock.shutdown()
@@ -157,7 +157,7 @@ def complete_http(test_exe):
     print("Local mail→real HTTP bind/logout/login/browser+device consent/unlink: PASS")
 
 
-def approval_notifications(site,keys,owner,delivery):
+def approval_notifications(site,keys,owner,delivery,expect_delivery=True):
     """Actual authorized request, opt-in and loopback mail sink; no real provider."""
     admin=signed_cookie(keys["MOUNT_TEST_SESSION"],"gh-web1","github-456")
     requester=signed_cookie(keys["MOUNT_TEST_SESSION"],"gh-web1","github-789")
@@ -177,7 +177,10 @@ def approval_notifications(site,keys,owner,delivery):
     action=urlsplit(headers["Location"]).path
     _,nonce=form(action,owner)
     assert post(action,owner,{"csrf":nonce,"decision":"approve"})[0]==200
-    _,csrf=form("/account/admin/notifications",admin)
+    admin_html,csrf=form("/account/admin/notifications",admin)
+    if not expect_delivery:
+        assert "投递服务尚未启用" in admin_html
+        assert site.request("/healthz")[0]==200
     assert post("/account/admin/notifications",admin,{"csrf":csrf,"confirm":"yes","in_app":"yes","email":"yes"})[0]==303
     def consent(enabled):
         html,csrf=form("/account/notification-settings",owner)
@@ -201,6 +204,24 @@ def approval_notifications(site,keys,owner,delivery):
     # Strict seconds boundary avoids old actions after enabling/consenting.
     time.sleep(1.1)
     request("private-do-not-mail")
+    if not expect_delivery:
+        # Corrupt outbox disables only mail. Current human review remains
+        # available and the owner can decline the request normally.
+        status,_,html=site.request("/account/notifications",owner)
+        assert status==200 and "待处理 1" in html
+        link=re.search(r'href="([^"]+/account/actions/[0-9a-f]{32})"',html)[1]
+        path=urlsplit(link).path
+        _,nonce=form(path,owner)
+        canonical=path.replace("/account/actions/","/_/actions/")
+        assert post(canonical,owner,{"csrf":nonce,"decision":"reject"})[0]==200
+        assert site.request("/healthz")[0]==200
+        try:
+            unexpected=delivery.get(timeout=12)
+            raise AssertionError("corrupt outbox unexpectedly delivered notice")
+        except queue.Empty:
+            pass
+        print("PASS corrupt outbox readiness false, core health and actual owner approval unaffected")
+        return
     notice()
     consent(False)
     request("private-do-not-mail-old")
@@ -236,7 +257,8 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             "from_email = \"login@auth.example.invalid\"\\n')\n"
             "os.environ['METER_EMAIL_TEST_CONFIG'] = sys.argv[1]\n"
             f"os.environ['METER_EMAIL_TEST_LOCAL_TRANSPORT'] = {endpoint!r}\n"
-            + ("from pathlib import Path\np=Path(sys.argv[1]);p.write_text(p.read_text().replace('[oauth.github]','notification_mail_dispatch = true\\nadmin_github_ids = [456]\\n[oauth.github]'))\n" if mode=="notice" else "") +
+            + ("from pathlib import Path\np=Path(sys.argv[1]);p.write_text(p.read_text().replace('[oauth.github]','notification_mail_dispatch = true\\nadmin_github_ids = [456]\\n[oauth.github]'))\n" if mode in ("notice","corrupt-notice") else "") +
+            ("import tomllib\nstate=Path(tomllib.loads(Path(sys.argv[1]).read_text())[\"state_dir\"]);state.mkdir(mode=0o700,exist_ok=True)\nbad=state/\"notification-outbox.json\";bad.write_text(\"corrupt synthetic outbox\");bad.chmod(0o600)\n" if mode=="corrupt-notice" else "") +
 
             f"os.execv({str(test_exe)!r}, [{str(test_exe)!r}, '--exact',"
             " 'email_auth::tests::fixture_http_server', '--nocapture'])\n",
@@ -302,8 +324,8 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             github = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-123")
             assert web("/account", cookie=github)[0] == 200
             assert_mail_flow("bind", github)
-            if mode=="notice":
-                approval_notifications(site,keys,github,delivery)
+            if mode in ("notice","corrupt-notice"):
+                approval_notifications(site,keys,github,delivery,expect_delivery=mode=="notice")
                 return
             status, headers, _ = web("/account/logout", {}, github)
             assert status == 303 and "Max-Age=0" in headers["Set-Cookie"]
