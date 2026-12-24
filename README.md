@@ -140,3 +140,41 @@ GitHub accounts keep their existing names, credentials, and traffic records.
 ## License
 
 [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)
+
+### Optional standalone tool-call statistics
+
+Statistics are off by default and are separate from the traffic journal and
+billing. Enable `tool_call_statistics = true` in standalone Meter and in the
+receiver's `[meter]` only after both compatible binaries have been installed.
+Enable Meter first, then receiver; the receiver explicitly verifies the internal
+v1 capability with its Meter before recording. Turn receiver counting off before rolling
+back Meter. Old configurations and old binaries ignore the separate
+`tool-calls.jsonl` ledger; remove the new config key before rolling back to a
+binary that does not recognize it. Do not enable on hosted LMM or Worker.
+
+The counter is **accepted external MCP tool requests**, not successful
+executions: one recognized, authenticated, session-valid `tools/call` with a
+valid request ID after input admission counts one. Later resource denials,
+tool errors and uncertain responses still count. Discovery, listing tools,
+notifications, invalid sessions, unknown tools, and internal publisher stages
+do not count. One shell batch is one request; a client that sends another
+request is counted as another admission. Receiver transport retries reuse the
+same short-lived random admission event, scoped to the subject; replay outside
+its bounded window is rejected, and completed writes survive restart. No tool
+arguments, paths, IP addresses, raw tokens, or displayed usernames are stored.
+
+The public homepage and `GET /tool-calls` expose only cumulative accepted
+requests during enabled periods and the first activation timestamp. Totals and
+that timestamp persist across disable/re-enable; calls made while disabled or
+before the first enablement are not estimated or backfilled. Signed-in users can query their
+own counter at `GET /account/tool-calls`. Existing web administrators may
+query the aggregate or a specific existing account's counter at
+`GET /account/admin/tool-calls?subject=ACCOUNT_ID`. Ordinary users cannot
+query other accounts or enumerate private users. The independent statistics
+journal retains per-account totals by opaque internal account identity, including
+deleted account totals in the public aggregate (deleted accounts are not queryable
+by administrators). It stores no displayed usernames or additional identity fields.
+Reads return a consistent value or promptly report temporary unavailability rather
+than waiting on an active durable write. Replay IDs are pruned after a short window and checkpoints
+bound journal storage. If enabled admission storage is unavailable, the
+receiver returns 503 before dispatch; existing traffic accounting is unchanged.

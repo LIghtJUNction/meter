@@ -50,6 +50,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         account_link = account_link,
         announcement = announcement,
         hosting = hosting,
+        tool_calls = crate::tool_calls::display(&app, None),
         lang = locale.language(),
         theme = crate::site::theme(),
         surface = crate::site::surface_attribute(),
