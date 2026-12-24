@@ -190,6 +190,11 @@ def checks(binary, screenshots=None, compare_old=False):
                                ("/_/shares","My shares")):
                 navigate(route,text)
                 assert evaluate("document.documentElement.lang") == "en"
+                if route.startswith("/_/resource"):
+                    if not compare_old:
+                        assert evaluate("getComputedStyle(document.querySelector('.access-form select')).borderTopWidth") == "0px"
+                        assert evaluate("getComputedStyle(document.querySelector('.access-form button')).borderTopWidth") == "0px"
+                    snapshot("mobile-en-resource")
             navigate("/_/profile", "Profile visibility")
             assert evaluate("document.querySelector('input[name=visible]').checked") is False
             snapshot("mobile-en-profile")

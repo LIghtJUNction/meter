@@ -427,7 +427,8 @@ body[data-surface="standalone"] #ssmcp-oauth-consent > p {
     margin: 0;
 }
 body[data-surface="standalone"] #ssmcp-oauth-consent > button { max-width: 100%; }
-body[data-surface="standalone"] :is(input:not([type=hidden],[type=checkbox],[type=radio]), textarea, select) {
+body[data-surface="standalone"] :is(input:not([type=hidden],[type=checkbox],[type=radio]), textarea, select),
+body[data-surface="standalone"] .access-form :is(input:not([type=hidden],[type=checkbox],[type=radio]), select) {
     box-sizing: border-box;
     max-width: 100%;
     min-width: 0;
