@@ -1658,7 +1658,7 @@ async fn approve(
             directory.set_verified_handle(subject, &identity.handle, identity.lmm_user)
         } else {
             let name = &flow.resource[app.settings.public_url.len() + "/tunnel/".len()..];
-            directory.register_connection(subject, name)
+            directory.register_connection_with_discovery(subject, name, !app.hosted_admin())
         };
         if let Err(problem) = registration {
             let error = match problem {

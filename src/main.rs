@@ -553,7 +553,9 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         let subject = subject.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut directory = app.directory.lock().map_err(|_| Problem::Storage)?;
-            directory.register(&subject).map_err(|_| Problem::Storage)?;
+            directory
+                .register_with_discovery(&subject, !app.hosted_admin())
+                .map_err(|_| Problem::Storage)?;
             Ok::<_, Problem>(directory.account(&subject))
         })
         .await
@@ -577,6 +579,12 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         settings=locale.pick("个人设置","Profile settings"), context=locale.pick("云端上下文","Cloud context"),
         instructions=locale.pick("发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。","Run <code>ssmcp login</code> with the connection name and host on the publishing device. Authorize the mount in your MCP client."),
     );
+    if account.discovery_setup_pending && !app.hosted_admin() {
+        html.push_str(locale.pick(
+            r#"<section><h2>设置账户可见性</h2><p>我们建议新账户公开自行选择的连接名，便于其他登录用户找到你。确认前保持私密，不公开邮箱、设备或文件。可取消勾选。</p><p><a href="/_/profile">设置可见性</a></p></section>"#,
+            r#"<section><h2>Set account visibility</h2><p>New accounts are offered discoverability of their chosen connection name to other signed-in users. Until you confirm, it stays private; email, devices and files are not published. You may opt out.</p><p><a href="/_/profile">Set visibility</a></p></section>"#,
+        ));
+    }
     let account_footer = format!(
         r#"<footer class="account-footer"><form method="post" action="/account/logout"><button>{}</button></form></footer>"#,
         locale.pick("退出登录", "Sign out")

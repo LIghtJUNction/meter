@@ -21,6 +21,8 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 
 from mount_browser import Meter, reserve_port, signed_cookie
+from device_login import register, start, begin_browser, form, decision
+from relay_policy import access_token
 
 ORIGIN = "https://profile-visibility.example"
 PROFILE = "/_/profile"
@@ -140,6 +142,67 @@ def http_checks(site, owner, other):
     read_profile(site, owner, False)
     read_profile(site, other, False)
     print("PASS visibility HTTP: no side effects before approval, private/public round-trip, rejected origin/metadata/owner/nonce, one-time decisions", flush=True)
+
+
+def onboarding_checks(site, keys):
+    cookie = lambda number: signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", f"github-{number}")
+    alice, bob, observer = map(cookie, (7001, 7002, 7003))
+    def create_name(user, name):
+        client = register(site, "/oauth")
+        grant = start(site, "/oauth", client, name)
+        cookies = begin_browser(site, "/oauth", grant, user)
+        assert decision(site, "/oauth", cookies, form(site, "/oauth", cookies))[0] == 200
+
+    def access(query):
+        connection = http.client.HTTPConnection("127.0.0.1", site.port, timeout=12)
+        try:
+            connection.request("POST", "/internal/access", json.dumps(query), {
+                "Host": urlsplit(site.origin).netloc,
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + observer_token,
+                "X-Meter-Key": keys["MOUNT_TEST_INTERNAL"],
+            })
+            response = connection.getresponse()
+            data = response.read()
+            assert response.status == 200, (response.status, query)
+            return json.loads(data)
+        finally:
+            connection.close()
+
+    def names():
+        entries = access({"op": "users"})["entries"]
+        assert all(set(entry) <= {"name", "kind", "mode", "path", "test"} for entry in entries)
+        return {entry["name"] for entry in entries}
+
+    observer_token = access_token(site, observer)
+    # Genuine first account creation through account UI, then publisher name;
+    # direct publisher onboarding exercises the alternative registration path.
+    assert request_http(site, "/account", alice)[0] == 200
+    create_name(alice, "fixture-alice")
+    create_name(bob, "fixture-bob")
+    create_name(alice, "fixture-old-alias")
+    assert read_profile(site, alice, True)
+    assert read_profile(site, bob, True)
+    assert "确认前保持私密" in request_http(site, "/account", alice)[2]
+    assert names().isdisjoint({"fixture-alice", "fixture-bob", "fixture-old-alias", "github-7003"})
+    exact = [("Origin", ORIGIN)]
+    pending, nonce = begin(site, alice, True, exact, read_profile(site, alice, True))
+    # Checkbox is a suggestion, not server-side visibility, even after review.
+    assert "fixture-alice" not in names()
+    assert request_http(site, pending, observer, {"csrf":nonce, "decision":"approve"}, exact)[0] == 404
+    assert request_http(site, pending, alice, {"csrf":nonce, "decision":"approve"}, exact)[0] == 200
+    assert "fixture-alice" in names()
+    assert names().isdisjoint({"fixture-bob", "fixture-old-alias", "github-7003"})
+    check = access({"op":"check", "owner":"fixture-alice", "device":"fixture", "path":"/private",
+                    "permission":"read", "client":"a"*64})
+    assert not check["allowed"]
+    pending, nonce = begin(site, bob, False, exact, read_profile(site, bob, True))
+    assert request_http(site, pending, bob, {"csrf":nonce, "decision":"approve"}, exact)[0] == 200
+    read_profile(site, bob, False)
+    assert "fixture-bob" not in names()
+    request_http(site, "/account", bob)
+    read_profile(site, bob, False)
+    print("PASS new account discovery: actual account creation, default checkbox, owner confirmation, explicit opt-out, current handle only, private cross-account resource", flush=True)
 
 
 class BrowserProxy:
@@ -310,6 +373,7 @@ def main():
         try:
             if not args.expect_old:
                 http_checks(site, owner, other)
+                onboarding_checks(site, keys)
             if args.chromium:
                 chromium_checks(site, owner, root, args.expect_old)
         finally:
