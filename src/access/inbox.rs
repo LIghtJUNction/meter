@@ -118,9 +118,12 @@ async fn web(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> R
     let title = l.pick("通知", "Notifications");
     let hint=l.pick("当前待处理与近期已处理请求，仅在原请求有效期及短暂过期保留期内显示，服务重启后可能清除。这里只展示通知，审批仍需你确认。","Current pending and recent handled requests, retained only for the original action lifetime and brief expiry window. They may clear on restart. Approvals still require your review.");
     let mut body = format!(
-        "<h1>{title}</h1><p>{} {pending}</p><p>{hint}</p><ul>",
+        "<h1>{title}</h1><p class=\"notification-count\">{} {pending}</p><p>{hint}</p><ul class=\"notification-list\">",
         l.pick("待处理", "Pending")
     );
+    if items.is_empty() {
+        body.push_str(l.pick("<li>当前没有请求。</li>", "<li>No current requests.</li>"));
+    }
     for row in items {
         let state = match row["status"].as_str() {
             Some("pending") => l.pick("待处理", "Pending"),
@@ -128,11 +131,20 @@ async fn web(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> R
             _ => l.pick("已失效", "No longer valid"),
         };
         let title = escape(row["title"].as_str().unwrap_or_default());
-        let _ = write!(body, "<li>{title} · {state}");
+        let expiry = row["expires_at"]
+            .as_u64()
+            .and_then(|value| crate::commerce::expiry_label(value, 0).ok())
+            .unwrap_or_default();
+        let _ = write!(
+            body,
+            "<li><div class=\"notification-main\"><strong>{title}</strong><small>{state} · {} {}</small></div>",
+            l.pick("到期", "Expires"),
+            escape(&expiry)
+        );
         if let Some(url) = row["review_url"].as_str() {
             let _ = write!(
                 body,
-                " · <a href=\"{}\">{}</a>",
+                "<a class=\"notification-review\" href=\"{}\">{}</a>",
                 escape(url),
                 l.pick("查看请求", "Review request")
             );
@@ -149,17 +161,14 @@ async fn web(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap) -> R
         body.push_str("</li>");
     }
     body.push_str("</ul>");
-    body.push_str(l.pick(
-        "<p><a href=\"/account/notification-settings\">通知设置</a></p>",
-        "<p><a href=\"/account/notification-settings\">Notification settings</a></p>",
-    ));
+
     if more {
         body.push_str(l.pick(
             "<p>还有较早请求。此视图仅展示最近100条。</p>",
             "<p>Older requests omitted; this view shows up to 100 recent items.</p>",
         ));
     }
-    body.push_str(l.pick("<p><a href=\"/srv/collaboration\">申请或邀请</a> · <a href=\"/account/grants\">已授予权限</a> · <a href=\"/account\">返回账户</a></p>","<p><a href=\"/srv/collaboration\">Request or invite</a> · <a href=\"/account/grants\">Granted access</a> · <a href=\"/account\">Back to account</a></p>"));
+    body.push_str(l.pick("<p><a href=\"/account/notification-settings\">通知设置</a> · <a href=\"/srv/collaboration\">申请或邀请</a> · <a href=\"/account/grants\">已授予权限</a> · <a href=\"/account\">返回账户</a></p>","<p><a href=\"/account/notification-settings\">Notification settings</a> · <a href=\"/srv/collaboration\">Request or invite</a> · <a href=\"/account/grants\">Granted access</a> · <a href=\"/account\">Back to account</a></p>"));
     private(document(&app, title, &body))
 }
 
@@ -199,7 +208,13 @@ async fn grants(
     };
     let l = crate::site::Locale::current();
     let title = l.pick("已授予权限", "Granted access");
-    let mut body=format!("<h1>{title}</h1><p>{}</p><ul>",l.pick("在这里查看本人明确授予且尚未到期的本地资源权限（不含继承权限）。撤销请进入资源页，核对并确认。其它独立权限与已经下载的文件不受此操作影响。","Review your own unexpired explicit local resource grants (excluding inherited permissions). Open the resource page and confirm revocation. Other independent permissions and existing downloads are unaffected."));
+    let mut body=format!("<h1>{title}</h1><p>{}</p><ul class=\"notification-list\">",l.pick("在这里查看本人明确授予且尚未到期的本地资源权限（不含继承权限）。撤销请进入资源页，核对并确认。其它独立权限与已经下载的文件不受此操作影响。","Review your own unexpired explicit local resource grants (excluding inherited permissions). Open the resource page and confirm revocation. Other independent permissions and existing downloads are unaffected."));
+    if items.is_empty() {
+        body.push_str(l.pick(
+            "<li>当前没有明确授予的有效权限。</li>",
+            "<li>No active explicit grants.</li>",
+        ));
+    }
     for (resource, grant) in items {
         let recipient = recipient_handle(&directory, &grant.subject)
             .unwrap_or_else(|| l.pick("接收人不可用", "Recipient unavailable").to_owned());
@@ -211,7 +226,7 @@ async fn grants(
         };
         let _ = write!(
             body,
-            "<li><code>{}{}</code> · {} · {} · {} · <a href=\"{}\">{}</a></li>",
+            "<li><div class=\"notification-main\"><strong><code>{}{}</code></strong><small>{} · {} · {}</small></div><a class=\"notification-review\" href=\"{}\">{}</a></li>",
             escape(&resource.device),
             escape(&resource.path),
             escape(&recipient),

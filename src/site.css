@@ -459,3 +459,35 @@ body[data-surface="standalone"] :focus-visible {
     body[data-surface="standalone"] .masthead > a[href="/appearance"] { min-height: 2.3rem; }
     body[data-surface="standalone"] .hero-actions { gap: .9rem 1.25rem; }
 }
+
+/* Recipient-owned inbox and grants: typographic rows, not additional cards. */
+body[data-surface="standalone"] .notification-list {
+    padding: 0;
+    margin-block: 1.5rem;
+    list-style: none;
+    display: grid;
+    gap: 1rem;
+}
+body[data-surface="standalone"] .notification-list > li {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: .4rem 1.2rem;
+}
+body[data-surface="standalone"] .notification-main {
+    min-width: 0;
+    flex: 1 1 14rem;
+    display: grid;
+    gap: .15rem;
+    overflow-wrap: anywhere;
+}
+body[data-surface="standalone"] .notification-main code { white-space: normal; }
+body[data-surface="standalone"] .notification-main small { font-size: .875rem; }
+body[data-surface="standalone"] .notification-review {
+    min-height: 2.75rem;
+    display: inline-flex;
+    align-items: center;
+    font-weight: 600;
+}
+body[data-surface="standalone"] .notification-count { font-size: 1.25rem; font-weight: 600; }
