@@ -10,7 +10,6 @@ mod home;
 mod http_client;
 mod manage;
 mod mcp_oauth;
-#[cfg(test)]
 mod mount_layout;
 mod mounts;
 mod oauth;
