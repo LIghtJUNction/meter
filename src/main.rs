@@ -581,8 +581,8 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     );
     if account.discovery_setup_pending && !app.hosted_admin() {
         html.push_str(locale.pick(
-            r#"<section><h2>设置账户可见性</h2><p>我们建议新账户公开自行选择的连接名，便于其他登录用户找到你。确认前保持私密，不公开邮箱、设备或文件。可取消勾选。</p><p><a href="/_/profile">设置可见性</a></p></section>"#,
-            r#"<section><h2>Set account visibility</h2><p>New accounts are offered discoverability of their chosen connection name to other signed-in users. Until you confirm, it stays private; email, devices and files are not published. You may opt out.</p><p><a href="/_/profile">Set visibility</a></p></section>"#,
+            r#"<section><h2>设置账户可见性</h2><p>我们建议新账户公开自行选择的连接名，便于其他登录用户找到你。确认前保持私密，不公开邮箱、设备或文件。可取消勾选。</p><p><a href="/account/profile">设置可见性</a></p></section>"#,
+            r#"<section><h2>Set account visibility</h2><p>New accounts are offered discoverability of their chosen connection name to other signed-in users. Until you confirm, it stays private; email, devices and files are not published. You may opt out.</p><p><a href="/account/profile">Set visibility</a></p></section>"#,
         ));
     }
     let account_footer = format!(
