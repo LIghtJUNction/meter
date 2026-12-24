@@ -42,7 +42,9 @@ def main(binary):
             # New accounts require an explicit handle before public discoverability.
             assert request_http(site,"/account/settings/name",user,{"name":"fixture-user"},origin)[0]==303
             # Original approvals untouched: users can still create and review an explicit action.
-            action,nonce=begin(site,user,True,origin,read_profile(site,user,False))
+            # New-account onboarding suggests a checked choice, not actual public visibility.
+            # Exercise rejecting the private choice without changing the account.
+            action,nonce=begin(site,user,False,origin,read_profile(site,user,True))
             assert site.request(action,user)[0]==200
             assert request_http(site,action,user,{"csrf":nonce,"decision":"reject"},origin)[0]==200
             body=site.request(own,user)[2];csrf=CSRF.search(body)[1]
