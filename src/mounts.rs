@@ -13,7 +13,11 @@ use reqwest::RequestBuilder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::mount_layout::{self, Destination, Layout as MountLayout, PathError};
 use crate::{App, Result, manage::escape};
+
+#[path = "mount_layout_ui.rs"]
+mod layout_ui;
 
 const PAGE: &str = "/account/mounts";
 pub(super) const HOSTED_PAGE: &str = "/ssmcp/mounts";
@@ -58,6 +62,7 @@ pub(super) fn routes(hosted: bool) -> Router<Arc<App>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Query {
+    layout: Option<String>,
     path: Option<String>,
     preview: Option<bool>,
 }
@@ -168,7 +173,11 @@ fn child(parent: &str, name: &str) -> String {
 
 fn link(page: &str, path: &str) -> String {
     if matches!(path, DEVICES | "/") {
-        return page.to_owned();
+        return if matches!(page, PAGE | HOSTED_PAGE) {
+            layout_ui::legacy_root(page)
+        } else {
+            page.to_owned()
+        };
     }
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("path", path)
@@ -229,7 +238,47 @@ async fn browse(
     let Ok(query) = serde_urlencoded::from_str::<Query>(raw.as_deref().unwrap_or("")) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let path = browse_path(query.path.as_deref());
+    let Ok(layout) = MountLayout::select(query.layout.as_deref(), query.path.is_some()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let mut canonical = String::new();
+    let display_path = if layout == MountLayout::Fhs {
+        let virtual_path = query.path.as_deref().unwrap_or("/");
+        match mount_layout::resolve(virtual_path) {
+            Ok(Destination::Root) => return layout_ui::root(page),
+            Ok(Destination::ServiceCatalog) => return layout_ui::services(page),
+            Ok(Destination::Public(node)) => {
+                return layout_ui::public_pending(page, virtual_path, &node);
+            }
+            Ok(Destination::Canonical(path)) => canonical = path,
+            Err(PathError::Invalid) => {
+                return layout_ui::synthetic(
+                    page,
+                    "/",
+                    &[],
+                    StatusCode::BAD_REQUEST,
+                    Some("无效的虚拟目录路径。"),
+                );
+            }
+            Err(PathError::NotFound) => {
+                return layout_ui::synthetic(
+                    page,
+                    "/",
+                    &[],
+                    StatusCode::NOT_FOUND,
+                    Some("此虚拟目录不存在。"),
+                );
+            }
+        }
+        Some(virtual_path)
+    } else {
+        None
+    };
+    let path = if display_path.is_some() {
+        canonical.as_str()
+    } else {
+        browse_path(query.path.as_deref())
+    };
     if !valid_path(path) {
         return StatusCode::BAD_REQUEST.into_response();
     }
@@ -244,7 +293,11 @@ async fn browse(
         View::Directory
     };
     let contents = load(&app.mounts_client, &endpoint, &token, path, view).await;
-    render(origin, page, path, view, contents)
+    if let Some(display) = display_path {
+        render_layout(origin, page, path, Some(display), view, contents)
+    } else {
+        render(origin, page, path, view, contents)
+    }
 }
 
 /// Only the signed-in owner sees this selection. Reuse the normal permission-filtered listing.
@@ -369,7 +422,8 @@ async fn load(
             if matches!(
                 value["structuredContent"]["status"].as_str(),
                 Some("permission_denied" | "access_denied")
-            ) {
+            ) || value["content"][0]["text"].as_str() == Some("Permission denied")
+            {
                 return Err(BrowseError::Denied);
             }
             return Err(match view {
@@ -523,16 +577,40 @@ fn render(
     view: View,
     contents: std::result::Result<Contents, BrowseError>,
 ) -> Response {
-    let current = match view {
-        View::Directory => link(page, path),
-        View::File => preview_link(page, path),
+    render_layout(origin, page, path, None, view, contents)
+}
+
+fn render_layout(
+    origin: &str,
+    page: &str,
+    path: &str,
+    displayed: Option<&str>,
+    view: View,
+    contents: std::result::Result<Contents, BrowseError>,
+) -> Response {
+    // All authority-bearing operations continue to use `path`; only browser
+    // navigation links and breadcrumbs use the reversible FHS projection.
+    let navigate = |target: &str, preview: bool| {
+        if displayed.is_some()
+            && let Some(alias) = mount_layout::display(target)
+        {
+            return layout_ui::url(page, &alias, preview);
+        }
+        if preview {
+            preview_link(page, target)
+        } else {
+            link(page, target)
+        }
     };
+    let current = navigate(path, matches!(view, View::File));
     let parent = path.rsplit_once('/').map_or(
         "/",
         |(parent, _)| if parent.is_empty() { "/" } else { parent },
     );
     let mut html = r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
-    if path == DEVICES || path == "/" {
+    if let Some(displayed) = displayed {
+        layout_ui::breadcrumbs(&mut html, page, displayed);
+    } else if path == DEVICES || path == "/" {
         html.push_str(r#"<span aria-current="page">设备</span>"#);
     } else {
         let mut prefix = String::new();
@@ -545,7 +623,20 @@ fn render(
         }
     }
     html.push_str(r#"</nav><div class="actions">"#);
-    if path != DEVICES && path != "/" {
+    if let Some(displayed) = displayed {
+        let upper =
+            displayed.rsplit_once('/').map_or(
+                "/",
+                |(parent, _)| if parent.is_empty() { "/" } else { parent },
+            );
+        let _ = write!(
+            html,
+            r#"<a href="{}">上一级</a><a href="{}">根目录</a><a href="{}">旧布局</a>"#,
+            layout_ui::url(page, upper, false),
+            layout_ui::url(page, "/", false),
+            link(page, path)
+        );
+    } else if path != DEVICES && path != "/" {
         let _ = write!(html, r#"<a href="{}">上一级</a>"#, link(page, parent));
         if parent != DEVICES {
             let _ = write!(html, r#"<a href="{}">所有设备</a>"#, link(page, DEVICES));
@@ -567,10 +658,16 @@ fn render(
     } else {
         "/_"
     };
+    let groups = if displayed.is_some() {
+        "用户组"
+    } else {
+        "团队"
+    };
     let _ = write!(
         html,
-        r#"<a href="{}">用户</a><a href="{page}?path=%2F_teams">团队</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/shares">分享</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
-        link(page, "/_users")
+        r#"<a href="{}">用户</a><a href="{}">{groups}</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/shares">分享</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
+        navigate("/_users", false),
+        navigate("/_teams", false)
     );
 
     let (status, message) = match contents {
@@ -593,7 +690,20 @@ fn render(
         Ok(Contents::Listing(listing)) if listing.entries.is_empty() => {
             (StatusCode::OK, "此目录为空。")
         }
-        Ok(Contents::Listing(listing)) => {
+        Ok(Contents::Listing(mut listing)) => {
+            if displayed.is_some() {
+                // No implicit-primary or ambiguous bare user entries in this
+                // directory view. The unmodified legacy path remains available.
+                let user_projection = path
+                    .strip_prefix("/_users/")
+                    .is_some_and(|name| !name.is_empty() && !name.contains('/'));
+                listing.entries.retain(|entry| {
+                    (!user_projection
+                        || (entry.kind == Kind::Directory
+                            && user_device_label(path, &entry.name).is_some()))
+                        && mount_layout::display(&child(path, &entry.name)).is_some()
+                });
+            }
             let count = listing.entries.len();
             let summary = if path == DEVICES {
                 format!("{count} 台在线设备 · 选择设备查看挂载")
@@ -638,13 +748,13 @@ fn render(
                     Kind::Directory if valid_path(&target) => {
                         format!(
                             r#"<a class="entry-name" href="{}"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></a>"#,
-                            link(page, &target)
+                            navigate(&target, false)
                         )
                     }
                     Kind::File if valid_path(&target) => {
                         format!(
                             r#"<a class="entry-name" href="{}"><span class="{mark}" aria-hidden="true"></span><span>{name}</span></a>"#,
-                            preview_link(page, &target)
+                            navigate(&target, true)
                         )
                     }
                     _ => format!(
@@ -690,7 +800,21 @@ fn render(
             );
             (StatusCode::OK, "")
         }
-        Err(BrowseError::Denied) => (StatusCode::FORBIDDEN, "此资源未授权访问。"),
+        Err(BrowseError::Denied) => {
+            if displayed.is_some()
+                && let Some(owner) = path
+                    .strip_prefix("/_users/")
+                    .and_then(|rest| rest.split('/').next())
+                && owner != "me"
+            {
+                let href = link(&format!("{access_prefix}/collaboration"), path);
+                let _ = write!(
+                    html,
+                    r#"<p class="status"><a href="{href}">申请访问权限</a></p>"#
+                );
+            }
+            (StatusCode::FORBIDDEN, "此资源未授权访问。")
+        }
         Err(BrowseError::TextUnavailable) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "无法预览此文件。仅支持不超过 256 KiB 的 UTF-8 文本。",
@@ -783,6 +907,16 @@ mod tests {
                     ("ls", DEVICES) => json!({"path":DEVICES,"entries":[
                         {"name":"light","kind":"directory","mode":"0555"}
                     ]}),
+                    ("ls", "/_users/alice/~phone/home") => json!({"path":path,"entries":[
+                        {"name":"allowed.txt","kind":"file","mode":"0400"}
+                    ]}),
+                    ("ls", "/_users/bob") => {
+                        return Json(json!({"jsonrpc":"2.0","id":2,"result":{
+                            "isError":true,"content":[{"type":"text","text":"Permission denied"}]
+                        }}))
+                        .into_response();
+                    }
+
                     ("ls", "/") => json!({"path":"/","entries":[
                         {"name":"codex","kind":"directory","mode":"0555"},
                         {"name":"bin","kind":"directory","mode":"0755"},
@@ -925,6 +1059,107 @@ mod tests {
             assert!(breadcrumbs.contains(&format!("href=\"{device_url}\">phone</a>")));
             assert!(breadcrumbs.contains("aria-current=\"page\">~nested</span>"));
         }
+    }
+
+    #[tokio::test]
+    async fn fhs_renderer_keeps_projected_device_authority_and_denial() {
+        let path = "/_users/alice";
+        let display = "/home/alice";
+        let listing: super::Listing = serde_json::from_value(json!({
+            "path":path, "entries":[
+                {"name":"~phone","kind":"directory","mode":"0555"},
+                {"name":"phone","kind":"directory","mode":"0555"},
+                {"name":"~literal.txt","kind":"file","mode":"0444"}
+            ]
+        }))
+        .unwrap();
+        let response = super::render_layout(
+            "https://standalone.example",
+            super::PAGE,
+            path,
+            Some(display),
+            View::Directory,
+            Ok(Contents::Listing(listing)),
+        );
+        let document = html(response).await;
+        assert!(document.contains("layout=fhs&amp;path=%2Fhome%2Falice%2Fphone"));
+        assert!(document.contains("path=%2F_users%2Falice%2F%7Ephone"));
+        assert!(document.contains("<span>phone</span>"));
+        assert!(!document.contains("<span>~phone</span>") && !document.contains("~literal.txt"));
+        assert_eq!(document.matches("<span>phone</span>").count(), 1);
+        let denied = super::render_layout(
+            "https://standalone.example",
+            super::PAGE,
+            path,
+            Some(display),
+            View::Directory,
+            Err(BrowseError::Denied),
+        );
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(denied.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("申请访问权限"));
+        assert!(text.contains("/_/collaboration?path=%2F_users%2Falice"));
+        assert!(!text.contains("%7Ephone"));
+        assert!(text.contains("此资源未授权访问"));
+    }
+
+    #[tokio::test]
+    async fn fhs_mapping_reuses_exact_existing_mcp_authority_and_acl_result() {
+        let router = Router::new()
+            .route(
+                "/mcp",
+                post(receiver).delete(|| async { StatusCode::NO_CONTENT }),
+            )
+            .with_state(ID);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async { axum::serve(listener, router).await });
+        let client = client().unwrap();
+        for (alias, canonical, allowed) in [
+            ("/home/alice/phone/home", "/_users/alice/~phone/home", true),
+            ("/home/bob", "/_users/bob", false),
+        ] {
+            let crate::mount_layout::Destination::Canonical(target) =
+                crate::mount_layout::resolve(alias).unwrap()
+            else {
+                panic!("expected canonical route");
+            };
+            assert_eq!(target, canonical);
+            // Same token and canonical request on the same authenticated
+            // loader, whether entering via FHS or a legacy bookmark.
+            for path in [target.as_str(), canonical] {
+                let contents =
+                    load(&client, &endpoint, "browser-account", path, View::Directory).await;
+                if allowed {
+                    let Ok(Contents::Listing(listing)) = contents else {
+                        panic!("fixture expected allowed listing");
+                    };
+                    assert_eq!(listing.entries[0].name, "allowed.txt");
+                } else {
+                    assert!(matches!(contents, Err(BrowseError::Denied)));
+                }
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn virtual_root_and_pending_public_directory_do_not_use_a_device_path() {
+        let body = html(super::layout_ui::root(super::PAGE)).await;
+        for folder in ["home", "mnt", "srv", "etc", "usr"] {
+            assert!(body.contains(&format!("layout=fhs&amp;path=%2F{folder}")));
+        }
+        let public = super::layout_ui::public_pending(
+            super::PAGE,
+            "/etc/announcement",
+            &crate::mount_layout::PublicNode::Announcement,
+        );
+        assert_eq!(public.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let data = to_bytes(public.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(data.to_vec()).unwrap();
+        assert!(text.contains("公共资源尚未配置"));
+        assert!(!text.contains("_hosts"));
     }
 
     #[tokio::test]

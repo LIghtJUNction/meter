@@ -374,6 +374,18 @@ def main(binary, fixtures):
         # This verifies fail-closed TLS and rendered navigation, not receiver contents.
         for meter, path, cookie in ((standalone, "/account/mounts", github),
                                     (hosted, "/ssmcp/mounts", session_cookie)):
+            # The same signed-in route defaults to a synthetic FHS root. It
+            # must work even when the configured receiver's TLS is unavailable.
+            status, _, root_page = meter.request(path, cookie)
+            assert status == 200
+            for folder in ("home", "mnt", "srv", "etc", "usr"):
+                assert f"layout=fhs&amp;path=%2F{folder}" in root_page
+            status, _, body = meter.request(path + "?layout=fhs&path=%2Fproc", cookie)
+            assert status == 404 and "此虚拟目录不存在" in body
+            status, _, body = meter.request(path + "?layout=fhs&path=%2Fetc%2Fannouncement", cookie)
+            assert status == 503 and "公共资源尚未配置" in body
+            # Legacy bookmark remains a real device catalog and still fails
+            # closed when the receiver's TLS is unavailable.
             status, _, body = meter.request(path + "?path=%2F", cookie)
             assert status == 503 and "暂时无法读取挂载目录" in body
             assert 'name="viewport" content="width=device-width, initial-scale=1"' in body
