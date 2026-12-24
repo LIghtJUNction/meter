@@ -2,6 +2,7 @@
 """Real loopback Meter HTTP/admin and virtual-resource checks; synthetic identities only."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import hashlib
 import http.client
 import json
@@ -105,6 +106,30 @@ def checks(binary):
             assert request(site,BASE+"/announcement",cookie=cookies[ADMIN],origin="https://wrong.test",fields={"text":"no"})[0]==403
             assert request(site,BASE+"/announcement",cookie=cookies[ADMIN],origin=ORIGIN,fields={"text":"Fixture notice <text>"})[0]==303
             assert access(site,keys,tokens[BOB],PUBLIC+"/announcement","read")[1]["text"]=="Fixture notice <text>"
+            for path, who in ((PUBLIC+"/announcement",BOB),(PUBLIC+"/health",BOB),("/_admin/manage",ADMIN)):
+                token=tokens[who]
+                meta=access(site,keys,token,path,"stat")[1]
+                raw=access(site,keys,token,path,"read")[1]["text"].encode()
+                assert meta["size"]==len(raw)
+                assert (meta.get("mimeType")=="application/vnd.ssmcp.executable+json") == (path.endswith(("/health","/manage")))
+                if path.endswith(("/health","/manage")):
+                    assert isinstance(json.loads(raw)["inputSchema"],dict)
+                offset=0
+                output=b""
+                while True:
+                    status,page=access(site,keys,token,path,"read",{"encoding":"base64","offset":offset,"limit":31})
+                    assert status==200 and page["offset"]==offset and page["size"]==len(raw)
+                    part=base64.b64decode(page["base64"],validate=True)
+                    output+=part
+                    assert page["next_offset"]==offset+len(part)
+                    offset=page["next_offset"]
+                    if page["eof"]:break
+                assert output==raw
+                assert access(site,keys,token,path,"read",{"encoding":"base64","offset":len(raw),"limit":1})[1]["eof"]
+                for invalid in ({"offset":len(raw)+1},{"limit":0},{"limit":262145},{"other":1},{"encoding":"hex"}):
+                    assert access(site,keys,token,path,"read",invalid)[0]==400
+            assert access(site,keys,tokens[BOB],"/_admin/manage","read",{"encoding":"base64","offset":0,"limit":1})[0]==403
+
             status,_,page=request(site,BASE,cookie=cookies[ADMIN])
             assert status==200 and "subtract" in page and "request_id" in page
             period=re.search(r'name="period" value="(\d{4}-\d{2})"',page)[1]
