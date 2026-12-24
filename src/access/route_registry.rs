@@ -184,17 +184,30 @@ struct Route {
     retired: bool,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
+    schema: u32,
     revision: u64,
     routes: BTreeMap<String, Route>,
     aliases: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            revision: 0,
+            routes: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+        }
+    }
+}
+
 impl State {
     fn validate(&self) -> bool {
-        if self.routes.len() > LIMIT
+        if self.schema != 1
+            || self.routes.len() > LIMIT
             || self.aliases.values().map(BTreeMap::len).sum::<usize>() > LIMIT
         {
             return false;
