@@ -40,6 +40,7 @@ def main(args):
         keys = {name: os.urandom(32).hex() for name in (
             "MOUNT_PREFS_SESSION","MOUNT_PREFS_RECEIVER","MOUNT_PREFS_METER","MOUNT_PREFS_GITHUB")}
         observed = []
+        revoked = {"42":False,"43":False}
         class Receiver(http.server.BaseHTTPRequestHandler):
             def log_message(self,*_): pass
             def do_DELETE(self):
@@ -70,8 +71,11 @@ def main(args):
                                  {"name":"sub","kind":"directory","mode":"0555"},
                                  {"name":"locked.txt","kind":"file","mode":"0000","locked":True}]
                         if subject=="42": entries.append({"name":"owner-only.txt","kind":"file","mode":"0400"})
+                        if revoked[subject]: entries=[e for e in entries if e["name"]!="report.txt"]
                         result={"structuredContent":{"path":path,"entries":entries}}
-                    elif verb=="read" and path in ("/docs/report.txt","/_hosts/light/docs/report.txt"):
+                    elif verb=="ls" and path=="/empty":
+                        result={"structuredContent":{"path":path,"entries":[]}}
+                    elif verb=="read" and path in ("/docs/report.txt","/_hosts/light/docs/report.txt") and not revoked[subject]:
                         result={"structuredContent":{"path":path,"text":"<script>not executable</script>"}}
                     elif verb=="read" and path=="/docs/oversized.txt":
                         result={"structuredContent":{"path":path,"text":"a"*(256*1024+1)}}
@@ -105,12 +109,16 @@ enabled = false
              "--nocapture"],env=dict(os.environ,**keys,METER_MOUNT_PREFS_TEST_CONFIG=str(config),
               METER_MOUNT_PREFS_TEST_CA=str(ca)),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         cookies={s:signed_cookie(keys["MOUNT_PREFS_SESSION"],"gh-web1","github-"+s) for s in ("42","43")}
-        def request(path, subject=None, lang="en"):
+        def request(path, subject=None, lang="en", *, cookie=None, method="GET", body=None, post_origin=None):
             headers={"Host":urlsplit(origin).netloc,"Accept-Language":lang}
-            if subject:headers["Cookie"]=cookies[subject]+"; ssmcp_appearance="+("zh.dark" if lang=="zh" else "en.light")
+            cookie=cookies[subject] if subject else cookie
+            headers["Cookie"]=(cookie+"; " if cookie else "")+"ssmcp_appearance="+("zh.dark" if lang=="zh" else "en.light")
+            if method=="POST":
+                headers["Content-Type"]="application/x-www-form-urlencoded"
+                headers["Origin"]=post_origin or origin
             c=http.client.HTTPConnection("127.0.0.1",meter_port,timeout=8)
             try:
-                c.request("GET",path,headers=headers);r=c.getresponse();return r.status,r.headers,r.read()
+                c.request(method,path,body=body,headers=headers);r=c.getresponse();return r.status,r.headers,r.read()
             finally:c.close()
         try:
             for _ in range(100):
@@ -150,29 +158,48 @@ enabled = false
             assert "layout=fhs" in projected and "preview=true" in projected
             assert "/mnt/light/docs" in projected or "docs</" in projected
             print("PASS actual authenticated mount route: canonical aliases, account-bound opaque IDs, gated preview, size bound, CSP and no-store")
+            assert b"local-clear" in request("/account/mounts?path=%2Fempty","42")[2]
+            expired_payload=f"gh-web1.github-42.{int(time.time())-2}"
+            expired_tag=base64.urlsafe_b64encode(hmac.digest(keys["MOUNT_PREFS_SESSION"].encode(),expired_payload.encode(),"sha256")).decode().rstrip("=")
+            expired="__Host-meter="+expired_payload+"."+expired_tag
+            before=len(observed)
+            assert request(fhs,cookie=expired)[0] in (302,303,307)
+            assert len(observed)==before
             if args.screenshots:
-                browser_check(args.screenshots,request,fhs,observed)
+                browser_check(args.screenshots,request,fhs,observed,cookies,expired,revoked,origin)
         finally:
             process.terminate();process.wait(timeout=5)
             receiver.shutdown();receiver.server_close();runner.join(timeout=2)
 
-def browser_check(out, request, route, observed):
+def browser_check(out, request, route, observed, cookies, expired, revoked, fixture_origin):
     # Serve genuine Meter bodies and security headers at a local browser origin.
     # Account switching is fixture-only and does not set real browser cookies.
     import websocket
     from urllib.request import urlopen
     class Proxy(http.server.BaseHTTPRequestHandler):
         def log_message(self,*_):pass
-        def do_GET(self):
+        def do_GET(self):self.forward()
+        def do_POST(self):self.forward()
+        def forward(self):
             url=urlsplit(self.path)
-            if url.path not in ("/account/mounts","/site.css","/account/mounts.css"):
-                self.send_error(404);return
-            status,headers,body=request(self.path,self.server.subject,self.server.lang)
+            if url.path not in ("/","/account","/account/logout","/account/mounts","/site.css","/account/mounts.css"):
+                self.send_error(401,"Sign in required by fixture");return
+            kwargs={"cookie":self.headers.get("Cookie"),"method":self.command}
+            if self.command=="POST":
+                kwargs["body"]=self.rfile.read(int(self.headers.get("Content-Length","0")))
+                assert self.headers.get("Origin")==f"http://127.0.0.1:{self.server.server_port}"
+                kwargs["post_origin"]=fixture_origin
+            status,headers,body=request(self.path,lang=self.server.lang,**kwargs)
+            self.server.responses.append((self.command,url.path,status))
             self.send_response(status)
-            for name in ("Content-Type","Cache-Control","Content-Security-Policy","Referrer-Policy"):
-                if name in headers:self.send_header(name,headers[name])
+            for name in ("Content-Type","Cache-Control","Content-Security-Policy","Referrer-Policy","Set-Cookie","Location"):
+                for value in headers.get_all(name,[]):
+                    if name=="Location" and urlsplit(value).netloc:
+                        assert value.startswith(fixture_origin+"/")
+                        value=urlsplit(value).path
+                    self.send_header(name,value)
             self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
-    proxy=http.server.ThreadingHTTPServer(("127.0.0.1",0),Proxy);proxy.subject="42";proxy.lang="zh"
+    proxy=http.server.ThreadingHTTPServer(("127.0.0.1",0),Proxy);proxy.lang="zh";proxy.responses=[]
     thread=threading.Thread(target=proxy.serve_forever,daemon=True);thread.start()
     out.mkdir(parents=True,exist_ok=True)
     try:
@@ -208,8 +235,15 @@ def browser_check(out, request, route, observed):
                     return result["result"].get("value")
                 def viewport(width,height):
                     cdp("Emulation.setDeviceMetricsOverride",{"width":width,"height":height,"deviceScaleFactor":1,"mobile":False})
+                base=f"http://127.0.0.1:{proxy.server_port}"
+                cdp("Network.enable")
+                def session(cookie):
+                    assert cdp("Network.setCookie",{"name":"__Host-meter","value":cookie.split("=",1)[1],
+                        "url":base+"/","secure":True,"httpOnly":True,"path":"/","sameSite":"Lax"})["success"]
                 def go():
-                    cdp("Page.navigate",{"url":f"http://127.0.0.1:{proxy.server_port}"+route})
+                    before=len(proxy.responses)
+                    cdp("Page.navigate",{"url":base+route})
+                    wait(lambda:any(x==("GET","/account/mounts",200) for x in proxy.responses[before:]))
                     wait(lambda:evaluate("document.readyState==='complete' && document.querySelector('.local-browser')?.hidden===false"))
                 def count():return evaluate("[...document.querySelectorAll('tbody tr')].filter(r=>!r.hidden).length")
                 def click(selector):evaluate(f"document.querySelector({json.dumps(selector)}).click();true")
@@ -218,7 +252,7 @@ def browser_check(out, request, route, observed):
                 def image(name):
                     data=cdp("Page.captureScreenshot",{"format":"png"})["data"]
                     (out/name).write_bytes(base64.b64decode(data))
-                viewport(390,844);go()
+                session(cookies["42"]);viewport(390,844);go()
                 assert evaluate("document.documentElement.scrollWidth <= innerWidth + 2")
                 assert count()==4
                 before=len(observed);search("REPORT");assert count()==1
@@ -233,17 +267,44 @@ def browser_check(out, request, route, observed):
                 wait(lambda:evaluate("document.readyState==='complete' && !!document.querySelector('.preview')"))
                 assert "not executable" in evaluate("document.querySelector('.preview').innerText")
                 go();click('[data-filter="recent"]');assert count()==1
-                proxy.subject="43";proxy.lang="en";viewport(1440,900);go()
+                proxy.lang="en";session(cookies["43"]);viewport(1440,900);go()
                 click('[data-filter="favorite"]');assert count()==0
                 click('[data-filter="recent"]');assert count()==0
                 click('[data-filter="all"]');assert count()==3
                 image("mounts-desktop-en.png")
-                proxy.subject="42";go();click('[data-filter="favorite"]');assert count()==1
+                session(cookies["42"]);go();click('[data-filter="favorite"]');assert count()==1
+                # A revocation changes authoritative results, not local labels.
+                revoked["42"]=True;go();click('[data-filter="favorite"]')
+                assert count()==0 and evaluate("!document.body.innerText.includes('report.txt')")
+                assert request("/account/mounts?layout=fhs&path=%2Fmnt%2Flight%2Fdocs%2Freport.txt&preview=true","42")[0]==403
+                revoked["42"]=False;go();click('[data-filter="favorite"]');assert count()==1
+                # Real logout: browser native form, actual Meter cookie-clearing response.
+                cdp("Page.navigate",{"url":base+"/account"})
+                wait(lambda:evaluate("document.readyState==='complete' && !!document.querySelector('form[action=\"/account/logout\"] button')"))
+                click('form[action="/account/logout"] button')
+                wait(lambda:any(x==("POST","/account/logout",303) for x in proxy.responses))
+                wait(lambda:evaluate("document.readyState==='complete' && location.pathname==='/'"))
+                before=len(observed)
+                history=cdp("Page.getNavigationHistory")["entries"]
+                mount_entries=[entry for entry in history if entry["url"]==base+route]
+                assert mount_entries
+                start=len(proxy.responses)
+                cdp("Page.navigateToHistoryEntry",{"entryId":mount_entries[-1]["id"]})
+                wait(lambda:any(x[0]=="GET" and x[1]=="/account/mounts" and x[2] in (302,303,307) for x in proxy.responses[start:]))
+                wait(lambda:evaluate("document.readyState==='complete' && !document.querySelector('.local-browser')"))
+                assert len(observed)==before
+                # Expired authentic fixture session must not load the directory.
+                session(expired);start=len(proxy.responses);cdp("Page.navigate",{"url":base+route})
+                wait(lambda:any(x[0]=="GET" and x[1]=="/account/mounts" and x[2] in (302,303,307) for x in proxy.responses[start:]))
+                wait(lambda:evaluate("document.readyState==='complete' && !document.querySelector('.local-browser')"))
+                assert len(observed)==before
+                # Same account's harmless local preferences persist until clear.
+                session(cookies["42"]);go();click('[data-filter="favorite"]');assert count()==1
                 click(".local-clear");assert count()==0
             finally:
                 if ws:ws.close()
                 chrome.terminate();chrome.wait(timeout=10)
-        print("PASS real Chromium search, favorites, recent opens, preview, account isolation, clear and mobile/desktop")
+        print("PASS real Chromium search, favorites, recent opens, preview, account isolation, revoked row, logout/back, expired session, clear and mobile/desktop")
     finally:proxy.shutdown();proxy.server_close();thread.join(timeout=2)
 
 if __name__=="__main__":

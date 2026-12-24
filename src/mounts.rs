@@ -789,6 +789,18 @@ fn render_layout_account(
     }) {
         html.push_str(l.pick("<p class=\"status\">旧设备路径兼容入口。设备列表位于 /mnt；原有访问权限保持不变。</p>", "<p class=\"status\">Compatibility device path. Device lists live under /mnt; existing access permissions still apply.</p>"));
     }
+    if matches!(&contents, Ok(Contents::Listing(_)))
+        && let Some((credentials, subject)) = preferences
+    {
+        local_controls = true;
+        let key = credentials.mount_preference_id(origin, subject, "");
+        let _ = crate::ui_write!(
+            l,
+            html,
+            r#"<div role="region" aria-label="目录筛选" class="local-browser" data-local-key="{key}" hidden><label for="mount-filter">搜索当前目录</label><input id="mount-filter" type="search" placeholder="按名称筛选" autocomplete="off"><div class="local-browser-actions" role="group" aria-label="目录视图"><button type="button" data-filter="all" aria-pressed="true">全部</button><button type="button" data-filter="favorite" aria-pressed="false">收藏</button><button type="button" data-filter="recent" aria-pressed="false">最近打开</button><button type="button" class="local-clear">清除本机记录</button></div><p class="status local-note" data-star="收藏" data-unstar="取消收藏" data-empty="当前目录没有匹配项" data-unavailable="本机存储不可用，仅本页有效">仅筛选当前已加载目录。每个账户在本机最多保留 64 项收藏、64 项最近打开记录，退出登录后仍保留，可随时清除。</p><p class="local-result" role="status"></p></div>"#,
+            r#"<div role="region" aria-label="Folder filters" class="local-browser" data-local-key="{key}" hidden><label for="mount-filter">Search this folder</label><input id="mount-filter" type="search" placeholder="Filter by name" autocomplete="off"><div class="local-browser-actions" role="group" aria-label="Folder view"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="favorite" aria-pressed="false">Starred</button><button type="button" data-filter="recent" aria-pressed="false">Recently opened</button><button type="button" class="local-clear">Clear local history</button></div><p class="status local-note" data-star="Star" data-unstar="Unstar" data-empty="No matches in this folder" data-unavailable="Local storage unavailable; changes last on this page only">Only the loaded folder. Up to 64 stars and 64 recent opens per account remain in this browser after logout; clear them at any time.</p><p class="local-result" role="status"></p></div>"#
+        );
+    }
     let (status, message) = match contents {
         Ok(Contents::Listing(_)) if personal_home => {
             let devices = layout_ui::url(page, "/mnt", false);
@@ -851,16 +863,6 @@ fn render_layout_account(
                 format!("{count} {}", l.pick("项", "items"))
             };
             let _ = write!(html, r#"<p class="summary">{summary}</p>"#);
-            if let Some((credentials, subject)) = preferences {
-                local_controls = true;
-                let key = credentials.mount_preference_id(origin, subject, "");
-                let _ = crate::ui_write!(
-                    l,
-                    html,
-                    r#"<div role="region" aria-label="目录筛选" class="local-browser" data-local-key="{key}" hidden><label for="mount-filter">搜索当前目录</label><input id="mount-filter" type="search" placeholder="按名称筛选" autocomplete="off"><div class="local-browser-actions" role="group" aria-label="目录视图"><button type="button" data-filter="all" aria-pressed="true">全部</button><button type="button" data-filter="favorite" aria-pressed="false">收藏</button><button type="button" data-filter="recent" aria-pressed="false">最近打开</button><button type="button" class="local-clear">清除本机记录</button></div><p class="status local-note" data-star="收藏" data-unstar="取消收藏" data-empty="当前目录没有匹配项" data-unavailable="本机存储不可用，仅本页有效">仅当前已加载目录；本机最多保留 64 项收藏和 64 项最近打开记录。</p><p class="local-result" role="status"></p></div>"#,
-                    r#"<div role="region" aria-label="Folder filters" class="local-browser" data-local-key="{key}" hidden><label for="mount-filter">Search this folder</label><input id="mount-filter" type="search" placeholder="Filter by name" autocomplete="off"><div class="local-browser-actions" role="group" aria-label="Folder view"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="favorite" aria-pressed="false">Starred</button><button type="button" data-filter="recent" aria-pressed="false">Recently opened</button><button type="button" class="local-clear">Clear local history</button></div><p class="status local-note" data-star="Star" data-unstar="Unstar" data-empty="No matches in this folder" data-unavailable="Local storage unavailable; changes last on this page only">Only this loaded folder; up to 64 stars and 64 recent opens stay in this browser.</p><p class="local-result" role="status"></p></div>"#
-                );
-            }
             html.push_str(l.pick(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#,r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#));
             for entry in listing.entries {
                 let target = child(path, &entry.name);

@@ -78,6 +78,16 @@
         catch { persistent = false; warn(); }
         refresh();
     });
+    // A browser may restore a no-store document from its back/forward cache.
+    // Hide its stale account listing before caching and require the ordinary
+    // authenticated navigation when restored. Never reconstruct rows from local data.
+    const directory = document.querySelector(".browser");
+    window.addEventListener("pagehide", event => {
+        if (event.persisted) directory.hidden = true;
+    });
+    window.addEventListener("pageshow", event => {
+        if (event.persisted) location.reload();
+    });
     panel.hidden = false;
     refresh();
 })();
