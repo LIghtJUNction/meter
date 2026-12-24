@@ -1319,6 +1319,43 @@ fn consent_check_unavailable(check: bool, status: StatusCode) -> Response {
     response
 }
 
+// An opt-in presentation mode for browser clients with HTTPS callbacks.
+// Keep the standard OAuth redirect for every other caller, including native
+// loopback clients, hosted OAuth, and flows with additional approval semantics.
+fn manual_callback_available(prefix: &str, headers: &HeaderMap, flow: &Pending) -> bool {
+    prefix == "/oauth"
+        && browser_navigation(headers)
+        && flow.scope == Scope::Mcp
+        && flow.terminal_approval.is_none()
+        && flow.management.is_none()
+        && Url::parse(&flow.request.redirect_uri).is_ok_and(|uri| uri.scheme() == "https")
+}
+
+fn manual_callback_page(location: &str) -> Response {
+    let mut response = crate::site::page(
+        "授权已确认",
+        &format!(
+            "<h1>授权已确认</h1><p>请点击下方链接返回发起连接的 App，完成剩余连接步骤。此链接短时有效；过期后请从 App 重新发起授权。</p><p><a id=ssmcp-oauth-return-app href=\"{}\" rel=\"noreferrer\" referrerpolicy=\"no-referrer\">返回 App</a></p>",
+            escape(location)
+        ),
+    )
+    .into_response();
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
 async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> Response {
     let Some((browser_origin, prefix)) = browser_definition(&app, &headers, &uri) else {
         return StatusCode::NOT_FOUND.into_response();
@@ -1440,6 +1477,10 @@ async fn consent(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri) -> R
         <button type=submit name=management value=account>允许访问 MCP 并管理审批与账户</button> <button type=submit name=management value=deny>拒绝</button>"#.to_owned()
     } else if flow.management.is_some() {
         r#"<p>应用可访问挂载资源、调用允许的工具，并能查看、批准或拒绝确认请求、资源共享和权限变更。授权最长持续 30 天。</p><button type=submit name=management value=yes>允许访问 MCP 并管理审批</button> <button type=submit name=management value=deny>拒绝</button>"#.to_owned()
+    } else if manual_callback_available(prefix, &headers, flow) {
+        // Default is unchanged. This second button explicitly selects a
+        // manual handoff for browsers that cannot follow a callback chain.
+        "<button type=submit>授权</button> <button type=submit name=return_mode value=manual>授权并手动返回 App</button><p>若自动返回卡住，可以在 App 重新发起连接并选择手动返回。</p>".to_owned()
     } else {
         format!("<button>{button}</button>")
     };
@@ -1475,6 +1516,7 @@ struct Approval {
     flow: String,
     terminal: Option<String>,
     management: Option<String>,
+    return_mode: Option<String>,
 }
 
 fn same_origin_form(headers: &HeaderMap, browser_origin: &str) -> bool {
@@ -1533,6 +1575,11 @@ async fn approve(
         .filter(|flow| flow.expires > now && flow.browser_origin == browser_origin)
     else {
         return failure("invalid_request");
+    };
+    let manual_callback = match input.return_mode.as_deref() {
+        None => false,
+        Some("manual") if manual_callback_available(prefix, &headers, &flow) => true,
+        _ => return failure("invalid_request"),
     };
     match (flow.terminal_approval.as_ref(), input.terminal.as_deref()) {
         (None, None) => {}
@@ -1639,7 +1686,14 @@ async fn approve(
             expires: now + 60,
         },
     );
-    let mut response = Redirect::to(&location).into_response();
+    // The code, state, target and expiration are exactly those of the
+    // original redirect. The explicitly selected browser presentation only
+    // makes the user choose the validated callback link themselves.
+    let mut response = if manual_callback {
+        manual_callback_page(&location)
+    } else {
+        Redirect::to(&location).into_response()
+    };
     clear_consent(&mut response, &headers, key, slot);
     response
 }
