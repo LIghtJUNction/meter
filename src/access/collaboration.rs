@@ -516,15 +516,15 @@ pub(super) fn description_localized(a: &Action, l: crate::site::Locale) -> Strin
         }
         "test_invite" if spec.plan.as_ref().is_some_and(|p| p.read_sample) => crate::ui_format!(
             l,
-            "允许 {user} 测试读取 /_hosts/{}{} 的首个字节。只返回是否成功，内容不回传。请使用专门的测试文件。",
-            "Allow {user} to test reading the first byte of /_hosts/{}{}. Only success status is returned, not content. Use a dedicated test file.",
+            "允许 {user} 测试读取 /{}{} 的首个字节。只返回是否成功，内容不回传。请使用专门的测试文件。",
+            "Allow {user} to test reading the first byte of /{}{}. Only success status is returned, not content. Use a dedicated test file.",
             r.device,
             r.path
         ),
         "test_invite" => crate::ui_format!(
             l,
-            "邀请 {user} 测试 /_hosts/{}{} 的访问权限。仅核对这一路径的元数据，不读取正文或执行命令。",
-            "Invite {user} to test access to /_hosts/{}{}. Only its metadata is checked; no file content or commands.",
+            "邀请 {user} 测试 /{}{} 的访问权限。仅核对这一路径的元数据，不读取正文或执行命令。",
+            "Invite {user} to test access to /{}{}. Only its metadata is checked; no file content or commands.",
             r.device,
             r.path
         ),

@@ -422,7 +422,7 @@ async fn browse(
     };
     let mut contents = load(&app.mounts_client, &endpoint, &token, &canonical, view).await;
     // When the user unchecks "Hide special folders" at personal root `/`, surface
-    // server-reserved `/_...` directories (excluding removed legacy `/_host`).
+    // server-reserved `/_...` directories (excluding retired `/_host` and `/_hosts`).
     if !hide_special
         && matches!(view, View::Directory)
         && canonical == DEVICES
@@ -434,6 +434,7 @@ async fn browse(
             for entry in root_list.entries {
                 if entry.name.starts_with('_')
                     && entry.name != "_host"
+                    && entry.name != "_hosts"
                     && !list
                         .entries
                         .iter()
@@ -443,7 +444,7 @@ async fn browse(
                 }
             }
         }
-        for reserved in ["_hosts", "_users", "_teams", "_shared"] {
+        for reserved in ["_users", "_teams", "_shared"] {
             if !list
                 .entries
                 .iter()
@@ -960,15 +961,12 @@ fn render_with_options(
         ),
         Ok(Contents::Listing(listing)) => {
             let total_entries = listing.entries.len();
-            let visible_entries: Vec<Entry> = if hide_special {
-                listing
-                    .entries
-                    .into_iter()
-                    .filter(|entry| !is_special_entry(entry))
-                    .collect()
-            } else {
-                listing.entries
-            };
+            let visible_entries: Vec<Entry> = listing
+                .entries
+                .into_iter()
+                .filter(|entry| entry.name != "_host" && entry.name != "_hosts")
+                .filter(|entry| !hide_special || !is_special_entry(entry))
+                .collect();
             let hidden_count = total_entries.saturating_sub(visible_entries.len());
             let count = visible_entries.len();
             let hidden_note = if hidden_count > 0 {
