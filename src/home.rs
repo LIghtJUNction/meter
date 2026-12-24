@@ -124,10 +124,14 @@ mod tests {
             "https://github.com/LIghtJUNction/meter/blob/main/LICENSE",
             "/account/traffic",
             "ssmcp@lmm.best",
+            "When tool-call statistics are enabled",
+            "short-lived random event identifiers and timestamps",
+            "累计范围限统计启用期间",
+            "totals for deleted accounts remain included",
         ] {
             assert!(policy.contains(text), "missing {text}");
         }
-        assert_eq!(policy.matches("<p lang=\"en\">").count(), 6);
+        assert_eq!(policy.matches("<p lang=\"en\">").count(), 7);
         assert!(!policy.contains("<script"));
     }
 }
