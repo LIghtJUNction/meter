@@ -147,7 +147,10 @@ enabled = false
             assert request(route)[0] in (302,303,307)
             assert request("/account/mounts?path=%2Fdocs%2Fsecret.txt&preview=true","43")[0]==403
             status,headers,body=request("/account/mounts?path=%2Fdocs%2Freport.txt&preview=true","43")
-            assert status==200 and b"&lt;script&gt;not executable&lt;/script&gt;" in body and b"<script>" not in body
+            assert status==200 and b"&lt;script&gt;not executable&lt;/script&gt;" in body and b"<script>not executable</script>" not in body
+            preview_script=re.search(rb"<script>(.*?)</script>",body,re.S).group(1)
+            assert f"script-src 'sha256-{base64.b64encode(hashlib.sha256(preview_script).digest()).decode()}'" in headers["Content-Security-Policy"]
+            assert b"local-browser" not in body.split(b"<script>")[0] and headers["Cache-Control"]=="no-store"
             assert request("/account/mounts?path=%2Fdocs%2Foversized.txt&preview=true","42")[0]==422
             assert observed[:3]==[("42","ls","/docs"),("43","ls","/docs"),("42","ls","/docs")]
             fhs = "/account/mounts?layout=fhs&path=%2Fmnt%2Flight%2Fdocs"
@@ -287,16 +290,26 @@ def browser_check(out, request, route, observed, cookies, expired, revoked, fixt
                 before=len(observed)
                 history=cdp("Page.getNavigationHistory")["entries"]
                 mount_entries=[entry for entry in history if entry["url"]==base+route]
-                assert mount_entries
+                preview_entries=[entry for entry in history if "preview=true" in urlsplit(entry["url"]).query]
+                assert mount_entries and preview_entries
                 start=len(proxy.responses)
                 cdp("Page.navigateToHistoryEntry",{"entryId":mount_entries[-1]["id"]})
                 wait(lambda:any(x[0]=="GET" and x[1]=="/account/mounts" and x[2] in (302,303,307) for x in proxy.responses[start:]))
                 wait(lambda:evaluate("document.readyState==='complete' && !document.querySelector('.local-browser')"))
                 assert len(observed)==before
-                # Expired authentic fixture session must not load the directory.
+                start=len(proxy.responses)
+                cdp("Page.navigateToHistoryEntry",{"entryId":preview_entries[-1]["id"]})
+                wait(lambda:any(x[0]=="GET" and x[1]=="/account/mounts" and x[2] in (302,303,307) for x in proxy.responses[start:]))
+                wait(lambda:evaluate("document.readyState==='complete' && !document.querySelector('.preview')"))
+                assert len(observed)==before
+                # Expired authentic fixture session must not load the directory or preview.
                 session(expired);start=len(proxy.responses);cdp("Page.navigate",{"url":base+route})
                 wait(lambda:any(x[0]=="GET" and x[1]=="/account/mounts" and x[2] in (302,303,307) for x in proxy.responses[start:]))
                 wait(lambda:evaluate("document.readyState==='complete' && !document.querySelector('.local-browser')"))
+                assert len(observed)==before
+                start=len(proxy.responses);cdp("Page.navigate",{"url":preview_entries[-1]["url"]})
+                wait(lambda:any(x[0]=="GET" and x[1]=="/account/mounts" and x[2] in (302,303,307) for x in proxy.responses[start:]))
+                wait(lambda:evaluate("document.readyState==='complete' && !document.querySelector('.preview')"))
                 assert len(observed)==before
                 # Same account's harmless local preferences persist until clear.
                 session(cookies["42"]);go();click('[data-filter="favorite"]');assert count()==1
@@ -304,7 +317,7 @@ def browser_check(out, request, route, observed, cookies, expired, revoked, fixt
             finally:
                 if ws:ws.close()
                 chrome.terminate();chrome.wait(timeout=10)
-        print("PASS real Chromium search, favorites, recent opens, preview, account isolation, revoked row, logout/back, expired session, clear and mobile/desktop")
+        print("PASS real Chromium search, favorites, recent opens, preview, account isolation, revoked row, directory/preview logout-back and expiry, clear and mobile/desktop")
     finally:proxy.shutdown();proxy.server_close();thread.join(timeout=2)
 
 if __name__=="__main__":

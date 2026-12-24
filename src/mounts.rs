@@ -644,7 +644,7 @@ fn render_layout_account(
     preferences: Option<(&crate::auth::Credentials, &str)>,
 ) -> Response {
     let l = crate::site::Locale::current();
-    let mut local_controls = false;
+    let mut local_script = preferences.is_some() && matches!(&contents, Ok(Contents::Text(_)));
     // Authority-bearing operations keep their canonical path. Only navigation
     // and breadcrumbs use the reversible virtual display projection.
     let navigate = |target: &str, preview: bool| {
@@ -792,7 +792,7 @@ fn render_layout_account(
     if matches!(&contents, Ok(Contents::Listing(_)))
         && let Some((credentials, subject)) = preferences
     {
-        local_controls = true;
+        local_script = true;
         let key = credentials.mount_preference_id(origin, subject, "");
         let _ = crate::ui_write!(
             l,
@@ -1041,7 +1041,7 @@ fn render_layout_account(
         let _ = write!(html, r#"<p class="status">{message}</p>"#);
     }
     html.push_str("</div>");
-    if local_controls {
+    if local_script {
         let _ = write!(html, "<script>{LOCAL_BROWSER_SCRIPT}</script>");
     }
     let mut response = (
@@ -1057,7 +1057,7 @@ fn render_layout_account(
         ),
     )
         .into_response();
-    if local_controls {
+    if local_script {
         let checksum = data_encoding::BASE64.encode(
             ring::digest::digest(&ring::digest::SHA256, LOCAL_BROWSER_SCRIPT.as_bytes()).as_ref(),
         );
