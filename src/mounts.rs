@@ -899,8 +899,8 @@ fn render_layout(
                 let access = entry.access_url.as_deref().filter(|url| {
                     url.starts_with(&format!("{origin}{access_prefix}/resource?"))
                 }).map(|url| {
-                    let label = if entry.locked { l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings") } else if entry.can_manage { l.pick("管理访问权限", "Manage access permissions") } else { l.pick("查看访问权限", "View access permissions") };
-                    let mark = if entry.locked { "🔒" } else { l.pick("权限", "Permissions") };
+                    let label = if entry.locked { l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings") } else if entry.can_manage && matches!(entry.kind, Kind::File | Kind::Directory) { l.pick("共享与权限", "Share and manage access") } else if entry.can_manage { l.pick("管理访问权限", "Manage access permissions") } else { l.pick("查看访问权限", "View access permissions") };
+                    let mark = if entry.locked { "🔒" } else if entry.can_manage && matches!(entry.kind, Kind::File | Kind::Directory) { l.pick("共享与权限", "Share & access") } else { l.pick("权限", "Permissions") };
                     let projected = url.strip_prefix(&format!("{origin}{access_prefix}/resource?"))
                         .map(|query| format!("{origin}{account_navigation_prefix}/resource?{query}"))
                         .unwrap_or_else(|| url.to_owned());

@@ -194,6 +194,8 @@ def checks(binary, screenshots=None, compare_old=False):
                     if not compare_old:
                         assert evaluate("getComputedStyle(document.querySelector('.access-form select')).borderTopWidth") == "0px"
                         assert evaluate("getComputedStyle(document.querySelector('.access-form button')).borderTopWidth") == "0px"
+                        assert evaluate("""(() => { const named = [...document.querySelectorAll('form')].find(f => f.querySelector('input[name=user], input[name=\"user\"]') && f.querySelector('select[name=permissions]')); const legacy = [...document.querySelectorAll('details')].find(d => d.querySelector('select[name=visibility]')); return !!named && !!legacy && named.querySelector('select[name=permissions]').value === 'r--' && named.querySelector('input[name=user]').required && named.getBoundingClientRect().height > 0 && !legacy.open && !(named.closest('details')); })()""")
+                        assert evaluate("document.body.innerText.includes('Share with a specific account')")
                     snapshot("mobile-en-resource")
             if not compare_old:
                 navigate("/account/mounts", "Legacy layout")

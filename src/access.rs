@@ -2273,6 +2273,51 @@ async fn resource_page(
         );
     }
     if actor == resource.owner {
+        let _ = crate::ui_write!(
+            l,
+            body,
+            "<section><h2>指定账号授权</h2><p>仅向填写的账号授权。默认只读；选择其他权限前，请核对实际范围。</p>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人（本站连接名或 用户@中继域名）<input name=\"user\" required maxlength=\"320\"></label><label>权限<select name=\"permissions\"><option value=\"r--\">读取文件</option><option value=\"r-x\">本站读取与执行，跨站仅浏览目录</option><option value=\"rwx\">读取、写入与执行</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>",
+            "<section><h2>Share with a specific account</h2><p>Share only with the named account. Read-only is selected by default; review the actual scope before choosing other permissions.</p>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>Recipient (local connection name or user@relay domain)<input name=\"user\" required maxlength=\"320\"></label><label>Permissions<select name=\"permissions\"><option value=\"r--\">Read files</option><option value=\"r-x\">Local read and execute; cross-site directory browsing only</option><option value=\"rwx\">Read, write and execute</option></select></label><label>Validity<select name=\"expires_in\"><option value=\"86400\">1 day</option><option value=\"604800\">7 days</option><option value=\"2592000\">30 days</option><option value=\"0\">Until revoked</option></select></label><button>Review authorization</button></form>"
+        );
+        if !view.grants.is_empty() {
+            body.push_str(l.pick("<h3>已有直接授权</h3><p>撤销须再次确认，仅停止该项授权的后续使用；其他权限仍可能允许访问。已下载的文件不会被收回。</p><ul>", "<h3>Existing explicit grants</h3><p>Review revocation to stop future use of this grant. Other permissions may still allow access. Previously downloaded files cannot be recalled.</p><ul>"));
+            for grant in &view.grants {
+                let recipient = app
+                    .directory
+                    .lock()
+                    .ok()
+                    .and_then(|directory| recipient_handle(&directory, &grant.subject))
+                    .unwrap_or_else(|| l.pick("接收人不可用", "Recipient unavailable").to_owned());
+                let expiry = if grant.expires_at == 0 {
+                    l.pick("直到撤销", "Until revoked").to_owned()
+                } else {
+                    let date = inbox::short_utc(grant.expires_at);
+                    if grant.expires_at <= now() {
+                        format!("{} {date}", l.pick("已到期", "Expired"))
+                    } else {
+                        date
+                    }
+                };
+                let _ = crate::ui_write!(
+                    l,
+                    body,
+                    "<li>{} · 权限 {} · {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">撤销授权</button></form></li>",
+                    "<li>{} · Permissions {} · {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">Revoke access</button></form></li>",
+                    escape(&recipient),
+                    inbox::grant_mask(grant.permissions),
+                    escape(&expiry),
+                    escape(&grant.subject)
+                );
+            }
+            body.push_str("</ul>");
+        } else {
+            body.push_str(l.pick("<p>暂无直接授权。</p>", "<p>No explicit grants.</p>"));
+        }
+        body.push_str(l.pick(r#"<p><a href="/account/notifications">查看待处理及近期请求</a> · <a href="/account/grants">所有直接授权</a></p></section>"#, r#"<p><a href="/account/notifications">Review pending and recent requests</a> · <a href="/account/grants">All explicit grants</a></p></section>"#));
+        body.push_str(l.pick(
+            "<details><summary>其他访问设置</summary>",
+            "<details><summary>Other access settings</summary>",
+        ));
         sharing::controls(&app, &resource, &form_start, &mut body);
         body.push_str(l.pick("<section><h2>口令</h2>", "<section><h2>Password</h2>"));
         body.push_str(&form_start);
@@ -2310,34 +2355,7 @@ async fn resource_page(
             view.mode,
             escape(&group)
         );
-        let _ = crate::ui_write!(
-            l,
-            body,
-            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人（本站连接名或 用户@中继域名）<input name=\"user\" required maxlength=\"320\"></label><label>权限<select name=\"permissions\"><option value=\"r--\">读取文件</option><option value=\"r-x\">本站读取与执行，跨站仅浏览目录</option><option value=\"rwx\">读取、写入与执行</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>",
-            "<section><h2>Share with a user</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>Recipient (local connection name or user@relay domain)<input name=\"user\" required maxlength=\"320\"></label><label>Permissions<select name=\"permissions\"><option value=\"r--\">Read files</option><option value=\"r-x\">Local read and execute; cross-site directory browsing only</option><option value=\"rwx\">Read, write and execute</option></select></label><label>Validity<select name=\"expires_in\"><option value=\"86400\">1 day</option><option value=\"604800\">7 days</option><option value=\"2592000\">30 days</option><option value=\"0\">Until revoked</option></select></label><button>Review authorization</button></form>"
-        );
-        if !view.grants.is_empty() {
-            body.push_str(l.pick("<h3>已有授权</h3><p>撤销须再次确认，仅停止该项授权的后续使用；其他权限仍可能允许访问。已下载的文件不会被收回。</p><ul>", "<h3>Existing grants</h3><p>Review revocation to stop future use of this grant. Other permissions may still allow access. Previously downloaded files cannot be recalled.</p><ul>"));
-            for grant in &view.grants {
-                let recipient = app
-                    .directory
-                    .lock()
-                    .ok()
-                    .and_then(|directory| recipient_handle(&directory, &grant.subject))
-                    .unwrap_or_else(|| l.pick("接收人不可用", "Recipient unavailable").to_owned());
-                let _ = crate::ui_write!(
-                    l,
-                    body,
-                    "<li>{} · 权限 {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">撤销授权</button></form></li>",
-                    "<li>{} · Permissions {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">Revoke access</button></form></li>",
-                    escape(&recipient),
-                    grant.permissions,
-                    escape(&grant.subject)
-                );
-            }
-            body.push_str("</ul>");
-        }
-        body.push_str("</section>");
+        body.push_str("</details>");
     }
     let _ = crate::ui_write!(
         l,

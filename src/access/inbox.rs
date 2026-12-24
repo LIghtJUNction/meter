@@ -4,13 +4,13 @@ use super::*;
 use axum::http::header::{CACHE_CONTROL, REFERRER_POLICY};
 
 const PAGE: usize = 100;
-fn short_utc(timestamp: u64) -> String {
+pub(super) fn short_utc(timestamp: u64) -> String {
     crate::commerce::expiry_label(timestamp, 0)
         .ok()
         .and_then(|s| s.get(..16).map(|prefix| format!("{prefix} UTC")))
         .unwrap_or_else(|| timestamp.to_string())
 }
-fn grant_mask(bits: u8) -> String {
+pub(super) fn grant_mask(bits: u8) -> String {
     [(4, 'r'), (2, 'w'), (1, 'x')]
         .into_iter()
         .map(|(mask, ch)| if bits & mask != 0 { ch } else { '-' })
