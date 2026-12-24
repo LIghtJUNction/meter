@@ -22,7 +22,7 @@ from mount_browser import Meter, signed_cookie, b64
 from device_login import request
 
 ALLOWED = {"/", "/appearance", "/account", "/account/settings", "/account/email",
-           "/account/mounts", "/account/context", "/_/resource", "/_/profile", "/_/collaboration", "/_/shares",
+           "/account/mounts", "/account/context", "/_/resource", "/_/profile", "/_/collaboration", "/_/shares", "/account/resource", "/account/profile", "/srv/collaboration", "/srv/shares",
            "/oauth/device", "/oauth/consent", "/site.css", "/account/mounts.css"}
 ORIGIN = "https://appearance-fixture.invalid"
 
@@ -201,9 +201,24 @@ def checks(binary, screenshots=None, compare_old=False):
                 assert evaluate("Array.from(document.querySelectorAll('a.entry-name')).map(a=>a.innerText.trim()).join(',')") == "home,mnt,srv,etc,usr"
                 assert evaluate("""document.querySelector('a.entry-name[href*="path=%2Fhome"]').getAttribute('href')""") == "/account/mounts?layout=fhs&path=%2Fhome"
                 assert evaluate("""document.querySelector('a.entry-name[href*="path=%2Fmnt"]').getAttribute('href')""") == "/account/mounts?layout=fhs&path=%2Fmnt"
+                assert evaluate("""document.querySelector('a[href="/srv/collaboration"]') !== null && document.querySelector('a[href="/account/profile"]') !== null && document.querySelector('a[href="/srv/shares"]') !== null""")
+                navigate("/srv/collaboration", "Collaboration")
+                assert evaluate("""document.querySelector('a[href="/account/profile"]') !== null && document.querySelector('form[action="/_/collaboration"]') !== null""")
+                navigate("/account/profile", "Profile visibility")
+                assert evaluate("""document.querySelector('form[action="/_/profile"]') !== null""")
+                navigate("/account/mounts", "Legacy layout")
                 snapshot("mobile-en-fhs-root")
                 # This fixture deliberately has no trusted receiver TLS, so the
                 # real canonical home/devices request must fail closed.
+                navigate("/srv/shares", "My shares")
+                assert evaluate("""document.querySelector('a[href*="path=%2Fsrv%2Fshared"]').getAttribute('href')""") == "/account/mounts?layout=fhs&path=%2Fsrv%2Fshared"
+                navigate("/account/mounts?layout=fhs&path=%2Fsrv", "Mounts")
+                assert evaluate("""document.querySelector('a.entry-name[href*="path=%2Fsrv%2Fshared"]').getAttribute('href')""") == "/account/mounts?layout=fhs&path=%2Fsrv%2Fshared"
+                assert evaluate("""document.querySelector('a.entry-name[href*="path=%2Fsrv%2Fgroups"]').getAttribute('href')""") == "/account/mounts?layout=fhs&path=%2Fsrv%2Fgroups"
+                navigate("/account/mounts?layout=fhs&path=%2Fsrv%2Fshared", "Cannot read mounts right now")
+                assert evaluate("""document.querySelector('nav[aria-label="Current path"] [aria-current="page"]').textContent""") == "shared"
+                navigate("/account/mounts?layout=fhs&path=%2Fsrv%2Fgroups", "Cannot read mounts right now")
+                assert evaluate("""document.querySelector('nav[aria-label="Current path"] [aria-current="page"]').textContent""") == "groups"
                 navigate("/account/mounts?layout=fhs&path=%2Fhome", "Cannot read mounts right now")
                 assert evaluate("""document.querySelector('nav[aria-label="Current path"] [aria-current=page]').innerText""") == "home"
                 navigate("/account/mounts?layout=fhs&path=%2Fmnt", "Cannot read mounts right now")

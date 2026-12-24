@@ -625,6 +625,7 @@ pub(super) async fn page(
 ) -> Response {
     let l = crate::site::Locale::current();
     let base = prefix(&app);
+    let navigation = account_browser_prefix(&app);
     let endpoint = format!("{base}/collaboration");
     let Some(actor) = app.subject(&headers) else {
         return login(&app, &endpoint);
@@ -638,8 +639,8 @@ pub(super) async fn page(
     );
     let mut html = crate::ui_format!(
         l,
-        r#"<h1>协作</h1><p><a href="{}">浏览挂载</a> · <a href="{base}/profile">用户可见性</a></p><section><h2>待处理</h2>"#,
-        r#"<h1>Collaboration</h1><p><a href="{}">Browse mounts</a> · <a href="{base}/profile">Profile visibility</a></p><section><h2>Pending</h2>"#,
+        r#"<h1>协作</h1><p><a href="{}">浏览挂载</a> · <a href="{navigation}/profile">用户可见性</a></p><section><h2>待处理</h2>"#,
+        r#"<h1>Collaboration</h1><p><a href="{}">Browse mounts</a> · <a href="{navigation}/profile">Profile visibility</a></p><section><h2>Pending</h2>"#,
         browser_page(&app)
     );
     {
@@ -671,8 +672,8 @@ pub(super) async fn page(
                     let _ = crate::ui_write!(
                         l,
                         html,
-                        r#"<a href="{base}/actions/{id}">查看并决定</a>"#,
-                        r#"<a href="{base}/actions/{id}">Review and decide</a>"#
+                        r#"<a href="{navigation}/actions/{id}">查看并决定</a>"#,
+                        r#"<a href="{navigation}/actions/{id}">Review and decide</a>"#
                     );
                 }
                 if item["can_cancel"] == true {
@@ -696,13 +697,14 @@ pub(super) async fn page(
         for (r, g) in state.store.shares(actor) {
             let name = dir.account(&r.owner).name();
             let path = format!("/_users/{name}/~{}{}", r.device, r.path);
+            let displayed = crate::mount_layout::display(&path).unwrap_or_else(|| path.clone());
             let other = dir.account(&g.subject).name();
             let _ = crate::ui_write!(
                 l,
                 html,
                 r#"<p><code>{}</code> → {} · 权限 {}</p>"#,
                 r#"<p><code>{}</code> → {} · Permissions {}</p>"#,
-                escape(&path),
+                escape(&displayed),
                 escape(&other),
                 g.permissions
             );
@@ -712,7 +714,7 @@ pub(super) async fn page(
                     html,
                     r#"<a href="{}">管理或撤销</a>"#,
                     r#"<a href="{}">Manage or revoke</a>"#,
-                    escape(&access_url(&app, &name, r))
+                    escape(&browser_access_url(&app, &name, r))
                 );
             } else {
                 let _ = crate::ui_write!(

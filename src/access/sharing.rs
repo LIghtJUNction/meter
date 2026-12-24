@@ -735,10 +735,10 @@ pub(super) async fn manage(
     };
     let mut body = crate::ui_format!(
         l,
-        r#"<h1>我的分享</h1><p><a href="{}">挂载资源</a> · <a href="{}?path=%2F_shared">收到的跨站分享</a> · <a href="/mcp/_shares/">公开目录</a></p>"#,
-        r#"<h1>My shares</h1><p><a href="{}">Mounts</a> · <a href="{}?path=%2F_shared">Incoming cross-site shares</a> · <a href="/mcp/_shares/">Public directory</a></p>"#,
+        r#"<h1>我的分享</h1><p><a href="{}">挂载资源</a> · <a href="{}">收到的跨站分享</a> · <a href="/mcp/_shares/">公开目录</a></p>"#,
+        r#"<h1>My shares</h1><p><a href="{}">Mounts</a> · <a href="{}">Incoming cross-site shares</a> · <a href="/mcp/_shares/">Public directory</a></p>"#,
         browser_page(&app),
-        browser_page(&app)
+        crate::mounts::system_directory_link(browser_page(&app), "/_shared")
     );
     let mut count = 0;
     for (id, link) in state

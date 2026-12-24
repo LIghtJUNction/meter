@@ -394,7 +394,26 @@ def main(binary, fixtures):
             assert path + ".css" in links.hrefs
             if meter is hosted:
                 assert all(value.startswith("/ssmcp") for value in links.hrefs), links.hrefs
-                assert "GitHub" not in body and "/account" not in body
+                assert "GitHub" not in body and 'href="/account' not in body
+        # Browser-only navigation aliases retain exactly the old protected GET
+        # handlers, headers and POST endpoints (no redirect/replay of mutations).
+        for meter, prefix, cookie in ((standalone, "", github), (hosted, "/ssmcp", session_cookie)):
+            pairs = (("/srv/collaboration", "/_/collaboration", 200),
+                     ("/srv/shares", "/_/shares", 200),
+                     ("/account/profile", "/_/profile", 200),
+                     ("/account/resource?device=fixture&path=%2Ftest.txt", "/_/resource?device=fixture&path=%2Ftest.txt", 200),
+                     ("/account/actions/" + "a"*32, "/_/actions/" + "a"*32, 404))
+            for alias, old, expected in pairs:
+                status, headers, body = meter.request(prefix + alias, cookie)
+                old_status, old_headers, _ = meter.request(prefix + old, cookie)
+                assert status == old_status == expected, (alias, status, old_status)
+                assert headers["Referrer-Policy"] == old_headers["Referrer-Policy"] == "no-referrer"
+                assert headers["Cache-Control"] == "no-store"
+                assert meter.request(prefix + alias, method="POST", body="csrf=invalid", cookie=cookie)[0] == 405
+                if alias.endswith("/profile"):
+                    assert 'action="' + prefix + '/_/profile"' in body
+                if alias.endswith("/collaboration"):
+                    assert 'action="' + prefix + '/_/collaboration"' in body
         assert all(not path.startswith("/mcp") for _, path in provider.events)
         checked.append("private receiver TLS rejected; hosted error-page navigation stays on /ssmcp")
 

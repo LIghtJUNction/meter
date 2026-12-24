@@ -185,6 +185,15 @@ fn link(page: &str, path: &str) -> String {
     format!("{page}?{query}")
 }
 
+/// Default browser link for a canonical virtual system directory. Keep all
+/// authority-bearing requests on the canonical path; only navigation projects.
+pub(super) fn system_directory_link(page: &str, canonical: &str) -> String {
+    match mount_layout::display(canonical) {
+        Some(path) => layout_ui::url(page, &path, false),
+        None => link(page, canonical),
+    }
+}
+
 fn publisher_target(path: &str) -> Option<(&str, &str)> {
     // The relay dispatches device catalog commands on the root MCP session.
     if path == DEVICES {
@@ -707,6 +716,24 @@ fn render_layout(
     } else {
         "/_"
     };
+    let navigation_prefix = if displayed.is_some() {
+        if page == HOSTED_PAGE {
+            "/ssmcp/srv"
+        } else {
+            "/srv"
+        }
+    } else {
+        access_prefix
+    };
+    let account_navigation_prefix = if displayed.is_some() {
+        if page == HOSTED_PAGE {
+            "/ssmcp/account"
+        } else {
+            "/account"
+        }
+    } else {
+        access_prefix
+    };
     let groups = if displayed.is_some() {
         l.pick("用户组", "Groups")
     } else {
@@ -715,8 +742,8 @@ fn render_layout(
     let _ = crate::ui_write!(
         l,
         html,
-        r#"<a href="{}">用户</a><a href="{}">{groups}</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/shares">分享</a><a href="{access_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
-        r#"<a href="{}">Users</a><a href="{}">{groups}</a><a href="{access_prefix}/collaboration">Collaboration</a><a href="{access_prefix}/shares">Shares</a><a href="{access_prefix}/profile">Visibility</a><a href="{current}">Refresh</a></div></div>"#,
+        r#"<a href="{}">用户</a><a href="{}">{groups}</a><a href="{navigation_prefix}/collaboration">协作</a><a href="{navigation_prefix}/shares">分享</a><a href="{account_navigation_prefix}/profile">可见性</a><a href="{current}">刷新</a></div></div>"#,
+        r#"<a href="{}">Users</a><a href="{}">{groups}</a><a href="{navigation_prefix}/collaboration">Collaboration</a><a href="{navigation_prefix}/shares">Shares</a><a href="{account_navigation_prefix}/profile">Visibility</a><a href="{current}">Refresh</a></div></div>"#,
         navigate("/_users", false),
         navigate("/_teams", false)
     );
@@ -857,14 +884,14 @@ fn render_layout(
                         l,
                         r#"<a href="{}">申请</a>"#,
                         r#"<a href="{}">Request</a>"#,
-                        link(&format!("{access_prefix}/collaboration"), &target)
+                        link(&format!("{navigation_prefix}/collaboration"), &target)
                     )
                 } else if target.starts_with("/_hosts/") {
                     crate::ui_format!(
                         l,
                         r#"<a href="{}">邀请</a>"#,
                         r#"<a href="{}">Invite</a>"#,
-                        link(&format!("{access_prefix}/collaboration"), &target)
+                        link(&format!("{navigation_prefix}/collaboration"), &target)
                     )
                 } else {
                     String::new()
@@ -874,7 +901,10 @@ fn render_layout(
                 }).map(|url| {
                     let label = if entry.locked { l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings") } else if entry.can_manage { l.pick("管理访问权限", "Manage access permissions") } else { l.pick("查看访问权限", "View access permissions") };
                     let mark = if entry.locked { "🔒" } else { l.pick("权限", "Permissions") };
-                    format!(r#"<a class="lock-control" href="{}" aria-label="{label}" title="{label}">{mark}</a>"#, escape(url))
+                    let projected = url.strip_prefix(&format!("{origin}{access_prefix}/resource?"))
+                        .map(|query| format!("{origin}{account_navigation_prefix}/resource?{query}"))
+                        .unwrap_or_else(|| url.to_owned());
+                    format!(r#"<a class="lock-control" href="{}" aria-label="{label}" title="{label}">{mark}</a>"#, escape(&projected))
                 }).unwrap_or_else(|| if entry.locked { l.pick("<span class=\"lock-control\" aria-label=\"已锁定\">🔒</span>", "<span class=\"lock-control\" aria-label=\"Locked\">🔒</span>").into() } else { String::new() });
                 let _ = crate::ui_write!(
                     l,
@@ -887,12 +917,16 @@ fn render_layout(
             (StatusCode::OK, "")
         }
         Err(BrowseError::HumanAction(url)) => {
+            let projected = url
+                .strip_prefix(&format!("{origin}{access_prefix}/actions/"))
+                .map(|id| format!("{origin}{account_navigation_prefix}/actions/{id}"))
+                .unwrap_or(url);
             let _ = crate::ui_write!(
                 l,
                 html,
                 r#"<section class="status"><p>资源已锁定。请在本站输入口令，完成后返回并刷新。</p><p><a class="button" href="{}">打开解锁页面</a></p></section>"#,
                 r#"<section class="status"><p>Resource locked. Enter the password on this site, then return and refresh.</p><p><a class="button" href="{}">Open unlock page</a></p></section>"#,
-                escape(&url)
+                escape(&projected)
             );
             (StatusCode::OK, "")
         }
@@ -903,7 +937,7 @@ fn render_layout(
                     .and_then(|rest| rest.split('/').next())
                 && owner != "me"
             {
-                let href = link(&format!("{access_prefix}/collaboration"), path);
+                let href = link(&format!("{navigation_prefix}/collaboration"), path);
                 let _ = crate::ui_write!(
                     l,
                     html,
@@ -1255,7 +1289,7 @@ mod tests {
         let body = to_bytes(denied.into_body(), 1024 * 1024).await.unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("申请访问权限"));
-        assert!(text.contains("/_/collaboration?path=%2F_users%2Falice"));
+        assert!(text.contains("/srv/collaboration?path=%2F_users%2Falice"));
         assert!(!text.contains("%7Ephone"));
         assert!(text.contains("此资源未授权访问"));
     }
@@ -1308,6 +1342,56 @@ mod tests {
             }
         }
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_and_group_navigation_use_fhs_but_legacy_bookmarks_keep_identity() {
+        for page in [super::PAGE, super::HOSTED_PAGE] {
+            for (canonical, display, name) in [
+                ("/_shared", "/srv/shared", "peer.test:8443"),
+                ("/_teams", "/srv/groups", "studio"),
+            ] {
+                let listing = || {
+                    serde_json::from_value::<super::Listing>(json!({
+                        "path":canonical, "entries":[{"name":name,"kind":"directory","mode":"0555"}]
+                    }))
+                    .unwrap()
+                };
+                let projected = html(super::render_layout(
+                    "https://fixture.example",
+                    page,
+                    canonical,
+                    Some(display),
+                    View::Directory,
+                    Ok(Contents::Listing(listing())),
+                ))
+                .await;
+                assert!(projected.contains(&super::system_directory_link(page, canonical)));
+                assert!(projected.contains("path=%2Fsrv"));
+                assert!(projected.contains(&super::link(page, canonical)));
+                let target = format!("{canonical}/{name}");
+                let display_target = crate::mount_layout::display(&target).unwrap();
+                assert!(projected.contains(&super::layout_ui::url(page, &display_target, false)));
+                let legacy = html(super::render(
+                    "https://fixture.example",
+                    page,
+                    canonical,
+                    View::Directory,
+                    Ok(Contents::Listing(listing())),
+                ))
+                .await;
+                assert!(legacy.contains(&super::link(page, &target)));
+                let denied = super::render_layout(
+                    "https://fixture.example",
+                    page,
+                    canonical,
+                    Some(display),
+                    View::Directory,
+                    Err(BrowseError::Denied),
+                );
+                assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+            }
+        }
     }
 
     #[tokio::test]

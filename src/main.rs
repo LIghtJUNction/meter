@@ -1057,7 +1057,12 @@ async fn response_headers(req: axum::extract::Request, next: Next) -> Response {
     let path = path.strip_prefix("/ssmcp").unwrap_or(path);
     let consent_form = req.method() == axum::http::Method::GET && path == "/oauth/consent";
     let policy = match path {
-        path if path.starts_with("/_/") || (path.starts_with("/oauth/") && !consent_form) => {
+        path if path.starts_with("/_/")
+            || path.starts_with("/srv/")
+            || path.starts_with("/account/actions/")
+            || matches!(path, "/account/profile" | "/account/resource")
+            || (path.starts_with("/oauth/") && !consent_form) =>
+        {
             "no-referrer"
         }
         _ => "same-origin",

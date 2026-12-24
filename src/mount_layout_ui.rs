@@ -74,15 +74,20 @@ pub(super) fn synthetic(
     let mut html = l.pick(r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#, r#"<h1>Mounts</h1><div class="browser" aria-label="Mount directory" role="region"><div class="toolbar"><nav aria-label="Current path">"#).to_owned();
     breadcrumbs(&mut html, page, path);
     let access_prefix = if page == HOSTED_PAGE {
-        "/ssmcp/_"
+        "/ssmcp/srv"
     } else {
-        "/_"
+        "/srv"
+    };
+    let account_prefix = if page == HOSTED_PAGE {
+        "/ssmcp/account"
+    } else {
+        "/account"
     };
     let _ = crate::ui_write!(
         l,
         html,
-        r#"</nav><div class="actions"><a href="{}">根目录</a><a href="{}">旧布局</a><a href="{}">用户</a><a href="{}">设备</a><a href="{}">用户组</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/shares">分享</a><a href="{access_prefix}/profile">可见性</a><a href="{}">刷新</a></div></div>"#,
-        r#"</nav><div class="actions"><a href="{}">Root</a><a href="{}">Legacy layout</a><a href="{}">Users</a><a href="{}">Devices</a><a href="{}">Groups</a><a href="{access_prefix}/collaboration">Collaboration</a><a href="{access_prefix}/shares">Shares</a><a href="{access_prefix}/profile">Visibility</a><a href="{}">Refresh</a></div></div>"#,
+        r#"</nav><div class="actions"><a href="{}">根目录</a><a href="{}">旧布局</a><a href="{}">用户</a><a href="{}">设备</a><a href="{}">用户组</a><a href="{access_prefix}/collaboration">协作</a><a href="{access_prefix}/shares">分享</a><a href="{account_prefix}/profile">可见性</a><a href="{}">刷新</a></div></div>"#,
+        r#"</nav><div class="actions"><a href="{}">Root</a><a href="{}">Legacy layout</a><a href="{}">Users</a><a href="{}">Devices</a><a href="{}">Groups</a><a href="{access_prefix}/collaboration">Collaboration</a><a href="{access_prefix}/shares">Shares</a><a href="{account_prefix}/profile">Visibility</a><a href="{}">Refresh</a></div></div>"#,
         url(page, "/", false),
         legacy_root(page),
         url(page, "/home", false),

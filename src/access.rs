@@ -159,6 +159,20 @@ pub(super) fn prefix(app: &App) -> &'static str {
     }
 }
 
+/// Browser-only GET navigation aliases. POST form targets and MCP action
+/// URLs continue to use prefix(), the authority-bearing protocol routes.
+pub(super) fn service_browser_prefix(app: &App) -> &'static str {
+    if hosted(app) { "/ssmcp/srv" } else { "/srv" }
+}
+
+pub(super) fn account_browser_prefix(app: &App) -> &'static str {
+    if hosted(app) {
+        "/ssmcp/account"
+    } else {
+        "/account"
+    }
+}
+
 fn hosted(app: &App) -> bool {
     app.settings.oauth_issuer_path == "/ssmcp"
 }
@@ -240,7 +254,14 @@ fn failure(app: &App, status: StatusCode, message: &str) -> Response {
 
 pub(super) fn routes(app: &App) -> Router<Arc<App>> {
     let base = prefix(app);
+    let pages = service_browser_prefix(app);
+    let accounts = account_browser_prefix(app);
     let human = Router::new()
+        .route(&format!("{pages}/shares"), get(sharing::manage))
+        .route(&format!("{accounts}/actions/{{id}}"), get(show_action))
+        .route(&format!("{accounts}/resource"), get(resource_page))
+        .route(&format!("{accounts}/profile"), get(profile_page))
+        .route(&format!("{pages}/collaboration"), get(collaboration::page))
         .route(&format!("{base}/shares"), get(sharing::manage))
         .route(
             &format!("{base}/actions/{{id}}"),
@@ -587,6 +608,20 @@ fn access_url(app: &App, name: &str, resource: &Resource) -> String {
         app.settings.public_url,
         prefix(app)
     )
+}
+
+fn browser_access_url(app: &App, name: &str, resource: &Resource) -> String {
+    let url = access_url(app, name, resource);
+    let authority = format!("{}{}/resource?", app.settings.public_url, prefix(app));
+    url.strip_prefix(&authority)
+        .map(|query| {
+            format!(
+                "{}{}/resource?{query}",
+                app.settings.public_url,
+                account_browser_prefix(app)
+            )
+        })
+        .unwrap_or(url)
 }
 
 fn action_url(app: &App, id: &str) -> String {
@@ -1287,7 +1322,7 @@ async fn show_action(
             &app,
             &token,
             path,
-            &format!("{}/actions/{id}", prefix(&app)),
+            &format!("{}/actions/{id}", account_browser_prefix(&app)),
         )
         .await
     } else {
@@ -2031,7 +2066,7 @@ async fn submit_action(
             "邀请已发出",
             &format!(
                 r#"<h1>等待对方接受</h1><p>对方接受前无法使用资源。你可以在协作页撤回邀请。</p><a href="{}/collaboration">查看协作</a>"#,
-                prefix(&app)
+                service_browser_prefix(&app)
             ),
         ),
         Ok(Ok(action)) => render_action(&app, &id, &action, None),
