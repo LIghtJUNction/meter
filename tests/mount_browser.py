@@ -410,6 +410,12 @@ def main(binary, fixtures):
                 assert headers["Referrer-Policy"] == old_headers["Referrer-Policy"] == "no-referrer"
                 assert headers["Cache-Control"] == "no-store"
                 assert meter.request(prefix + alias, method="POST", body="csrf=invalid", cookie=cookie)[0] == 405
+                if "/resource?" in alias:
+                    assert 'name="kind" value="grant"' in body
+                    for target in ('/account/notifications', '/account/grants'):
+                        assert (f'href="{target}"' in body) == (meter is standalone), target
+                    if meter is hosted:
+                        assert 'href="/account/' not in body
                 if alias.endswith("/profile"):
                     assert 'action="' + prefix + '/_/profile"' in body
                 if alias.endswith("/collaboration"):

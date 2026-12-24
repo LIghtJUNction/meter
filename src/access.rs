@@ -2313,7 +2313,10 @@ async fn resource_page(
         } else {
             body.push_str(l.pick("<p>暂无直接授权。</p>", "<p>No explicit grants.</p>"));
         }
-        body.push_str(l.pick(r#"<p><a href="/account/notifications">查看待处理及近期请求</a> · <a href="/account/grants">所有直接授权</a></p></section>"#, r#"<p><a href="/account/notifications">Review pending and recent requests</a> · <a href="/account/grants">All explicit grants</a></p></section>"#));
+        if crate::site::standalone(&app) {
+            body.push_str(l.pick(r#"<p><a href="/account/notifications">查看待处理及近期请求</a> · <a href="/account/grants">所有直接授权</a></p>"#, r#"<p><a href="/account/notifications">Review pending and recent requests</a> · <a href="/account/grants">All explicit grants</a></p>"#));
+        }
+        body.push_str("</section>");
         body.push_str(l.pick(
             "<details><summary>其他访问设置</summary>",
             "<details><summary>Other access settings</summary>",
