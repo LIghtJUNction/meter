@@ -28,9 +28,15 @@ def main(args):
     with tempfile.TemporaryDirectory(prefix="mount-prefs-fixture-") as directory:
         root = Path(directory)
         cert, private = root / "cert.pem", root / "key.pem"
-        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes","-days","1",
-                        "-subj","/CN=localhost","-addext","subjectAltName=DNS:localhost",
-                        "-keyout",private,"-out",cert],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        ca, ca_key, csr, ext = (root / name for name in ("ca.pem","ca.key","leaf.csr","leaf.ext"))
+        def openssl(*args):
+            subprocess.run(["openssl",*args],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        openssl("req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=Test CA",
+                "-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=critical,keyCertSign,cRLSign",
+                "-keyout",ca_key,"-out",ca)
+        openssl("req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=localhost","-keyout",private,"-out",csr)
+        ext.write_text("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n")
+        openssl("x509","-req","-in",csr,"-CA",ca,"-CAkey",ca_key,"-CAcreateserial","-days","1","-extfile",ext,"-out",cert)
         keys = {name: os.urandom(32).hex() for name in (
             "MOUNT_PREFS_SESSION","MOUNT_PREFS_RECEIVER","MOUNT_PREFS_METER","MOUNT_PREFS_GITHUB")}
         observed = []
@@ -97,7 +103,7 @@ enabled = false
 """)
         process=subprocess.Popen([str(args.test_executable),"--exact","mounts::tests::fixture_mount_preferences_server",
              "--nocapture"],env=dict(os.environ,**keys,METER_MOUNT_PREFS_TEST_CONFIG=str(config),
-              METER_MOUNT_PREFS_TEST_CA=str(cert)),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+              METER_MOUNT_PREFS_TEST_CA=str(ca)),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         cookies={s:signed_cookie(keys["MOUNT_PREFS_SESSION"],"gh-web1","github-"+s) for s in ("42","43")}
         def request(path, subject=None, lang="en"):
             headers={"Host":urlsplit(origin).netloc,"Accept-Language":lang}

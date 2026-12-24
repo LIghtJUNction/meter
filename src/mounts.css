@@ -119,12 +119,14 @@ td code { display: block; overflow-wrap: anywhere; }
 .local-browser { margin-block: 1rem; }
 .local-browser[hidden], .local-star[hidden], .browser tbody tr[hidden] { display: none !important; }
 .local-browser label { display: block; font-size: .85rem; color: var(--muted); }
-.local-browser input[type=search] { box-sizing: border-box; width: 100%; max-width: 30rem; min-height: 2.75rem; border-radius: .35rem; border: 1px solid var(--line); background: transparent; color: var(--ink); font: inherit; padding: .6rem .85rem; }
+.mounts[data-surface="standalone"] .local-browser input[type=search] { box-sizing: border-box; width: 100%; max-width: 30rem; min-height: 2.75rem; border-radius: .35rem; border: 1px solid var(--line); background: transparent; color: var(--ink); font: inherit; padding: .6rem .85rem; }
 .local-browser-actions { display: flex; flex-wrap: wrap; gap: .25rem .8rem; align-items: center; margin-top: .45rem; }
-.local-browser-actions button, .local-star { background: transparent; border: 0; color: var(--muted); font: inherit; min-height: 2.75rem; cursor: pointer; padding: .3rem .35rem; }
-.local-browser-actions button[aria-pressed=true] { color: var(--ink); text-decoration: underline; text-underline-offset: .4rem; }
-.local-browser-actions .local-clear { margin-inline-start: auto; font-size: .83rem; }
-.local-star { min-width: 2.75rem; flex: 0 0 auto; font-size: 1.3rem; }
-.local-star[aria-pressed=true] { color: var(--ink); }
+.mounts[data-surface="standalone"] .local-browser-actions button, .mounts[data-surface="standalone"] .local-star { background: transparent; border: 0; color: var(--muted); font: inherit; min-height: 2.75rem; cursor: pointer; padding: .3rem .35rem; }
+.mounts[data-surface="standalone"] .local-browser-actions button[aria-pressed=true] { color: var(--ink); text-decoration: underline; text-underline-offset: .4rem; }
+.mounts[data-surface="standalone"] .local-browser-actions .local-clear { margin-inline-start: auto; font-size: .83rem; }
+.mounts[data-surface="standalone"] .local-star { min-width: 2.75rem; flex: 0 0 auto; font-size: 1.3rem; }
+.mounts[data-surface="standalone"] .local-star[aria-pressed=true] { color: var(--ink); }
 .local-browser .local-note { font-size: .8rem; padding: .3rem 0; }
 .local-result { color: var(--muted); font-size: .9rem; }
+
+.local-result:empty { display: none; }

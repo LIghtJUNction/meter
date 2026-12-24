@@ -20,8 +20,10 @@
     try {
         const saved = localStorage.getItem(key);
         if (saved && saved.length <= 10000) {
-            const parsed = JSON.parse(saved);
-            state = {favorite: clean(parsed?.favorite), recent: clean(parsed?.recent)};
+            try {
+                const parsed = JSON.parse(saved);
+                state = {favorite: clean(parsed?.favorite), recent: clean(parsed?.recent)};
+            } catch { /* A malformed local record is never trusted. It can be cleared. */ }
         }
     } catch { persistent = false; }
     const warn = () => { note.textContent = note.dataset.unavailable; };
@@ -48,7 +50,8 @@
                 (filter !== "all" && (!valid(id) || !state[filter].includes(id)));
             if (!item.row.hidden) count++;
         }
-        result.textContent = count ? "" : note.dataset.empty;
+        result.textContent = !count ? note.dataset.empty :
+            (filter !== "all" || query ? `${count} / ${rows.length}` : "");
         for (const tab of tabs) tab.setAttribute("aria-pressed", String(tab.dataset.filter === filter));
     }
     for (const item of rows) {
@@ -71,10 +74,8 @@
     for (const tab of tabs) tab.addEventListener("click", () => { filter = tab.dataset.filter; refresh(); });
     panel.querySelector(".local-clear").addEventListener("click", () => {
         state = {favorite: [], recent: []};
-        if (persistent) {
-            try { localStorage.removeItem(key); }
-            catch { persistent = false; warn(); }
-        }
+        try { localStorage.removeItem(key); }
+        catch { persistent = false; warn(); }
         refresh();
     });
     panel.hidden = false;
