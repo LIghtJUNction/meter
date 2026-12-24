@@ -1,0 +1,351 @@
+//! Durable, bounded transactional notification intent store. No network sender
+//! is included in this stage. The eventual dispatcher must re-verify current
+//! authoritative action/recipient, administrator enablement and mailbox generation
+//! before delivery; uncertain attempts must never be silently retried.
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::PathBuf,
+};
+
+const NAME: &str = "notification-outbox.json";
+const MAX_ITEMS: usize = 4096;
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+const TTL: u64 = 600;
+const RATE_WINDOW: u64 = 600;
+const RATE_MAX: usize = 5;
+const MAX_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Request,
+    Invite,
+    Withdraw,
+    Revoke,
+    Accept,
+    Deny,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Key {
+    action: String,
+    kind: Kind,
+    recipient: String,
+    binding: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Pending,
+    Reserved,
+    Delivered,
+    Cancelled,
+    Unknown,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Item {
+    key: Key,
+    created: u64,
+    expires: u64,
+    next_attempt: u64,
+    attempts: u8,
+    status: Status,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u8,
+    floor: u64,
+    items: Vec<Item>,
+}
+
+fn valid_key(key: &Key) -> bool {
+    super::valid_id(&key.action)
+        && crate::commerce::valid_subject(&key.recipient)
+        && crate::email_auth::valid_generation(&key.binding)
+}
+
+fn valid_item(item: &Item) -> bool {
+    valid_key(&item.key)
+        && item.created < item.expires
+        && item.expires <= item.created.saturating_add(TTL)
+        && item.next_attempt >= item.created
+        && item.attempts <= MAX_ATTEMPTS
+        && (item.status != Status::Reserved || item.attempts > 0)
+}
+
+/// The caller owns the service state-directory writer lease. File descriptors
+/// are held privately; no mail address, message body, tool path, code or token
+/// is recorded in this independent file.
+struct Outbox {
+    root: PathBuf,
+    items: BTreeMap<Key, Item>,
+    floor: u64,
+    failed: bool,
+}
+
+impl Outbox {
+    fn open(directory: &File) -> crate::Result<Self> {
+        let root = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        let mut snapshot = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(root.join(NAME))
+        {
+            Ok(file) => {
+                crate::private_file(&file)?;
+                let mut bytes = Vec::new();
+                file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_BYTES {
+                    return Err("outbox capacity exceeded".into());
+                }
+                serde_json::from_slice::<Snapshot>(&bytes)?
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Snapshot {
+                version: 1,
+                ..Default::default()
+            },
+            Err(err) => return Err(err.into()),
+        };
+        if snapshot.version != 1
+            || snapshot.items.len() > MAX_ITEMS
+            || snapshot
+                .items
+                .iter()
+                .any(|item| !valid_item(item) || item.created > snapshot.floor)
+        {
+            return Err("invalid notification outbox".into());
+        }
+        let mut recovered = false;
+        let mut items = BTreeMap::new();
+        for item in &mut snapshot.items {
+            // Crash after claiming could mean provider accepted. Do not replay.
+            if item.status == Status::Reserved {
+                item.status = Status::Unknown;
+                recovered = true;
+            }
+            if items.insert(item.key.clone(), item.clone()).is_some() {
+                return Err("duplicate notification intent".into());
+            }
+        }
+        let mut out = Self {
+            root,
+            items,
+            floor: snapshot.floor,
+            failed: false,
+        };
+        if recovered {
+            out.commit(out.items.clone(), out.floor)?;
+        }
+        Ok(out)
+    }
+
+    fn commit(&mut self, next: BTreeMap<Key, Item>, floor: u64) -> crate::Result<()> {
+        if self.failed || next.len() > MAX_ITEMS || floor < self.floor {
+            return Err("outbox unavailable or full".into());
+        }
+        let bytes = serde_json::to_vec(&Snapshot {
+            version: 1,
+            floor,
+            items: next.values().cloned().collect(),
+        })?;
+        if bytes.len() > MAX_BYTES {
+            return Err("outbox capacity exceeded".into());
+        }
+        let temp = self
+            .root
+            .join(format!(".notification-{}.tmp", crate::random()?));
+        let result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temp, self.root.join(NAME))?;
+            File::open(&self.root)?.sync_all()
+        })();
+        if let Err(err) = result {
+            let _ = fs::remove_file(temp);
+            self.failed = true;
+            return Err(err.into());
+        }
+        self.items = next;
+        self.floor = floor;
+        Ok(())
+    }
+
+    /// Accept only a current authoritative event and verified generation supplied
+    /// by trusted server code. Duplicate intents are idempotent across restart.
+    /// The eligibility check includes the global mail flag and user's opt-in.
+    fn enqueue(&mut self, key: Key, now: u64, expires: u64, eligible: bool) -> crate::Result<bool> {
+        if self.failed || now < self.floor || !valid_key(&key) {
+            return Err("invalid notification intent".into());
+        }
+        if !eligible || expires <= now || expires > now.saturating_add(TTL) {
+            return Ok(false);
+        }
+        let mut next = self.items.clone();
+        next.retain(|_, item| item.expires > now || item.created.saturating_add(RATE_WINDOW) > now);
+        if next.contains_key(&key) {
+            return Ok(false);
+        }
+        if next
+            .values()
+            .filter(|item| {
+                item.key.recipient == key.recipient
+                    && item.created.saturating_add(RATE_WINDOW) > now
+            })
+            .count()
+            >= RATE_MAX
+        {
+            return Ok(false);
+        }
+        let item = Item {
+            key: key.clone(),
+            created: now,
+            expires,
+            next_attempt: now,
+            attempts: 0,
+            status: Status::Pending,
+        };
+        next.insert(key, item);
+        self.commit(next, now)?;
+        Ok(true)
+    }
+
+    /// A dispatcher would call this after a fresh recipient+action validation.
+    /// The closure returns only eligibility, never email or authorization data.
+    fn claim(
+        &mut self,
+        now: u64,
+        mut eligible: impl FnMut(&Key) -> bool,
+    ) -> crate::Result<Option<Key>> {
+        if self.failed || now < self.floor {
+            return Err("outbox unavailable".into());
+        }
+        let mut next = self.items.clone();
+        let mut picked = None;
+        for item in next.values_mut() {
+            if item.status != Status::Pending {
+                continue;
+            }
+            if item.expires <= now || !eligible(&item.key) {
+                item.status = Status::Cancelled;
+                continue;
+            }
+            if picked.is_none() && item.next_attempt <= now && item.attempts < MAX_ATTEMPTS {
+                item.attempts += 1;
+                item.status = Status::Reserved;
+                picked = Some(item.key.clone());
+            }
+        }
+        next.retain(|_, item| item.expires > now || item.created.saturating_add(RATE_WINDOW) > now);
+        if next != self.items {
+            self.commit(next, now)?;
+        }
+        Ok(picked)
+    }
+
+    /// The only retryable outcome is a definite provider refusal to accept the
+    /// message. Timeout or ambiguous acceptance must be terminal Unknown.
+    fn finish(&mut self, key: &Key, now: u64, result: Delivery) -> crate::Result<()> {
+        if self.failed || now < self.floor {
+            return Err("outbox unavailable".into());
+        }
+        let mut next = self.items.clone();
+        let item = next
+            .get_mut(key)
+            .filter(|item| item.status == Status::Reserved)
+            .ok_or("no reserved notification")?;
+        item.status = match result {
+            Delivery::Accepted => Status::Delivered,
+            Delivery::Ambiguous => Status::Unknown,
+            Delivery::DefiniteRefusal
+                if item.attempts < MAX_ATTEMPTS
+                    && now.saturating_add(30u64 << (item.attempts - 1)) < item.expires =>
+            {
+                item.next_attempt = now.saturating_add(30u64 << (item.attempts - 1));
+                Status::Pending
+            }
+            Delivery::DefiniteRefusal => Status::Failed,
+        };
+        self.commit(next, now)
+    }
+}
+
+enum Delivery {
+    Accepted,
+    DefiniteRefusal,
+    Ambiguous,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn durable_dedupe_rate_recovery_optout_expiry_and_sink_outcomes() {
+        let root = std::env::temp_dir().join(format!("meter-outbox-{}", crate::random().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let dir = File::open(&root).unwrap();
+        let key = |i, kind| Key {
+            action: format!("{i:032x}"),
+            kind,
+            recipient: "123".into(),
+            binding: "a".repeat(32),
+        };
+        let mut q = Outbox::open(&dir).unwrap();
+        let first = key(1, Kind::Request);
+        assert!(!q.enqueue(first.clone(), 100, 700, false).unwrap());
+        assert!(q.enqueue(first.clone(), 100, 700, true).unwrap());
+        assert!(!q.enqueue(first.clone(), 100, 700, true).unwrap());
+        drop(q);
+        let mut q = Outbox::open(&dir).unwrap();
+        assert!(!q.enqueue(first.clone(), 101, 700, true).unwrap());
+        let event = q.claim(101, |_| true).unwrap().unwrap();
+        assert_eq!(event, first);
+        q.finish(&first, 101, Delivery::DefiniteRefusal).unwrap();
+        assert!(q.claim(130, |_| true).unwrap().is_none());
+        assert_eq!(q.claim(131, |_| true).unwrap(), Some(first.clone()));
+        q.finish(&first, 131, Delivery::Accepted).unwrap();
+        assert!(q.claim(132, |_| true).unwrap().is_none());
+        for i in 2..=5 {
+            assert!(q.enqueue(key(i, Kind::Invite), 132, 700, true).unwrap());
+        }
+        assert!(!q.enqueue(key(6, Kind::Invite), 132, 700, true).unwrap());
+        // Revoked consent cancels pending rows without a sender invocation.
+        assert!(q.claim(133, |_| false).unwrap().is_none());
+        let mut crash = key(7, Kind::Withdraw);
+        crash.recipient = "456".into();
+        assert!(q.enqueue(crash.clone(), 134, 700, true).unwrap());
+        assert_eq!(q.claim(134, |_| true).unwrap(), Some(crash.clone()));
+        drop(q);
+        let mut q = Outbox::open(&dir).unwrap();
+        assert_eq!(q.items[&crash].status, Status::Unknown);
+        assert!(q.claim(135, |_| true).unwrap().is_none());
+        let mut unknown = key(8, Kind::Deny);
+        unknown.recipient = "456".into();
+        assert!(q.enqueue(unknown.clone(), 136, 700, true).unwrap());
+        assert_eq!(q.claim(136, |_| true).unwrap(), Some(unknown.clone()));
+        q.finish(&unknown, 136, Delivery::Ambiguous).unwrap();
+        assert!(q.claim(137, |_| true).unwrap().is_none());
+        assert!(!q.enqueue(key(9, Kind::Revoke), 701, 700, true).unwrap());
+        assert!(q.claim(800, |_| true).unwrap().is_none());
+        assert!(q.items.is_empty());
+        drop(q);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

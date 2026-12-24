@@ -3,6 +3,8 @@
 mod collaboration;
 mod demo;
 mod inbox;
+#[cfg(test)]
+mod notification_outbox;
 mod notification_preferences;
 mod peer;
 mod sharing;
