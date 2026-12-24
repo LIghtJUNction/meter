@@ -566,7 +566,7 @@ impl Store {
                 policy
                     .grants
                     .iter()
-                    .filter(move |grant| grant.expires_at == 0 || grant.expires_at > now)
+                    .filter(move |grant| active(grant, now))
                     .map(move |grant| (resource, grant))
             })
             .skip(offset)
@@ -1337,6 +1337,7 @@ mod tests {
     fn owner_grant_projection_tracks_revoke_and_excludes_foreign_or_expired() {
         let fixture = TestDirectory::new();
         let mut store = fixture.store();
+        let clock = crate::commerce::now() + 120;
         share(&mut store, "/docs/a", "alice", READ);
         share(&mut store, "/docs/b", "bob", WRITE);
         let target = Resource {
@@ -1363,20 +1364,23 @@ mod tests {
                 Grant {
                     subject: "alice".into(),
                     permissions: READ,
-                    expires_at: 1,
+                    expires_at: clock - 60,
                     permission_version: PERMISSION_VERSION,
                 },
                 store.revision(),
             )
             .unwrap();
-        let (rows, more) = store.owner_grants("owner", 0, 1, 2).unwrap();
+        let (rows, more) = store.owner_grants("owner", 0, 1, clock).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.path, "/docs/a");
         assert!(more);
-        let (rows, more) = store.owner_grants("owner", 1, 1, 2).unwrap();
+        let (rows, more) = store.owner_grants("owner", 1, 1, clock).unwrap();
         assert_eq!(rows[0].0.path, "/docs/b");
         assert!(!more);
-        assert_eq!(store.owner_grants("alice", 0, 100, 2).unwrap().0.len(), 0);
+        assert_eq!(
+            store.owner_grants("alice", 0, 100, clock).unwrap().0.len(),
+            0
+        );
         let stale = store.revision() - 1;
         assert!(
             store
@@ -1391,7 +1395,10 @@ mod tests {
         store
             .revoke("owner", &resource("/docs/a"), "alice", store.revision())
             .unwrap();
-        assert_eq!(store.owner_grants("owner", 0, 100, 2).unwrap().0.len(), 1);
+        assert_eq!(
+            store.owner_grants("owner", 0, 100, clock).unwrap().0.len(),
+            1
+        );
         assert!(
             store
                 .revoke("owner", &resource("/docs/a"), "alice", store.revision())
@@ -1399,7 +1406,11 @@ mod tests {
         );
         drop(store);
         assert_eq!(
-            fixture.store().owner_grants("owner", 0, 100, 2).unwrap().0[0]
+            fixture
+                .store()
+                .owner_grants("owner", 0, 100, clock)
+                .unwrap()
+                .0[0]
                 .0
                 .path,
             "/docs/b"
