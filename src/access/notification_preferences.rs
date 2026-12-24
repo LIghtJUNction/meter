@@ -28,9 +28,13 @@ fn admin_subject<'a>(
     headers: &'a HeaderMap,
 ) -> std::result::Result<&'a str, StatusCode> {
     let subject = app.subject(headers).ok_or(StatusCode::UNAUTHORIZED)?;
-    if !crate::manage::web_admin(app, headers, subject)
-        || crate::email_auth::primary(app, headers) != Some(subject)
-    {
+    // Administrators are explicitly excluded from email authentication/linking,
+    // so require their existing primary GitHub web session (not email or
+    // management bearer). Do not change the email module's eligibility rules.
+    let primary = crate::portal::cookie(headers, crate::portal::COOKIE)
+        .and_then(|cookie| app.sessions.github_session(cookie))
+        .and_then(|account| account.name().strip_prefix("github-"));
+    if !crate::manage::web_admin(app, headers, subject) || primary != Some(subject) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(subject)
