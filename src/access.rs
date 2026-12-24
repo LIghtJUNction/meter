@@ -3,8 +3,8 @@
 mod collaboration;
 mod demo;
 mod inbox;
-#[cfg(test)]
 mod notification_outbox;
+pub(super) use notification_outbox::start as start_notification_mail;
 mod notification_preferences;
 mod peer;
 mod sharing;

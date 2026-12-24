@@ -358,6 +358,60 @@ impl Service {
     }
 }
 
+/// A separate generic activity notification; no OTP, command, file path,
+/// display name or bearer is included. Only the dispatcher receives the
+/// currently verified recipient from the account directory.
+#[derive(Clone, Copy)]
+pub(super) enum NotificationDelivery {
+    Accepted,
+    DefiniteRefusal,
+    Ambiguous,
+}
+
+fn notification_body(from: &str, address: &str, public_url: &str) -> serde_json::Value {
+    json!({
+        "to":[address],"from":from,"strictFrom":true,
+        "subject":"SSMCP · Authorization activity / 授权动态",
+        "body":format!("You have authorization activity on your SSMCP relay. Sign in to review current requests and grants.\n你的 SSMCP 中继有授权动态，请登录查看当前申请、邀请和授权。\n{public_url}/srv/collaboration\nManage notifications / 通知设置: {public_url}/account/notification-settings"),
+        "emailType":"transactional",
+        "trackingSettings":{"clickTracking":false,"openTracking":false,"replyTracking":false}
+    })
+}
+
+impl Service {
+    pub(super) async fn deliver_notification(&self, address: &str) -> NotificationDelivery {
+        if normalize(address).as_deref() != Some(address) {
+            return NotificationDelivery::DefiniteRefusal;
+        }
+        #[cfg(test)]
+        let endpoint = self.mock_url.as_deref().unwrap_or(SEND_URL);
+        #[cfg(not(test))]
+        let endpoint = SEND_URL;
+        let response = self
+            .client
+            .post(endpoint)
+            .bearer_auth(&self.api_key)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(notification_body(&self.from, address, &self.public_url).to_string())
+            .send()
+            .await;
+        match response {
+            Ok(reply) if reply.status() == StatusCode::TOO_MANY_REQUESTS => {
+                NotificationDelivery::DefiniteRefusal
+            }
+            Ok(reply) if reply.status().is_success() => {
+                if accepted(reply).await {
+                    NotificationDelivery::Accepted
+                } else {
+                    NotificationDelivery::Ambiguous
+                }
+            }
+            // Other errors may have followed provider acceptance; never blindly resend.
+            _ => NotificationDelivery::Ambiguous,
+        }
+    }
+}
+
 fn send_body(
     from: &str,
     address: &str,
@@ -831,9 +885,11 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()?;
         let listener = tokio::net::TcpListener::bind(listen).await?;
+        let app = Arc::new(app);
+        crate::access::start_notification_mail(app.clone())?;
         axum::serve(
             listener,
-            crate::router(Arc::new(app)).into_make_service_with_connect_info::<SocketAddr>(),
+            crate::router(app).into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await?;
         Ok(())

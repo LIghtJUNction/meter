@@ -215,6 +215,14 @@ is not mistaken for an empty mailbox.
 
 Users can explicitly consent at `/account/notification-settings` only after
 binding a verified email. Consent follows the verified binding generation;
-relinking or removing the address revokes it. The email switch currently
-persists configuration only: no dispatcher, delivery, or arbitrary
-recipient address is available in this stage.
+relinking or removing the address revokes it. Email remains unavailable unless a standalone operator also explicitly enables
+`notification_mail_dispatch = true` with the existing verified-email service.
+All flags default off for email; no historical request backfill. The dispatcher
+checks actual current authorization state, administrator preference, and the
+user's current mailbox binding/consent epoch before claiming and again before
+network transmission. A durable private bounded outbox deduplicates one event
+per recipient, with limited attempts and no blind retry after ambiguous delivery.
+A generic email links to the signed-in collaboration page; no resource path,
+request parameter or device/login code is included. Opt-out cannot recall mail
+already in flight or sent. Unknown provider acceptance is not a delivery
+guarantee; the existing in-app approval flow is authoritative.

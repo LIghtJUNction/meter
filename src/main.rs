@@ -95,6 +95,8 @@ struct Config {
     #[serde(default)]
     tool_call_statistics: bool,
     #[serde(default)]
+    notification_mail_dispatch: bool,
+    #[serde(default)]
     banned_github_ids: BTreeSet<u64>,
     #[serde(default)]
     admin_github_ids: BTreeSet<u64>,
@@ -1234,6 +1236,7 @@ async fn main() -> Result<()> {
             app.grant(billing, order).await?;
         }
     }
+    access::start_notification_mail(app.clone())?;
     let listener = tokio::net::TcpListener::bind(app.settings.listen).await?;
     eprintln!("meter listening on {}", listener.local_addr()?);
     access::start_snapshots(app.clone());

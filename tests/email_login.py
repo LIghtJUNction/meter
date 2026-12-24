@@ -149,13 +149,76 @@ def complete_http(test_exe):
         server = threading.Thread(target=mock.serve_forever, daemon=True)
         server.start()
         try:
-            for mode in ("browser", "device"):
+            for mode in ("browser", "device", "notice"):
                 http_scenario(test_exe, f"http://127.0.0.1:{mock.server_port}/send", delivery, mode)
         finally:
             mock.shutdown()
             server.join(timeout=5)
     print("Local mail→real HTTP bind/logout/login/browser+device consent/unlink: PASS")
 
+
+def approval_notifications(site,keys,owner,delivery):
+    """Actual authorized request, opt-in and loopback mail sink; no real provider."""
+    admin=signed_cookie(keys["MOUNT_TEST_SESSION"],"gh-web1","github-456")
+    requester=signed_cookie(keys["MOUNT_TEST_SESSION"],"gh-web1","github-789")
+    def post(path,cookie,data):
+        return site.request(path,cookie,method="POST",body=urlencode(data),origin=site.origin)
+    def form(path,cookie):
+        status,_,html=site.request(path,cookie)
+        assert status==200,(path,status)
+        return html,re.search(r'name="csrf" value="([^"]+)"',html)[1]
+    assert site.request("/account",admin)[0]==200
+    assert site.request("/account",requester)[0]==200
+    for cookie,name in ((owner,"fixture-owner"),(requester,"fixture-requester")):
+        assert post("/account/settings/name",cookie,{"name":name})[0]==303
+    _,csrf=form("/_/profile",owner)
+    status,headers,_=post("/_/profile",owner,{"csrf":csrf,"visible":"yes"})
+    assert status==303
+    action=urlsplit(headers["Location"]).path
+    _,nonce=form(action,owner)
+    assert post(action,owner,{"csrf":nonce,"decision":"approve"})[0]==200
+    _,csrf=form("/account/admin/notifications",admin)
+    assert post("/account/admin/notifications",admin,{"csrf":csrf,"confirm":"yes","in_app":"yes","email":"yes"})[0]==303
+    def consent(enabled):
+        html,csrf=form("/account/notification-settings",owner)
+        review=re.search(r'name="review" value="([^"]+)"',html)[1]
+        fields={"csrf":csrf,"review":review,"confirm":"yes"}
+        if enabled:fields["email"]="yes"
+        assert post("/account/notification-settings",owner,fields)[0]==303
+    def request(path):
+        _,csrf=form("/_/collaboration",requester)
+        result=post("/_/collaboration",requester,{"csrf":csrf,"kind":"request","path":"/_users/fixture-owner/~fixture/"+path,"permissions":"r--"})
+        assert result[0]==303,(result[0],result[2][:300])
+    def notice():
+        message=delivery.get(timeout=22)
+        assert message["to"]==["fixture@example.invalid"]
+        assert message["subject"].startswith("SSMCP · Authorization activity")
+        body=message["body"]
+        assert site.origin+"/srv/collaboration" in body
+        assert "private-do-not-mail" not in body and "fixture-requester" not in body and "verification code" not in body
+        assert message["trackingSettings"]=={"clickTracking":False,"openTracking":False,"replyTracking":False}
+    consent(True)
+    # Strict seconds boundary avoids old actions after enabling/consenting.
+    time.sleep(1.1)
+    request("private-do-not-mail")
+    notice()
+    consent(False)
+    request("private-do-not-mail-old")
+    try:
+        unexpected=delivery.get(timeout=12)
+        raise AssertionError("opt-out unexpectedly sent mail")
+    except queue.Empty:
+        pass
+    consent(True)
+    time.sleep(1.1)
+    request("private-do-not-mail-new")
+    notice()
+    try:
+        unexpected=delivery.get(timeout=12)
+        raise AssertionError("prior-epoch request was reactivated or duplicate delivered")
+    except queue.Empty:
+        pass
+    print("PASS real HTTP consent/admin/recipient request plus loopback generic email, opt-out and re-opt-in no old-event replay")
 
 def http_scenario(test_exe, endpoint, delivery, mode):
     with tempfile.TemporaryDirectory(prefix="meter-email-full-http-") as tmp:
@@ -173,6 +236,8 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             "from_email = \"login@auth.example.invalid\"\\n')\n"
             "os.environ['METER_EMAIL_TEST_CONFIG'] = sys.argv[1]\n"
             f"os.environ['METER_EMAIL_TEST_LOCAL_TRANSPORT'] = {endpoint!r}\n"
+            + ("from pathlib import Path\np=Path(sys.argv[1]);p.write_text(p.read_text().replace('[oauth.github]','notification_mail_dispatch = true\\nadmin_github_ids = [456]\\n[oauth.github]'))\n" if mode=="notice" else "") +
+
             f"os.execv({str(test_exe)!r}, [{str(test_exe)!r}, '--exact',"
             " 'email_auth::tests::fixture_http_server', '--nocapture'])\n",
             encoding="utf-8",
@@ -237,6 +302,9 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             github = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-123")
             assert web("/account", cookie=github)[0] == 200
             assert_mail_flow("bind", github)
+            if mode=="notice":
+                approval_notifications(site,keys,github,delivery)
+                return
             status, headers, _ = web("/account/logout", {}, github)
             assert status == 303 and "Max-Age=0" in headers["Set-Cookie"]
             redirect = "http://127.0.0.1:54321/callback"

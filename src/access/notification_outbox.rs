@@ -1,5 +1,4 @@
-//! Durable, bounded transactional notification intent store. No network sender
-//! is included in this stage. The eventual dispatcher must re-verify current
+//! Durable, bounded transactional notification intent store. The dispatcher must re-verify current
 //! authoritative action/recipient, administrator enablement and mailbox generation
 //! before delivery; uncertain attempts must never be silently retried.
 use serde::{Deserialize, Serialize};
@@ -239,6 +238,15 @@ impl Outbox {
         if !eligible || expires <= now || expires > now.saturating_add(TTL) {
             return Ok(false);
         }
+        // Avoid cloning the entire snapshot for every already-recorded event.
+        if self.items.values().any(|item| {
+            (item.expires > now || item.created.saturating_add(RATE_WINDOW) > now)
+                && item.key.action == key.action
+                && item.key.kind == key.kind
+                && item.key.recipient == key.recipient
+        }) {
+            return Ok(false);
+        }
         let mut next = self.items.clone();
         next.retain(|_, item| item.expires > now || item.created.saturating_add(RATE_WINDOW) > now);
         if next.keys().any(|known| {
@@ -317,6 +325,7 @@ impl Outbox {
         item.status = match result {
             Delivery::Accepted => Status::Delivered,
             Delivery::Ambiguous => Status::Unknown,
+            Delivery::Cancelled => Status::Cancelled,
             Delivery::DefiniteRefusal
                 if item.attempts < MAX_ATTEMPTS
                     && now.saturating_add(30u64 << (item.attempts - 1)) < item.expires =>
@@ -334,6 +343,129 @@ enum Delivery {
     Accepted,
     DefiniteRefusal,
     Ambiguous,
+    Cancelled,
+}
+
+/// Current authority snapshot, no mailbox addresses in queue records.
+/// The global/admin and user consent times prevent historic backfill.
+fn eligible_events(app: &super::App, now: u64) -> crate::Result<BTreeMap<Key, u64>> {
+    let state = app.access.try_lock().map_err(|_| "access busy")?;
+    let directory = app.directory.try_lock().map_err(|_| "directory busy")?;
+    let mut events = BTreeMap::new();
+    for (id, action) in &state.actions {
+        let Some((kind, recipient)) = event_recipient(action, now) else {
+            continue;
+        };
+        if !directory.allowed(&action.requester) {
+            continue;
+        }
+        if action.status == super::Outcome::Pending
+            && (action.revision != super::collaboration::revision(&state, action)
+                || !super::recipient_snapshot_valid(&directory, action))
+        {
+            continue;
+        }
+        let created = action.expires.saturating_sub(super::ACTION_SECONDS);
+        let Some((binding, epoch)) = directory.notification_binding(recipient, created) else {
+            continue;
+        };
+        let key = Key {
+            action: id.clone(),
+            kind,
+            recipient: recipient.to_owned(),
+            binding: binding.to_owned(),
+            consent_epoch: epoch.to_owned(),
+        };
+        events.insert(key, action.expires);
+    }
+    Ok(events)
+}
+
+fn prepare(app: &super::App, queue: &mut Outbox) -> crate::Result<Option<Key>> {
+    let now = crate::commerce::now();
+    let events = eligible_events(app, now)?;
+    let mut admitted = 0;
+    for (key, expires) in &events {
+        if admitted >= 16 {
+            break;
+        }
+        if queue.enqueue(key.clone(), now, *expires, true)? {
+            admitted += 1;
+        }
+    }
+    queue.claim(now, |key| events.contains_key(key))
+}
+
+fn fresh_address(app: &super::App, key: &Key) -> crate::Result<Option<String>> {
+    let now = crate::commerce::now();
+    let events = eligible_events(app, now)?;
+    let Some(expires) = events.get(key) else {
+        return Ok(None);
+    };
+    let directory = app.directory.try_lock().map_err(|_| "directory busy")?;
+    Ok(directory.notification_delivery(
+        &key.recipient,
+        &key.binding,
+        &key.consent_epoch,
+        expires.saturating_sub(super::ACTION_SECONDS),
+    ))
+}
+
+/// Explicit operator gate, independently of admin and mailbox preferences.
+/// One attempt per interval, separate blocking outbox IO. Never touches
+/// approval or billing state and never sends without fresh authorization.
+pub(crate) fn start(app: std::sync::Arc<super::App>) -> crate::Result<()> {
+    if !app.settings.notification_mail_dispatch {
+        return Ok(());
+    }
+    if !crate::site::standalone(&app) || app.settings.lmm_wallet.is_some() || app.email.is_none() {
+        return Err("notification_mail_dispatch requires standalone verified email service".into());
+    }
+    let outbox = Outbox::open(&app.state_dir)?;
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(outbox));
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(std::time::Duration::from_secs(10));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let a = app.clone();
+            let q = queue.clone();
+            let Ok(Ok(Some(key))) = tokio::task::spawn_blocking(move || {
+                let mut q = q.lock().map_err(|_| "outbox busy")?;
+                prepare(&a, &mut q)
+            })
+            .await
+            else {
+                continue;
+            };
+            let a = app.clone();
+            let k = key.clone();
+            let result = match tokio::task::spawn_blocking(move || fresh_address(&a, &k)).await {
+                Ok(Ok(Some(address))) => match app
+                    .email
+                    .as_ref()
+                    .expect("email configured")
+                    .deliver_notification(&address)
+                    .await
+                {
+                    crate::email_auth::NotificationDelivery::Accepted => Delivery::Accepted,
+                    crate::email_auth::NotificationDelivery::DefiniteRefusal => {
+                        Delivery::DefiniteRefusal
+                    }
+                    crate::email_auth::NotificationDelivery::Ambiguous => Delivery::Ambiguous,
+                },
+                _ => Delivery::Cancelled,
+            };
+            let q = queue.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                q.lock()
+                    .map_err(|_| "outbox busy")?
+                    .finish(&key, crate::commerce::now(), result)
+            })
+            .await;
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]

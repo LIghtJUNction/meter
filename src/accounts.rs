@@ -21,6 +21,8 @@ struct Accounts {
     announcement: String,
     #[serde(default, skip_serializing_if = "NotificationChannels::is_default")]
     notification_channels: NotificationChannels,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_mail_enabled_since: Option<u64>,
     accounts: BTreeMap<String, Account>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     deleted_subjects: BTreeSet<String>,
@@ -68,6 +70,8 @@ pub(super) struct Account {
     notification_email_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notification_email_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notification_email_since: Option<u64>,
     #[serde(
         default,
         skip_serializing_if = "BTreeSet::is_empty",
@@ -303,6 +307,7 @@ impl Directory {
             .ok_or("registered account required")?;
         account.notification_email_generation = None;
         account.notification_email_revision = Some(random()?);
+        account.notification_email_since = None;
         account.verified_login_email = match address {
             Some(address) => Some(VerifiedEmail {
                 address,
@@ -325,6 +330,13 @@ impl Directory {
         channels: NotificationChannels,
     ) -> Result<()> {
         let mut next = self.db.clone();
+        if channels.email
+            && (!next.notification_channels.email || next.notification_mail_enabled_since.is_none())
+        {
+            next.notification_mail_enabled_since = Some(crate::commerce::now());
+        } else if !channels.email {
+            next.notification_mail_enabled_since = None;
+        }
         next.notification_channels = channels;
         self.save(next)
     }
@@ -419,7 +431,50 @@ impl Directory {
         }
         account.notification_email_generation = generation;
         account.notification_email_revision = Some(random()?);
+        account.notification_email_since = enabled.then(crate::commerce::now);
         self.save(next)
+    }
+
+    /// Resolve current delivery authority only inside server code. No older
+    /// request may be backfilled after an admin enables mail or a user opts in.
+    pub(super) fn notification_binding(
+        &self,
+        subject: &str,
+        event_created: u64,
+    ) -> Option<(&str, &str)> {
+        if !self.db.notification_channels.email
+            || self.db.notification_mail_enabled_since? >= event_created
+            || !self.notification_email_opted_in(subject)
+        {
+            return None;
+        }
+        let account = self.db.accounts.get(subject)?;
+        if account.notification_email_since? >= event_created {
+            return None;
+        }
+        Some((
+            self.email_generation(subject)?,
+            self.notification_consent_epoch(subject)?,
+        ))
+    }
+
+    pub(super) fn notification_delivery(
+        &self,
+        subject: &str,
+        binding: &str,
+        epoch: &str,
+        event_created: u64,
+    ) -> Option<String> {
+        if self.notification_binding(subject, event_created) != Some((binding, epoch)) {
+            return None;
+        }
+        let verified = self
+            .db
+            .accounts
+            .get(subject)?
+            .verified_login_email
+            .as_ref()?;
+        Some(verified.address.clone())
     }
 
     pub(super) fn accounts(&self) -> &BTreeMap<String, Account> {

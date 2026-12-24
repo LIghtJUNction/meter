@@ -132,10 +132,13 @@ mod tests {
             "已写入磁盘的事件记录可能保留至日志按大小压缩",
             "累计范围限统计启用期间",
             "totals for deleted accounts remain included",
+            "Optional authorization-activity email",
+            "mailbox binding and consent versions",
+            "messages already sent or in flight cannot be recalled",
         ] {
             assert!(policy.contains(text), "missing {text}");
         }
-        assert_eq!(policy.matches("<p lang=\"en\">").count(), 8);
+        assert_eq!(policy.matches("<p lang=\"en\">").count(), 9);
         assert!(!policy.contains("<script"));
     }
 }
