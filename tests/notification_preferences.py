@@ -39,6 +39,8 @@ def main(binary):
             body=site.request(path,admin)[2]
             assert 'name="in_app" value="yes" checked' not in body and 'name="email" value="yes" checked' in body
             assert "关闭站内通知" in site.request("/account/notifications",user)[2]
+            # New accounts require an explicit handle before public discoverability.
+            assert request_http(site,"/account/settings/name",user,{"name":"fixture-user"},origin)[0]==303
             # Original approvals untouched: users can still create and review an explicit action.
             action,nonce=begin(site,user,True,origin,read_profile(site,user,False))
             assert site.request(action,user)[0]==200
