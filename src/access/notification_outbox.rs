@@ -326,14 +326,14 @@ impl Outbox {
             Delivery::Accepted => Status::Delivered,
             Delivery::Ambiguous => Status::Unknown,
             Delivery::Cancelled => Status::Cancelled,
-            Delivery::DefiniteRefusal
+            Delivery::DefiniteRefusal | Delivery::PreSendRetry
                 if item.attempts < MAX_ATTEMPTS
                     && now.saturating_add(30u64 << (item.attempts - 1)) < item.expires =>
             {
                 item.next_attempt = now.saturating_add(30u64 << (item.attempts - 1));
                 Status::Pending
             }
-            Delivery::DefiniteRefusal => Status::Failed,
+            Delivery::DefiniteRefusal | Delivery::PreSendRetry => Status::Failed,
         };
         self.commit(next, now)
     }
@@ -344,6 +344,7 @@ enum Delivery {
     DefiniteRefusal,
     Ambiguous,
     Cancelled,
+    PreSendRetry,
 }
 
 /// Current authority snapshot, no mailbox addresses in queue records.
@@ -454,7 +455,10 @@ pub(crate) fn start(app: std::sync::Arc<super::App>) -> crate::Result<()> {
                     }
                     crate::email_auth::NotificationDelivery::Ambiguous => Delivery::Ambiguous,
                 },
-                _ => Delivery::Cancelled,
+                Ok(Ok(None)) => Delivery::Cancelled,
+                // No network attempt took place. A temporary lock/worker
+                // failure may retry within the original bounded lifetime.
+                _ => Delivery::PreSendRetry,
             };
             let q = queue.clone();
             let _ = tokio::task::spawn_blocking(move || {
@@ -571,6 +575,17 @@ mod tests {
         // Same action under a later opt-in must not get a second delivery.
         assert!(!q.enqueue(renewed, 134, 700, true).unwrap());
 
+        let mut busy = key(21, Kind::Invite);
+        busy.recipient = "321".into();
+        assert!(q.enqueue(busy.clone(), 134, 700, true).unwrap());
+        assert_eq!(q.claim(134, |_| true).unwrap(), Some(busy.clone()));
+        q.finish(&busy, 134, Delivery::PreSendRetry).unwrap();
+        assert!(q.claim(135, |_| true).unwrap().is_none());
+        assert_eq!(q.items[&busy].status, Status::Pending);
+        assert_eq!(q.items[&busy].next_attempt, 164);
+        // A real revocation meanwhile must still suppress this deferred intent.
+        assert!(q.claim(135, |key| key != &busy).unwrap().is_none());
+        assert_eq!(q.items[&busy].status, Status::Cancelled);
         let mut crash = key(7, Kind::Withdraw);
         crash.recipient = "456".into();
         assert!(q.enqueue(crash.clone(), 134, 700, true).unwrap());

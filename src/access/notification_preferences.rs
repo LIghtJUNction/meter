@@ -91,10 +91,14 @@ async fn admin_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMa
             },
             escape(&csrf),
             l.pick("站内通知", "In-app notifications"),
-            l.pick(
-                "允许邮件通知（待投递功能）",
-                "Permit email notifications (delivery pending)"
-            ),
+            if app.settings.notification_mail_dispatch {
+                l.pick("允许邮件通知", "Permit email notifications")
+            } else {
+                l.pick(
+                    "允许邮件通知（待投递功能）",
+                    "Permit email notifications (delivery pending)",
+                )
+            },
             l.pick("确认更新渠道设置", "Confirm channel settings"),
             l.pick("保存", "Save")
         ),
@@ -156,6 +160,13 @@ async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap
     let mailbox = db.notification_mailbox_summary(subject);
     let verified = mailbox.is_some();
     let opted_in = db.notification_email_opted_in(subject);
+    let channels = match db.notification_channels() {
+        Ok(flags) => flags,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let eligible = db
+        .notification_binding(subject, crate::commerce::now().saturating_add(1))
+        .is_some();
     drop(db);
     let Ok(csrf) = form_csrf(&app, &headers) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -168,7 +179,7 @@ async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap
         &app,
         title,
         &format!(
-            "<h1>{title}</h1><p>{}</p><p>{}</p><form class=\"access-form notification-preferences\" method=\"post\" action=\"/account/notification-settings\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"review\" value=\"{}\"><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {checked} {dis}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
+            "<h1>{title}</h1><p>{}</p><p>{}</p><p>{}</p><form class=\"access-form notification-preferences\" method=\"post\" action=\"/account/notification-settings\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><input type=\"hidden\" name=\"review\" value=\"{}\"><label><input type=\"checkbox\" name=\"email\" value=\"yes\" {checked} {dis}>{}</label><label><input type=\"checkbox\" name=\"confirm\" value=\"yes\" required>{}</label><button>{}</button></form>",
             if app.settings.notification_mail_dispatch {
                 l.pick("邮件仅向本人已验证的绑定邮箱尝试投递。可随时取消，重新绑定邮箱后须重新同意。已经发出的邮件无法收回。","Email attempts use your own verified linked address. Opt out any time; relinking requires fresh consent. Previously sent mail cannot be recalled.")
             } else {
@@ -183,6 +194,32 @@ async fn user_page(ExtractState(app): ExtractState<Arc<App>>, headers: HeaderMap
                 .unwrap_or_else(|| l
                     .pick("请先绑定并验证邮箱。", "Link and verify an email first.")
                     .to_owned()),
+            if !app.settings.notification_mail_dispatch {
+                l.pick(
+                    "邮件投递服务尚未启用。",
+                    "Email delivery service is not enabled.",
+                )
+            } else if !channels.email {
+                l.pick(
+                    "管理员已关闭邮件通知。",
+                    "Email notifications are disabled by the administrator.",
+                )
+            } else if eligible {
+                l.pick(
+                    "已同意，可接收后续符合条件的邮件通知。",
+                    "Consented and eligible for future email attempts.",
+                )
+            } else if opted_in {
+                l.pick(
+                    "请重新确认邮件同意，旧同意不会自动激活。",
+                    "Reconfirm your email consent; old consent is not automatically activated.",
+                )
+            } else {
+                l.pick(
+                    "尚未同意邮件通知。",
+                    "Email notifications are not opted in.",
+                )
+            },
             escape(&csrf),
             escape(&review),
             l.pick(

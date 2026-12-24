@@ -426,6 +426,7 @@ impl Directory {
             .ok_or("registered account required")?;
         if account.notification_email_generation == generation
             && account.notification_email_revision.is_some()
+            && (!enabled || account.notification_email_since.is_some())
         {
             return Ok(());
         }
@@ -803,6 +804,21 @@ mod notification_preference_tests {
                 email: true
             }
         );
+        // Simulate a saved opt-in from the preference-only release, which
+        // predates dispatch activation timestamps. Explicitly reconfirm it.
+        let prior_epoch = db.notification_consent_epoch("123").unwrap().to_owned();
+        let mut legacy = db.db.clone();
+        legacy
+            .accounts
+            .get_mut("123")
+            .unwrap()
+            .notification_email_since = None;
+        db.save(legacy).unwrap();
+        let reviewed = db.notification_review("123").unwrap();
+        db.set_notification_email_opt_in("123", true, &reviewed)
+            .unwrap();
+        assert_ne!(db.notification_consent_epoch("123").unwrap(), prior_epoch);
+        assert!(db.db.accounts["123"].notification_email_since.is_some());
         let old_review = db.notification_review("123").unwrap();
         let old_epoch = db.notification_consent_epoch("123").unwrap().to_owned();
         db.set_login_email("123", Some("fixture@example.invalid".into()))
