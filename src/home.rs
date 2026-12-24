@@ -127,7 +127,9 @@ mod tests {
             "It remains private until the account owner explicitly confirms",
             "Existing account visibility settings remain unchanged",
             "When tool-call statistics are enabled",
-            "short-lived random event identifiers and timestamps",
+            "random event identifiers and timestamps",
+            "size-triggered journal compaction",
+            "已写入磁盘的事件记录可能保留至日志按大小压缩",
             "累计范围限统计启用期间",
             "totals for deleted accounts remain included",
         ] {
