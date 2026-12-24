@@ -168,7 +168,7 @@ struct LeaseIdentity {
 }
 struct LiveLease {
     identity: LeaseIdentity,
-    declared_targets: BTreeSet<String>,
+    declared_targets: BTreeMap<String, String>,
     legacy_devices: BTreeSet<String>,
 }
 
@@ -179,7 +179,10 @@ impl LiveLease {
             && hex(&self.identity.connection, 32)
             && explicit_device(&self.identity.device)
             && self.declared_targets.len() <= LIMIT
-            && self.declared_targets.contains(target)
+            && self
+                .declared_targets
+                .get(target)
+                .is_some_and(|key| hex(key, 32))
             && self.legacy_devices.len() <= LIMIT
             && !self.legacy_devices.contains(&self.identity.device)
             && valid_resource(&Resource {
@@ -187,6 +190,11 @@ impl LiveLease {
                 device: self.identity.device.clone(),
                 path: target.into(),
             })
+    }
+
+    fn accepts_mount(&self, target: &str, mount_key: &str) -> bool {
+        self.accepts(target)
+            && self.declared_targets.get(target).map(String::as_str) == Some(mount_key)
     }
 }
 
@@ -277,7 +285,10 @@ impl RegistrationFlow {
             expires: now
                 .checked_add(CHALLENGE_TTL)
                 .ok_or("challenge clock invalid")?,
-            legacy_devices: live.legacy_devices.clone(),
+            // Membership was checked against the trusted catalog above and
+            // will be checked again on submit and commit. Never multiply a
+            // large catalog by the number of outstanding tickets.
+            legacy_devices: BTreeSet::new(),
         };
         let wire = serde_json::to_vec(&ChallengeOffer {
             challenge: challenge.clone(),
@@ -321,7 +332,7 @@ impl RegistrationFlow {
         if manifest.device != live.identity.device
             || manifest.target != ticket.target
             || manifest.expected_revision != ticket.revision
-            || !live.accepts(&ticket.target)
+            || !live.accepts_mount(&ticket.target, &manifest.mount_key)
         {
             return Err("publisher route manifest changed".into());
         }
@@ -365,7 +376,7 @@ impl RegistrationFlow {
             .verified
             .remove(nonce)
             .ok_or("verified challenge unavailable")?;
-        if !live.accepts(&ticket.target) {
+        if !live.accepts_mount(&ticket.target, &ticket.verified.manifest.mount_key) {
             return Err("publisher route lease unavailable".into());
         }
         let installation = ticket.verified.installation.clone();
@@ -698,7 +709,7 @@ impl Registry {
             || route.installation != registered.installation
             || route.mount_key != registered.mount_key
             || route.device != live.identity.device
-            || !live.accepts(&route.target)
+            || !live.accepts_mount(&route.target, &route.mount_key)
         {
             return None;
         }
@@ -816,6 +827,7 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
         let dir = File::open(&path).unwrap();
         let mut reg = Registry::open(&dir, true).unwrap();
+        let source = random().unwrap();
         let live = LiveLease {
             identity: LeaseIdentity {
                 owner: "42".into(),
@@ -823,7 +835,7 @@ mod tests {
                 connection: random().unwrap(),
                 device: "fixture".into(),
             },
-            declared_targets: BTreeSet::from(["/docs".into()]),
+            declared_targets: BTreeMap::from([("/docs".into(), source.clone())]),
             legacy_devices: BTreeSet::from(["private-legacy-name".into()]),
         };
         let (mut receiver, mut publisher) = UnixStream::pair().unwrap();
@@ -849,7 +861,7 @@ mod tests {
                 schema: 1,
                 expected_revision: offer.expected_revision,
                 route_id: None,
-                mount_key: random().unwrap(),
+                mount_key: source,
                 device: offer.device,
                 target: offer.target,
             };
@@ -912,7 +924,7 @@ mod tests {
                 connection: random().unwrap(),
                 device: device.into(),
             },
-            declared_targets: BTreeSet::from(["/docs".into()]),
+            declared_targets: BTreeMap::from([("/docs".into(), source.clone())]),
             legacy_devices: BTreeSet::new(),
         };
         let first = live("phone");
@@ -1055,16 +1067,32 @@ mod tests {
             reg.resolve_owner_live("42", "~/docs", &rogue, &registered)
                 .is_none()
         );
+        // The same connection must stop resolving a prior source once its
+        // current declared mount key changes, even before durable retirement.
+        let mut swapped = live("phone");
+        swapped.identity = first.identity.clone();
+        swapped
+            .declared_targets
+            .insert("/docs".into(), random().unwrap());
+        assert!(
+            reg.resolve_owner_live("42", "~/docs", &swapped, &registered)
+                .is_none()
+        );
         // New proof under a fresh authenticated connection can retain route ID,
         // but cannot substitute a different installation or a changed source.
         let renamed = live("renamed");
         for (key, mount) in [(&other, source.clone()), (&install, random().unwrap())] {
-            let challenge = offer(&mut flow, &reg, &renamed, 7);
+            let mut changed = live("renamed");
+            changed.identity = renamed.identity.clone();
+            changed
+                .declared_targets
+                .insert("/docs".into(), mount.clone());
+            let challenge = offer(&mut flow, &reg, &changed, 7);
             let nonce = &challenge.challenge.nonce;
             let m = packet(&challenge, &mount, Some(id.clone()));
             let sig = sign(&challenge, &m, key);
             flow.submit(
-                &renamed,
+                &changed,
                 nonce,
                 m,
                 key.public_key().as_ref(),
@@ -1072,7 +1100,7 @@ mod tests {
                 8,
             )
             .unwrap();
-            assert!(flow.commit(&mut reg, &renamed, nonce, None, 9).is_err());
+            assert!(flow.commit(&mut reg, &changed, nonce, None, 9).is_err());
         }
         let challenge = offer(&mut flow, &reg, &renamed, 10);
         let nonce = &challenge.challenge.nonce;

@@ -31,7 +31,7 @@ publisher identity protocol and keep the legacy publisher API intact.
   at most 256 outstanding tickets and eight per authenticated owner, 120s
   validity across both stages, one proof attempt per challenge. A mismatched
   lease cannot consume another connection's ticket. The same lease and
-  declared target catalog must still be current at commit. A failed proof or
+  declared target-to-mount-key catalog must still be current at commit. A failed proof or
   consumed commit needs another fresh challenge. The socket-pair test uses
   an actual isolated bounded JSON exchange and Ed25519 signature between
   receiver and synthetic publisher processes/threads, not an external HTTP
@@ -59,7 +59,9 @@ publisher identity protocol and keep the legacy publisher API intact.
 - The future reader obtains a canonical resource only after the registry
   verifies this exact owner binding and the current live lease matches the
   registered installation, mount key and route ID. The test-only resolver now
-  also requires the exact receipt issued to that validated current lease.
+  also requires the exact receipt issued to that validated current lease and
+  its current declared mount key. Changing that key invalidates the old
+  receipt even before durable retirement.
   The existing relay must establish that the passed lease is actually live,
   not simply accept a client-supplied lease snapshot; it must then invoke the
   existing resource ACL, publisher constraints, lock checks and per-operation
