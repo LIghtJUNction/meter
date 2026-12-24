@@ -484,11 +484,23 @@ fn modified_time(seconds: Option<i64>) -> String {
     )
 }
 
+// The relay presents a user's device catalog under /_users/<name>/~<device>.
+// The leading tilde is a routing discriminator, not part of the device name.
+// Only the device segment is a presentation alias; nested files and all
+// canonical paths (including the action links) keep their original spelling.
+fn user_device_label<'a>(parent: &str, segment: &'a str) -> Option<&'a str> {
+    let user = parent.strip_prefix("/_users/")?;
+    (!user.is_empty() && !user.contains('/'))
+        .then(|| segment.strip_prefix('~'))
+        .flatten()
+        .filter(|name| !name.is_empty())
+}
+
 fn push_breadcrumbs(html: &mut String, prefix: &mut String, path: &str, page: &str) {
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
+        let label = escape(user_device_label(prefix, part).unwrap_or(part));
         *prefix = child(prefix, part);
-        let label = escape(part);
         if parts.peek().is_none() {
             let _ = write!(
                 html,
@@ -592,17 +604,20 @@ fn render(
             html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#);
             for entry in listing.entries {
                 let target = child(path, &entry.name);
-                let name = escape(
-                    if path.starts_with("/_shared/") && path.matches('/').count() == 2 {
-                        entry
-                            .name
-                            .rsplit_once('~')
-                            .map_or(entry.name.as_str(), |(label, _)| label)
-                    } else {
-                        &entry.name
-                    },
-                );
-                let label = if path == DEVICES {
+                let device_label = (entry.kind == Kind::Directory)
+                    .then(|| user_device_label(path, &entry.name))
+                    .flatten();
+                let name = escape(if let Some(label) = device_label {
+                    label
+                } else if path.starts_with("/_shared/") && path.matches('/').count() == 2 {
+                    entry
+                        .name
+                        .rsplit_once('~')
+                        .map_or(entry.name.as_str(), |(label, _)| label)
+                } else {
+                    &entry.name
+                });
+                let label = if path == DEVICES || device_label.is_some() {
                     "设备"
                 } else {
                     entry.label()
@@ -843,6 +858,73 @@ mod tests {
             Some(("/_hosts/light", "/skills"))
         );
         assert_eq!(publisher_target("/"), None);
+    }
+
+    #[tokio::test]
+    async fn projected_device_labels_keep_canonical_routes_and_literal_names() {
+        for (origin, page) in [
+            ("https://standalone.example", super::PAGE),
+            ("https://api.example", super::HOSTED_PAGE),
+        ] {
+            let listing: super::Listing = serde_json::from_value(json!({
+                "path":"/_users/testuser", "entries":[
+                    {"name":"~phone","kind":"directory","mode":"0555"},
+                    {"name":"phone","kind":"directory","mode":"0555"},
+                    {"name":"~literal.txt","kind":"file","mode":"0444"}
+                ]
+            }))
+            .unwrap();
+            let document = html(render(
+                origin,
+                page,
+                "/_users/testuser",
+                View::Directory,
+                Ok(Contents::Listing(listing)),
+            ))
+            .await;
+            let device_url = format!("{page}?path=%2F_users%2Ftestuser%2F%7Ephone");
+            let bare_url = format!("{page}?path=%2F_users%2Ftestuser%2Fphone");
+            let device_row = document
+                .split("<tr role=\"row\">")
+                .find(|row| row.contains(&device_url))
+                .unwrap();
+            let bare_row = document
+                .split("<tr role=\"row\">")
+                .find(|row| row.contains(&bare_url))
+                .unwrap();
+            assert!(device_row.contains("<span>phone</span>"));
+            assert!(!device_row.contains("<span>~phone</span>"));
+            assert!(device_row.contains(">设备</td>"));
+            assert!(device_row.contains("%2F_users%2Ftestuser%2F%7Ephone"));
+            assert!(bare_row.contains("<span>phone</span>") && bare_row.contains(">目录</td>"));
+            assert!(document.contains("<span>~literal.txt</span>"));
+            let nested: super::Listing = serde_json::from_value(json!({
+                "path":"/_users/testuser/~phone", "entries":[
+                    {"name":"~nested","kind":"directory","mode":"0555"}
+                ]
+            }))
+            .unwrap();
+            let nested = html(render(
+                origin,
+                page,
+                "/_users/testuser/~phone",
+                View::Directory,
+                Ok(Contents::Listing(nested)),
+            ))
+            .await;
+            assert!(nested.contains("aria-current=\"page\">phone</span>"));
+            assert!(nested.contains("<span>~nested</span>"));
+            assert!(nested.contains("%2F_users%2Ftestuser%2F%7Ephone%2F%7Enested"));
+            let mut breadcrumbs = String::new();
+            super::push_breadcrumbs(
+                &mut breadcrumbs,
+                &mut String::new(),
+                "_users/testuser/~phone/~nested",
+                page,
+            );
+            assert!(breadcrumbs.contains(&format!("href=\"{device_url}\">phone</a>")));
+            assert!(breadcrumbs.contains("aria-current=\"page\">~nested</span>"));
+        }
     }
 
     #[tokio::test]
