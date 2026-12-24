@@ -2542,8 +2542,17 @@ async fn profile_page(ExtractState(app): ExtractState<Arc<App>>, headers: Header
     } else {
         format!("<p>{handle_note}</p>")
     };
+    let hide_special = crate::mounts::hide_special_from_headers(&headers);
+    let prefs_action = crate::mounts::preferences_path(app.hosted_admin());
+    let profile_return = format!("{}/profile", prefix(&app));
+    let browsing_card = crate::ui_format!(
+        l,
+        r#"<section class="panel-card"><h2>浏览设置</h2><p>控制资源列表中是否隐藏以下划线 <code>_</code> 开头的保留目录。</p><form method="post" action="{prefs_action}" class="access-form"><input type="hidden" name="return_to" value="{profile_return}"><label><input type="checkbox" name="hide_special" value="yes" {}>隐藏特殊文件夹</label><button>保存浏览设置</button></form></section>"#,
+        r#"<section class="panel-card"><h2>Browsing settings</h2><p>Choose whether reserved directories starting with <code>_</code> are hidden in resource listings.</p><form method="post" action="{prefs_action}" class="access-form"><input type="hidden" name="return_to" value="{profile_return}"><label><input type="checkbox" name="hide_special" value="yes" {}>Hide special folders</label><button>Save browsing settings</button></form></section>"#,
+        if hide_special { "checked" } else { "" }
+    );
     let inner = format!(
-        r#"<div class="toolbar"><h2 class="panel-title">{title}</h2></div><div class="panel-stack"><section class="panel-card"><p>{intro}</p>{handle_block}<form method="post" action="{}/profile" class="access-form"><input type="hidden" name="csrf" value="{}"><label><input type="checkbox" name="visible" value="yes" {}>{label}</label><button>{confirm}</button></form></section></div>"#,
+        r#"<div class="toolbar"><h2 class="panel-title">{title}</h2></div><div class="panel-stack"><section class="panel-card"><p>{intro}</p>{handle_block}<form method="post" action="{}/profile" class="access-form"><input type="hidden" name="csrf" value="{}"><label><input type="checkbox" name="visible" value="yes" {}>{label}</label><button>{confirm}</button></form></section>{browsing_card}</div>"#,
         prefix(&app),
         escape(&csrf),
         if visible || (onboarding && has_handle) {

@@ -136,63 +136,6 @@
     background: var(--hover);
 }
 
-.more-menu {
-    position: relative;
-}
-
-.more-menu summary {
-    list-style: none;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 2rem;
-    height: 2rem;
-    border-radius: 999px;
-    border: 1px solid transparent;
-    color: var(--muted);
-    cursor: pointer;
-    user-select: none;
-}
-
-.more-menu summary::-webkit-details-marker { display: none; }
-
-.more-menu summary:hover,
-.more-menu[open] summary {
-    background: var(--hover);
-    border-color: var(--line);
-    color: var(--ink);
-}
-
-.more-menu .menu-pop {
-    position: absolute;
-    right: 0;
-    top: calc(100% + .35rem);
-    min-width: 11.5rem;
-    padding: .35rem;
-    border: 1px solid var(--line);
-    border-radius: .65rem;
-    background: var(--bg, #181818);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, .35);
-    z-index: 30;
-}
-
-.more-menu .menu-item {
-    display: flex;
-    align-items: center;
-    gap: .5rem;
-    padding: .48rem .65rem;
-    border: 0;
-    border-radius: .45rem;
-    font-size: .83rem;
-    color: var(--ink);
-    text-decoration: none;
-    white-space: nowrap;
-}
-
-.more-menu .menu-item:hover {
-    background: var(--hover);
-}
-
 table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: left; }
 th, td {
     padding: .78rem .85rem .78rem .35rem;
@@ -281,9 +224,15 @@ td code { display: block; overflow-wrap: anywhere; }
 }
 .lock-control:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
 
-.panel-title {
+body.mounts main .browser .toolbar {
+    padding-bottom: .9rem;
+    border-bottom: 1px solid var(--line);
+}
+
+body.mounts .panel-title {
     margin: 0;
-    font-size: 1.08rem;
+    font-family: system-ui, sans-serif;
+    font-size: 1.05rem;
     font-weight: 600;
     color: var(--ink);
 }
@@ -298,27 +247,38 @@ td code { display: block; overflow-wrap: anywhere; }
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
     gap: 1rem;
+    align-items: start;
 }
 
-.panel-card {
+.panel-card > .panel-grid {
+    gap: 1.25rem 1.75rem;
+}
+
+body.mounts main .browser section.panel-card {
+    margin-top: 0;
     border: 1px solid var(--line);
-    border-radius: .7rem;
-    padding: 1rem 1.15rem;
+    border-radius: .75rem;
+    padding: 1.15rem 1.25rem;
     background: color-mix(in srgb, var(--ink) 2.5%, transparent);
 }
 
-.panel-card h2 {
-    margin: 0 0 .55rem;
-    font-size: .96rem;
+body.mounts main .browser section.panel-card h2 {
+    margin: 0 0 .65rem;
+    font-family: system-ui, sans-serif;
+    font-size: .95rem;
     font-weight: 600;
     color: var(--ink);
 }
 
-.panel-card p {
-    margin: .35rem 0 .65rem;
+body.mounts main .browser section.panel-card p {
+    margin: .3rem 0 .65rem;
     color: var(--muted);
-    font-size: .86rem;
+    font-size: .85rem;
     line-height: 1.55;
+}
+
+body.mounts main .browser section.panel-card p:last-child {
+    margin-bottom: 0;
 }
 
 .panel-item {
@@ -337,47 +297,83 @@ td code { display: block; overflow-wrap: anywhere; }
 .access-details { display: grid; grid-template-columns: 5rem minmax(0,1fr); gap: .5rem 1rem; margin-block: 1.5rem; }
 .access-details dt { color: var(--muted); }
 .access-details dd { margin: 0; overflow-wrap: anywhere; }
-.access-form { display: grid; gap: .8rem; max-width: 34rem; margin-block: .65rem 0; }
+.access-form {
+    display: grid;
+    align-content: start;
+    gap: .85rem;
+    max-width: 34rem;
+    margin-block: .65rem 0;
+}
 .panel-card .access-form { max-width: none; }
-.access-form label { display: grid; gap: .38rem; font-size: .84rem; color: var(--muted); }
+.panel-card > .panel-grid > .access-form { margin-top: .25rem; }
+.access-form label { display: grid; gap: .38rem; font-size: .83rem; color: var(--muted); }
 .access-form label:has(input[type="checkbox"]), .access-form label:has(input[type="radio"]) {
     display: flex;
     align-items: center;
     gap: .55rem;
     color: var(--ink);
-    font-size: .88rem;
+    font-size: .86rem;
+    line-height: 1.4;
 }
-.access-form input:not([type="checkbox"]):not([type="radio"]), .access-form select {
+body.mounts main .browser .access-form :is(input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select) {
     box-sizing: border-box;
     width: 100%;
-    padding: .58rem .75rem;
+    min-height: 2.35rem;
+    padding: .5rem .75rem;
     border: 1px solid var(--line);
     border-radius: .5rem;
     background: color-mix(in srgb, var(--ink) 4%, transparent);
     color: var(--ink);
-    font: .88rem system-ui, sans-serif;
+    font: .87rem/1.35 system-ui, sans-serif;
 }
-.access-form input:not([type="checkbox"]):not([type="radio"]):focus,
-.access-form select:focus {
+body.mounts main .browser .access-form :is(input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]), select):focus {
     outline: none;
     border-color: color-mix(in srgb, var(--ink) 45%, var(--line));
 }
-.access-form button {
+body.mounts main .browser .access-form button {
     justify-self: start;
-    padding: .52rem 1rem;
-    border: 1px solid color-mix(in srgb, var(--ink) 22%, var(--line));
-    border-radius: 999px;
-    background: color-mix(in srgb, var(--ink) 12%, transparent);
-    color: var(--ink);
-    font: 500 .84rem system-ui, sans-serif;
+    min-height: 2.25rem;
+    padding: .45rem 1rem;
+    border: 1px solid transparent;
+    border-radius: .55rem;
+    background: var(--accent, color-mix(in srgb, var(--ink) 14%, transparent));
+    color: var(--accent-ink, var(--ink));
+    font: 600 .84rem/1.2 system-ui, sans-serif;
     cursor: pointer;
-    transition: background .15s ease;
+    text-decoration: none;
+    transition: background .15s ease, border-color .15s ease;
 }
-.access-form button:hover {
-    background: color-mix(in srgb, var(--ink) 20%, transparent);
+body.mounts main .browser .access-form button:hover {
+    background: var(--accent-hover, color-mix(in srgb, var(--ink) 22%, transparent));
+}
+body.mounts main .browser .access-form button:is(
+    [value="revoke"],
+    [value="revoke_link"],
+    [value="release"],
+    [value="cancel"],
+    [value="team_remove"],
+    [value="reject"],
+    [value="remove_password"]
+) {
+    background: transparent;
+    color: var(--ink);
+    border-color: var(--line);
+    text-decoration: none;
+}
+body.mounts main .browser .access-form button:is(
+    [value="revoke"],
+    [value="revoke_link"],
+    [value="release"],
+    [value="cancel"],
+    [value="team_remove"],
+    [value="reject"],
+    [value="remove_password"]
+):hover {
+    background: var(--hover);
+    border-color: color-mix(in srgb, var(--ink) 32%, var(--line));
 }
 .access-form fieldset { border: 0; padding: 0; display: grid; gap: .8rem; }
-.access-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
+.access-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-top: .15rem; }
 .mounts main > section { margin-block: 2rem; }
 
 @media (max-width: 58rem), (pointer: coarse) {

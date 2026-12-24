@@ -6,11 +6,11 @@
 use std::{fmt::Write as _, sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Form, Router,
     extract::{RawQuery, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
 use reqwest::RequestBuilder;
 use serde::Deserialize;
@@ -36,21 +36,99 @@ pub(super) fn client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+const SPECIAL_COOKIE: &str = "ssmcp_hide_special";
+
+pub(super) fn preferences_path(hosted: bool) -> &'static str {
+    if hosted {
+        "/ssmcp/mounts/preferences"
+    } else {
+        "/account/mounts/preferences"
+    }
+}
+
+pub(super) fn hide_special_from_headers(headers: &HeaderMap) -> bool {
+    for cookie in headers.get_all(header::COOKIE) {
+        if let Ok(raw) = cookie.to_str() {
+            for field in raw.split(';') {
+                if let Some(value) = field.trim().strip_prefix("ssmcp_hide_special=") {
+                    return value != "0";
+                }
+            }
+        }
+    }
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreferencesForm {
+    hide_special: Option<String>,
+    return_to: Option<String>,
+}
+
+async fn save_preferences(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Form(form): Form<PreferencesForm>,
+) -> Response {
+    let hosted = app.hosted_admin();
+    if app.subject(&headers).is_none() {
+        let login = if hosted {
+            HOSTED_LOGIN
+        } else {
+            crate::email_auth::login_path(&app)
+        };
+        return Redirect::to(login).into_response();
+    }
+    let hide = form.hide_special.as_deref() == Some("yes");
+    let value = if hide { "1" } else { "0" };
+    let target = match form.return_to.as_deref() {
+        Some(path)
+            if path.starts_with('/') && !path.starts_with("//") && !path.contains(['\r', '\n']) =>
+        {
+            path
+        }
+        _ => {
+            if hosted {
+                "/ssmcp/account/profile"
+            } else {
+                "/account/settings"
+            }
+        }
+    };
+    let secure = if app.settings.public_url.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    let mut response = Redirect::to(target).into_response();
+    let cookie = format!(
+        "{SPECIAL_COOKIE}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000{secure}"
+    );
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().append(header::SET_COOKIE, val);
+    }
+    response
+}
+
 pub(super) fn routes(hosted: bool) -> Router<Arc<App>> {
     let (page, css) = if hosted {
         (HOSTED_PAGE, "/ssmcp/mounts.css")
     } else {
         (PAGE, "/account/mounts.css")
     };
-    let router = Router::new().route(page, get(browse)).route(
-        css,
-        get(|| async {
-            (
-                [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                include_str!("mounts.css"),
-            )
-        }),
-    );
+    let router = Router::new()
+        .route(page, get(browse))
+        .route(preferences_path(hosted), post(save_preferences))
+        .route(
+            css,
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    include_str!("mounts.css"),
+                )
+            }),
+        );
     if hosted {
         router.route(HOSTED_LOGIN, get(crate::mcp_oauth::mounts_login))
     } else {
@@ -337,7 +415,11 @@ async fn browse(
     } else {
         View::Directory
     };
-    let hide_special = query.special != Some(1);
+    let hide_special = match query.special {
+        Some(1) => false,
+        Some(0) => true,
+        _ => hide_special_from_headers(&headers),
+    };
     let mut contents = load(&app.mounts_client, &endpoint, &token, &canonical, view).await;
     // When the user unchecks "Hide special folders" at personal root `/`, surface
     // server-reserved `/_...` directories (excluding removed legacy `/_host`).
@@ -658,16 +740,19 @@ fn push_breadcrumbs(html: &mut String, canonical: &str, page: &str, hide_special
         String::new()
     };
     let tail = display.trim_start_matches('/');
-    let mut parts = tail.split('/').peekable();
-    while let Some(part) = parts.next() {
+    let mut parts = tail.split('/').enumerate().peekable();
+    while let Some((idx, part)) = parts.next() {
         let label = escape(part);
         built_canonical = child(&built_canonical, part);
+        if idx > 0 {
+            html.push_str(r#"<span aria-hidden="true">/</span>"#);
+        }
         if parts.peek().is_none() {
-            let _ = write!(html, r#"<span aria-current="page">/{label}</span>"#);
+            let _ = write!(html, r#"<span aria-current="page">{label}</span>"#);
         } else {
             let _ = write!(
                 html,
-                r#"<a href="{}">/{label}</a>"#,
+                r#"<a href="{}">{label}</a>"#,
                 escape(&link_opts(page, &built_canonical, hide_special))
             );
         }
@@ -685,9 +770,6 @@ const ICON_GLOBE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="t
 const ICON_HOST: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg>"#;
 const ICON_FILE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>"#;
 const ICON_LOCK: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>"#;
-const ICON_CHECK_BOX: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m9 12 2 2 4-4"/></svg>"#;
-const ICON_EMPTY_BOX: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/></svg>"#;
-const ICON_MORE: &str = r#"<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.5" fill="currentColor" stroke="none"/></svg>"#;
 
 pub(super) fn shell(page: &str, active_tab: Tab, inner: &str) -> String {
     let l = crate::site::Locale::current();
@@ -858,21 +940,6 @@ fn render_with_options(
         r#"<a href="{current}">{}</a>"#,
         l.pick("刷新", "Refresh")
     );
-    if matches!(view, View::Directory) {
-        let toggle_href = escape(&link_opts(page, path, !hide_special));
-        let toggle_icon = if hide_special {
-            ICON_CHECK_BOX
-        } else {
-            ICON_EMPTY_BOX
-        };
-        let _ = write!(
-            html,
-            r#"<details class="more-menu"><summary aria-label="{}" title="{}">{ICON_MORE}</summary><div class="menu-pop"><a class="menu-item" href="{toggle_href}" role="menuitemcheckbox" aria-checked="{hide_special}">{toggle_icon}<span>{}</span></a></div></details>"#,
-            l.pick("更多选项", "More options"),
-            l.pick("更多选项", "More options"),
-            l.pick("隐藏特殊文件夹", "Hide special folders")
-        );
-    }
     html.push_str(r#"</div></div>"#);
 
     let (status, message) = match contents {

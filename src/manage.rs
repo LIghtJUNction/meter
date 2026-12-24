@@ -182,9 +182,17 @@ async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     } else {
         l.pick("<p>此账号的用户名由身份提供方或中继管理员管理。</p>", "<p>This account’s username is managed by the identity provider or relay administrator.</p>").to_owned()
     };
+    let hide_special = crate::mounts::hide_special_from_headers(&headers);
+    let checked = if hide_special { "checked" } else { "" };
+    let prefs_action = crate::mounts::preferences_path(app.hosted_admin());
+    let browsing = crate::ui_format!(
+        l,
+        r#"<section><h2>浏览设置</h2><form method="post" action="{prefs_action}" class="access-form"><input type="hidden" name="return_to" value="/account/settings"><label><input type="checkbox" name="hide_special" value="yes" {checked}>隐藏特殊文件夹（以下划线 <code>_</code> 开头的目录）</label><button>保存浏览设置</button></form></section>"#,
+        r#"<section><h2>Browsing settings</h2><form method="post" action="{prefs_action}" class="access-form"><input type="hidden" name="return_to" value="/account/settings"><label><input type="checkbox" name="hide_special" value="yes" {checked}>Hide special folders (directories starting with <code>_</code>)</label><button>Save browsing settings</button></form></section>"#
+    );
     page(
         l.pick("个人设置", "Profile settings"),
-        &crate::ui_format!(l, r#"<h1>个人设置</h1><h2>用户名</h2><p>当前连接名 <code>{name}</code></p>{form}"#, r#"<h1>Profile settings</h1><h2>Username</h2><p>Current connection name <code>{name}</code></p>{form}"#),
+        &crate::ui_format!(l, r#"<h1>个人设置</h1><h2>用户名</h2><p>当前连接名 <code>{name}</code></p>{form}{browsing}"#, r#"<h1>Profile settings</h1><h2>Username</h2><p>Current connection name <code>{name}</code></p>{form}{browsing}"#),
     )
     .into_response()
 }
