@@ -388,19 +388,22 @@ async fn edit(
     headers: HeaderMap,
     Query(selection): Query<Selection>,
 ) -> Result<Response> {
+    let appearance = site::capture_preferences();
     tokio::task::spawn_blocking(move || {
-        let path = match (selection.path, selection.base, selection.skill) {
-            (Some(path), None, None) => path,
-            (None, None, None) => "/_users/me/AGENTS.md".to_owned(),
-            (None, Some(base), Some(skill)) if component(&skill) => {
-                format!("{base}/_skills/{skill}/SKILL.md")
-            }
-            _ => return Err(BAD),
-        };
-        let path = path.as_str();
-        let doc = Document::parse(path)?;
-        let actor = allowed(&app, &headers, &doc)?;
-        page(&app, actor, path, None)
+        site::with_preferences(appearance, || {
+            let path = match (selection.path, selection.base, selection.skill) {
+                (Some(path), None, None) => path,
+                (None, None, None) => "/_users/me/AGENTS.md".to_owned(),
+                (None, Some(base), Some(skill)) if component(&skill) => {
+                    format!("{base}/_skills/{skill}/SKILL.md")
+                }
+                _ => return Err(BAD),
+            };
+            let path = path.as_str();
+            let doc = Document::parse(path)?;
+            let actor = allowed(&app, &headers, &doc)?;
+            page(&app, actor, path, None)
+        })
     })
     .await
     .map_err(|_| DOWN)?
@@ -414,50 +417,53 @@ async fn save(
     if !app.check_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
+    let appearance = site::capture_preferences();
     tokio::task::spawn_blocking(move || {
-        let doc = Document::parse(&form.path)?;
-        let actor = allowed(&app, &headers, &doc)?;
-        let _guard = skills::WRITE.lock().map_err(|_| DOWN)?;
-        let current = doc.read(&app, actor)?;
-        if skills::revision(current.as_deref().unwrap_or("")) != form.revision {
-            return page(&app, actor, &form.path, Some(&form.markdown));
-        }
-        let file = doc.file(&app, actor)?;
-        let server_guide = form.path == "/AGENTS.md";
-        let mut target = form.path.as_str();
-        match form.action.as_str() {
-            "save" => {
-                let body = form.markdown.replace("\r\n", "\n");
-                if !skills::valid(&body) {
-                    return Err(BAD);
-                }
-                if !server_guide {
-                    private_path(&app.settings.state_dir, &file, true)?;
-                }
-                let shared =
-                    server_guide && file.parent() != Some(app.settings.state_dir.as_path());
-                skills::persist(&file, &body, shared).map_err(|_| DOWN)?;
+        site::with_preferences(appearance, || {
+            let doc = Document::parse(&form.path)?;
+            let actor = allowed(&app, &headers, &doc)?;
+            let _guard = skills::WRITE.lock().map_err(|_| DOWN)?;
+            let current = doc.read(&app, actor)?;
+            if skills::revision(current.as_deref().unwrap_or("")) != form.revision {
+                return page(&app, actor, &form.path, Some(&form.markdown));
             }
-            "remove" if !server_guide && current.is_some() => {
-                fs::remove_file(&file).map_err(|_| DOWN)?;
-                let dir = file.parent().ok_or(DOWN)?;
-                fs::File::open(dir)
-                    .and_then(|f| f.sync_all())
-                    .map_err(|_| DOWN)?;
-                if matches!(doc.item, Item::Skill(_)) {
-                    let _ = fs::remove_dir(dir);
-                    if let Some(skills) = dir.parent() {
-                        let _ = fs::remove_dir(skills);
+            let file = doc.file(&app, actor)?;
+            let server_guide = form.path == "/AGENTS.md";
+            let mut target = form.path.as_str();
+            match form.action.as_str() {
+                "save" => {
+                    let body = form.markdown.replace("\r\n", "\n");
+                    if !skills::valid(&body) {
+                        return Err(BAD);
                     }
+                    if !server_guide {
+                        private_path(&app.settings.state_dir, &file, true)?;
+                    }
+                    let shared =
+                        server_guide && file.parent() != Some(app.settings.state_dir.as_path());
+                    skills::persist(&file, &body, shared).map_err(|_| DOWN)?;
                 }
-                if doc.base.starts_with("/_hosts/") {
-                    let _ = fs::remove_dir(doc.root(&app, actor));
+                "remove" if !server_guide && current.is_some() => {
+                    fs::remove_file(&file).map_err(|_| DOWN)?;
+                    let dir = file.parent().ok_or(DOWN)?;
+                    fs::File::open(dir)
+                        .and_then(|f| f.sync_all())
+                        .map_err(|_| DOWN)?;
+                    if matches!(doc.item, Item::Skill(_)) {
+                        let _ = fs::remove_dir(dir);
+                        if let Some(skills) = dir.parent() {
+                            let _ = fs::remove_dir(skills);
+                        }
+                    }
+                    if doc.base.starts_with("/_hosts/") {
+                        let _ = fs::remove_dir(doc.root(&app, actor));
+                    }
+                    target = "/_users/me/AGENTS.md";
                 }
-                target = "/_users/me/AGENTS.md";
+                _ => return Err(BAD),
             }
-            _ => return Err(BAD),
-        }
-        Ok(Redirect::to(&format!("{}?path={target}", endpoint(&app))).into_response())
+            Ok(Redirect::to(&format!("{}?path={target}", endpoint(&app))).into_response())
+        })
     })
     .await
     .map_err(|_| DOWN)?

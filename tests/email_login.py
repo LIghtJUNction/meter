@@ -64,11 +64,16 @@ def main(binary):
             assert site.request("/account", fake)[0] == 200
             authenticated = fake + "; " + pref
             for route, text in (("/account", "Browse mounts"),
+                                ("/account/settings", "Profile settings"),
+                                ("/account/context", "Cloud context"),
+                                ("/_/resource?device=fixture&path=%2Ftest.txt", "Resource access"),
                                 ("/_/profile", "Profile visibility"),
                                 ("/_/collaboration", "Collaboration"),
                                 ("/_/shares", "My shares")):
                 status, _, html = site.request(route, authenticated)
-                assert status == 200 and text in html and 'lang="en"' in html, route
+                assert status == 200 and text in html and 'lang="en"' in html and 'data-theme="dark"' in html, route
+                if route.startswith("/_/resource"):
+                    assert "Access permissions" in html and "Read, write and execute" in html and "Program SHA-256" in html
             status, _, html = site.request("/_/profile", fake)
             assert status == 200 and "用户可见性" in html and 'data-theme="system"' in html
             status, _, html = site.request("/account", "ssmcp_appearance=zh.light")

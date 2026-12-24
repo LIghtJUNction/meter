@@ -32,7 +32,7 @@ impl Theme {
     }
 }
 #[derive(Clone, Copy)]
-struct Preferences {
+pub(super) struct Preferences {
     locale: Locale,
     choice: &'static str,
     theme: Theme,
@@ -94,6 +94,22 @@ pub(super) async fn appearance_scope(
     }
     let pref = preferences(req.headers());
     PREFERENCES.scope(pref, next.run(req)).await
+}
+
+/// Rendering in a blocking worker must receive the request's presentation
+/// preference explicitly. It contains no authorization or session material.
+pub(super) fn capture_preferences() -> Option<Preferences> {
+    PREFERENCES.try_with(|p| *p).ok()
+}
+
+pub(super) fn with_preferences<T>(
+    preference: Option<Preferences>,
+    render: impl FnOnce() -> T,
+) -> T {
+    match preference {
+        Some(preference) => PREFERENCES.sync_scope(preference, render),
+        None => render(),
+    }
 }
 
 pub(super) fn explicit_language() -> bool {

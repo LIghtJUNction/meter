@@ -20,7 +20,7 @@ from urllib.request import urlopen
 from mount_browser import Meter, signed_cookie
 
 ALLOWED = {"/", "/appearance", "/account", "/account/settings", "/account/email",
-           "/account/mounts", "/_/profile", "/_/collaboration", "/_/shares",
+           "/account/mounts", "/account/context", "/_/resource", "/_/profile", "/_/collaboration", "/_/shares",
            "/oauth/device", "/site.css", "/account/mounts.css"}
 ORIGIN = "https://appearance-fixture.invalid"
 
@@ -160,7 +160,8 @@ def checks(binary, screenshots=None):
             owner = signed_cookie(keys["MOUNT_TEST_SESSION"], "gh-web1", "github-932")
             name, value = owner.split("=",1)
             assert cdp("Network.setCookie", {"name": name,"value": value,"url": origin+"/","path":"/","secure":True,"httpOnly":True})["success"]
-            for route,text in (("/account", "Browse mounts"), ("/account/settings","Profile settings"),
+            for route,text in (("/account", "Browse mounts"), ("/account/settings","Profile settings"), ("/account/context","Cloud context"),
+                               ("/_/resource?device=fixture&path=%2Ftest.txt","Resource access"),
                                ("/_/profile","Profile visibility"),("/_/collaboration","Collaboration"),
                                ("/_/shares","My shares")):
                 navigate(route,text)
