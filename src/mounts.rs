@@ -511,6 +511,7 @@ fn render(
     view: View,
     contents: std::result::Result<Contents, BrowseError>,
 ) -> Response {
+    let l = crate::site::Locale::current();
     let current = match view {
         View::Directory => link(page, path),
         View::File => preview_link(page, path),
@@ -519,7 +520,7 @@ fn render(
         "/",
         |(parent, _)| if parent.is_empty() { "/" } else { parent },
     );
-    let mut html = r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#.to_owned();
+    let mut html = l.pick(r#"<h1>挂载资源</h1><div class="browser" aria-label="挂载目录" role="region"><div class="toolbar"><nav aria-label="当前路径">"#,r#"<h1>Mounts</h1><div class="browser" aria-label="Mount directory" role="region"><div class="toolbar"><nav aria-label="Current path">"#).to_owned();
     if path == DEVICES || path == "/" {
         html.push_str(r#"<span aria-current="page">设备</span>"#);
     } else {
@@ -572,24 +573,37 @@ fn render(
         }
         Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == DEVICES => (
             StatusCode::OK,
-            "这个账号目前没有在线的设备。请确认发布端已连接。",
+            l.pick(
+                "这个账号目前没有在线的设备。请确认发布端已连接。",
+                "No online devices for this account. Check the publisher connection.",
+            ),
         ),
         Ok(Contents::Listing(listing)) if listing.entries.is_empty() && path == "/" => (
             StatusCode::OK,
-            "当前没有可浏览的挂载。发布端可能离线，也可能尚未挂载资源。",
+            l.pick(
+                "当前没有可浏览的挂载。发布端可能离线，也可能尚未挂载资源。",
+                "No browsable mounts. The publisher may be offline or have no mounted resources.",
+            ),
         ),
-        Ok(Contents::Listing(listing)) if listing.entries.is_empty() => {
-            (StatusCode::OK, "此目录为空。")
-        }
+        Ok(Contents::Listing(listing)) if listing.entries.is_empty() => (
+            StatusCode::OK,
+            l.pick("此目录为空。", "This directory is empty."),
+        ),
         Ok(Contents::Listing(listing)) => {
             let count = listing.entries.len();
             let summary = if path == DEVICES {
-                format!("{count} 台在线设备 · 选择设备查看挂载")
+                format!(
+                    "{count} {}",
+                    l.pick(
+                        "台在线设备 · 选择设备查看挂载",
+                        "online devices · Select a device to browse mounts"
+                    )
+                )
             } else {
-                format!("{count} 项")
+                format!("{count} {}", l.pick("项", "items"))
             };
             let _ = write!(html, r#"<p class="summary">{summary}</p>"#);
-            html.push_str(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#);
+            html.push_str(l.pick(r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">名称</th><th role="columnheader" scope="col">类型</th><th role="columnheader" scope="col">修改时间</th><th role="columnheader" scope="col">权限</th><th role="columnheader" scope="col">大小</th></tr></thead><tbody role="rowgroup">"#,r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#));
             for entry in listing.entries {
                 let target = child(path, &entry.name);
                 let name = escape(
@@ -603,7 +617,7 @@ fn render(
                     },
                 );
                 let label = if path == DEVICES {
-                    "设备"
+                    l.pick("设备", "Device")
                 } else {
                     entry.label()
                 };
@@ -675,20 +689,45 @@ fn render(
             );
             (StatusCode::OK, "")
         }
-        Err(BrowseError::Denied) => (StatusCode::FORBIDDEN, "此资源未授权访问。"),
+        Err(BrowseError::Denied) => (
+            StatusCode::FORBIDDEN,
+            l.pick(
+                "此资源未授权访问。",
+                "Access to this resource is not authorized.",
+            ),
+        ),
         Err(BrowseError::TextUnavailable) => (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "无法预览此文件。仅支持不超过 256 KiB 的 UTF-8 文本。",
+            l.pick(
+                "无法预览此文件。仅支持不超过 256 KiB 的 UTF-8 文本。",
+                "Cannot preview this file. Only UTF-8 text up to 256 KiB is supported.",
+            ),
         ),
-        Err(BrowseError::Quota) => (StatusCode::PAYMENT_REQUIRED, "流量额度不足。"),
-        Err(BrowseError::DirectoryMissing) => (StatusCode::NOT_FOUND, "目录已移除或发布端离线。"),
+        Err(BrowseError::Quota) => (
+            StatusCode::PAYMENT_REQUIRED,
+            l.pick("流量额度不足。", "Insufficient traffic quota."),
+        ),
+        Err(BrowseError::DirectoryMissing) => (
+            StatusCode::NOT_FOUND,
+            l.pick(
+                "目录已移除或发布端离线。",
+                "The directory was removed or the publisher is offline.",
+            ),
+        ),
         Err(BrowseError::Unavailable) => (
             StatusCode::SERVICE_UNAVAILABLE,
-            "暂时无法读取挂载目录。请稍后刷新。",
+            l.pick(
+                "暂时无法读取挂载目录。请稍后刷新。",
+                "Cannot read mounts right now. Refresh later.",
+            ),
         ),
-        Err(BrowseError::InvalidReply) => {
-            (StatusCode::BAD_GATEWAY, "接收端未返回可识别的挂载目录。")
-        }
+        Err(BrowseError::InvalidReply) => (
+            StatusCode::BAD_GATEWAY,
+            l.pick(
+                "接收端未返回可识别的挂载目录。",
+                "The receiver returned an unrecognized directory listing.",
+            ),
+        ),
     };
     if !message.is_empty() {
         let _ = write!(html, r#"<p class="status">{message}</p>"#);
@@ -697,7 +736,7 @@ fn render(
     (
         status,
         crate::site::document(
-            "挂载资源",
+            l.pick("挂载资源", "Mounts"),
             if page == HOSTED_PAGE {
                 crate::site::Layout::HostedMounts
             } else {

@@ -488,50 +488,64 @@ impl App {
 }
 
 async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
-    let passkey_login = app
-        .passkeys
-        .is_some()
-        .then_some(r#"<a class="signin-method" href="/account/passkeys?login=1"><span>通行密钥</span><span aria-hidden="true">→</span></a>"#)
-        .unwrap_or("");
-    let email_login = app
-        .email
-        .is_some()
-        .then_some(r#"<a class="signin-method" href="/account/email"><span>邮箱登录</span><span aria-hidden="true">→</span></a>"#)
-        .unwrap_or("");
+    let locale = site::Locale::current();
+    let passkey_login = app.passkeys.is_some().then(|| format!(
+        r#"<a class="signin-method" href="/account/passkeys?login=1"><span>{}</span><span aria-hidden="true">→</span></a>"#,
+        locale.pick("通行密钥","Passkey")
+    )).unwrap_or_default();
+    let email_login = app.email.is_some().then(|| format!(
+        r#"<a class="signin-method" href="/account/email"><span>{}</span><span aria-hidden="true">→</span></a>"#,
+        locale.pick("邮箱登录","Email")
+    )).unwrap_or_default();
     let email_nav = email_auth::can_manage(&app, &headers)
-        .then_some(r#"<a href="/account/email">绑定或移除邮箱</a>"#)
-        .unwrap_or("");
+        .then(|| {
+            format!(
+                r#"<a href="/account/email">{}</a>"#,
+                locale.pick("绑定或移除邮箱", "Link or remove email")
+            )
+        })
+        .unwrap_or_default();
     let passkey_nav = app
         .passkeys
         .is_some()
-        .then_some(r#"<a href="/account/passkeys">通行密钥</a>"#)
-        .unwrap_or("");
+        .then(|| {
+            format!(
+                r#"<a href="/account/passkeys">{}</a>"#,
+                locale.pick("通行密钥", "Passkeys")
+            )
+        })
+        .unwrap_or_default();
     let announcement = {
         let Ok(directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        manage::message("服务器公告", directory.announcement())
+        manage::message(
+            locale.pick("服务器公告", "Server notice"),
+            directory.announcement(),
+        )
     };
     let Some(subject) = app.subject(&headers) else {
-        return page(
-            "账户",
-            &format!(
-                r#"<div class="signin">
-<header class="signin-heading"><p class="signin-kicker">SSMCP · 账户</p><h1>欢迎回来</h1><p>登录后管理设备、挂载资源和流量用量。</p></header>
-<h2 class="signin-label">登录账户</h2>
-<div class="signin-methods">
-<a class="signin-primary" href="{}">用 GitHub 登录 <span aria-hidden="true">→</span></a>
-{passkey_login}{email_login}
-</div>
-<section class="signin-devices" aria-labelledby="device-approval"><h2 id="device-approval">为其他设备授权</h2><p>已有账号可批准新设备连接。</p>
-<a class="signin-method" href="/oauth/device"><span>设备码审批</span><span aria-hidden="true">→</span></a>
-<div class="signin-device-note"><h3>手机 App 审批</h3><p>在已登录、已授权的 Android App 内确认待审批请求。系统通知与轮询可能影响送达时间。</p></div>
-</section>
+        return site::localized_page(locale, locale.pick("账户", "Account"), &format!(
+            r#"<div class="signin">
+<header class="signin-heading"><p class="signin-kicker">SSMCP · {account}</p><h1>{title}</h1><p>{description}</p></header>
+<h2 class="signin-label">{browser_title}</h2>
+<div class="signin-methods"><a class="signin-primary" href="{github}">{github_text} <span aria-hidden="true">→</span></a>{passkey_login}{email_login}</div>
+<section class="signin-devices" aria-labelledby="device-approval"><h2 id="device-approval">{device_title}</h2><p>{device_hint}</p>
+<a class="signin-method" href="/oauth/device"><span>{device_text}</span><span aria-hidden="true">→</span></a>
+<div class="signin-device-note"><h3>{mobile_title}</h3><p>{mobile_hint}</p></div></section>
 {announcement}</div>"#,
-                app.github.login_path()
-            ),
-        )
-        .into_response();
+            account=locale.pick("账户","Account"),
+            title=locale.pick("欢迎回来","Welcome back"),
+            description=locale.pick("登录后管理设备、挂载资源和流量用量。","Manage devices, mounts and traffic usage."),
+            browser_title=locale.pick("登录账户","Browser sign-in"),
+            github=manage::escape(app.github.login_path()),
+            github_text=locale.pick("用 GitHub 登录","Sign in with GitHub"),
+            device_title=locale.pick("为其他设备授权","Authorize another device"),
+            device_hint=locale.pick("已有账户可核对并批准其他设备显示的短码。","Use an existing account to review and approve a code from another device."),
+            device_text=locale.pick("设备码审批","Device code"),
+            mobile_title=locale.pick("手机 App 审批","Mobile app approval"),
+            mobile_hint=locale.pick("在已登录、已授权的 Android App 内确认待审批请求，需要已有账户和连接名。系统通知和轮询可能影响送达时间。","Review requests in the authorized Android app using an existing account and connection name. Notification permissions and polling affect delivery."),
+        )).into_response();
     };
     let lookup = {
         let app = app.clone();
@@ -548,26 +562,33 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     };
     let account_name = manage::escape(&account.name());
     let admin = if app.is_admin(subject) {
-        format!(r#"<a href="{}">用户管理</a>"#, app.admin_path())
+        format!(
+            r#"<a href="{}">{}</a>"#,
+            app.admin_path(),
+            locale.pick("用户管理", "Administration")
+        )
     } else {
         String::new()
     };
     let mut html = format!(
-        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="账户导航"><a href="/account/mounts">挂载资源</a><a href="/account/settings">个人设置</a><a href="/account/context">云端上下文</a>{passkey_nav}{email_nav}{admin}</nav>
-<p>发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。</p>
-{announcement}"#
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{passkey_nav}{email_nav}{admin}</nav><p>{instructions}</p>{announcement}"#,
+        navigation=locale.pick("账户导航","Account navigation"), mounts=locale.pick("挂载资源","Browse mounts"),
+        settings=locale.pick("个人设置","Profile settings"), context=locale.pick("云端上下文","Cloud context"),
+        instructions=locale.pick("发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。","Run <code>ssmcp login</code> with the connection name and host on the publishing device. Authorize the mount in your MCP client."),
     );
-    const ACCOUNT_FOOTER: &str = r#"<footer class="account-footer">
-<form method="post" action="/account/logout"><button>退出登录</button></form></footer>"#;
+    let account_footer = format!(
+        r#"<footer class="account-footer"><form method="post" action="/account/logout"><button>{}</button></form></footer>"#,
+        locale.pick("退出登录", "Sign out")
+    );
     if app.policy.billing == relay::Billing::Free {
-        html.push_str("<section><h2>完全免费</h2><p>中继流量不限量，不扣费。</p></section>");
-        html.push_str(ACCOUNT_FOOTER);
-        return page("账户", &html).into_response();
+        html.push_str(locale.pick("<section><h2>完全免费</h2><p>中继流量不限量，不扣费。</p></section>", "<section><h2>Free relay</h2><p>Unlimited relay traffic, with no charges.</p></section>"));
+        html.push_str(&account_footer);
+        return page(locale.pick("账户", "Account"), &html).into_response();
     }
     if app.lmm_wallet.is_some() {
-        html.push_str("<section><h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p></section>");
-        html.push_str(ACCOUNT_FOOTER);
-        return page("账户", &html).into_response();
+        html.push_str(locale.pick("<section><h2>MCP 中继流量</h2><p>流量按用量从绑定的 LMM API 个人钱包扣费。</p></section>", "<section><h2>MCP relay traffic</h2><p>Usage is charged to the linked LMM API personal wallet.</p></section>"));
+        html.push_str(&account_footer);
+        return page(locale.pick("账户", "Account"), &html).into_response();
     }
     let Ok((period, end)) = app.period() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -643,8 +664,8 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         }
         html.push_str("</ul>");
     }
-    html.push_str(ACCOUNT_FOOTER);
-    page("账户", &html).into_response()
+    html.push_str(&account_footer);
+    page(locale.pick("账户", "Account"), &html).into_response()
 }
 
 async fn oauth(State(app): State<Arc<App>>, req: axum::extract::Request) -> Response {
@@ -1095,6 +1116,11 @@ fn router(app: Arc<App>) -> Router {
         )
         .route("/healthz", get(|| async { "ok\n" }))
         .layer(DefaultBodyLimit::max(commerce::pancake::MAX_WEBHOOK));
+    let router = if site::standalone(&app) {
+        router.route("/appearance", get(site::appearance))
+    } else {
+        router
+    };
     let router = if let Some(frontend) = frontend {
         router.merge(frontend)
     } else {
@@ -1104,6 +1130,10 @@ fn router(app: Arc<App>) -> Router {
         .layer(middleware::from_fn_with_state(
             app.clone(),
             passkeys::prefer,
+        ))
+        .layer(middleware::from_fn_with_state(
+            app.clone(),
+            site::appearance_scope,
         ))
         .layer(middleware::from_fn(response_headers))
         .with_state(app)

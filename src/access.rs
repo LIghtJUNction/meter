@@ -2210,14 +2210,20 @@ async fn profile_page(ExtractState(app): ExtractState<Arc<App>>, headers: Header
         Ok(value) => value,
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
+    let l = crate::site::Locale::current();
+    let title = l.pick("用户可见性", "Profile visibility");
+    let intro=l.pick("公开连接名后，其他人可在 <code>/_users/</code> 看见你的名字。访问资源仍需独立授权。", "When your connection name is public, others can see it in <code>/_users/</code>. Access to resources still requires separate authorization.");
+    let label = l.pick("公开显示我的连接名", "Show my connection name publicly");
+    let confirm = l.pick("查看确认", "Review confirmation");
+    let back = l.pick("返回挂载资源", "Back to mounts");
     let body = format!(
-        "<h1>用户可见性</h1><p class=\"intro\">公开连接名后，其他人可在 <code>/_users/</code> 看见你的名字。访问资源仍需独立授权。</p><form method=\"post\" action=\"{}/profile\" class=\"access-form\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"visible\" value=\"yes\" {}>公开显示我的连接名</label><button>查看确认</button></form><p><a href=\"{}\">返回挂载资源</a></p>",
+        "<h1>{title}</h1><p class=\"intro\">{intro}</p><form method=\"post\" action=\"{}/profile\" class=\"access-form\"><input type=\"hidden\" name=\"csrf\" value=\"{}\"><label><input type=\"checkbox\" name=\"visible\" value=\"yes\" {}>{label}</label><button>{confirm}</button></form><p><a href=\"{}\">{back}</a></p>",
         prefix(&app),
         escape(&csrf),
         if visible { "checked" } else { "" },
         browser_page(&app)
     );
-    document(&app, "用户可见性", &body)
+    document(&app, title, &body)
 }
 
 #[derive(Deserialize)]
