@@ -117,6 +117,8 @@ mod tests {
             "persistent call history",
             "Explicit storage and temporary files",
             "uploaded and downloaded bytes",
+            "Authorization headers and source IP addresses; identifiers in URL paths may be recorded",
+            "an abrupt interruption or cleanup failure may require later cleanup",
             "https://github.com/LIghtJUNction/ssmcp/blob/main/LICENSE",
             "https://github.com/LIghtJUNction/meter/blob/main/LICENSE",
             "/account/traffic",
