@@ -723,7 +723,7 @@ pub(super) async fn page(
                 r#"<p><code>{}</code> → {} · Permissions {}</p>"#,
                 escape(&displayed),
                 escape(&other),
-                g.permissions
+                super::format_perm_bits(g.permissions)
             );
             if r.owner == actor {
                 let _ = crate::ui_write!(
@@ -757,9 +757,10 @@ pub(super) async fn page(
                 let _ = crate::ui_write!(
                     l,
                     html,
-                    r#"<p>测试 · {name} · <code>{}</code> · 权限 {bits}</p>{start}<input type="hidden" name="path" value="{}">"#,
-                    r#"<p>Test · {name} · <code>{}</code> · Permissions {bits}</p>{start}<input type="hidden" name="path" value="{}">"#,
+                    r#"<p>测试 · {name} · <code>{}</code> · 权限 {}</p>{start}<input type="hidden" name="path" value="{}">"#,
+                    r#"<p>Test · {name} · <code>{}</code> · Permissions {}</p>{start}<input type="hidden" name="path" value="{}">"#,
                     escape(&path),
+                    super::format_perm_bits(bits),
                     escape(&path)
                 );
                 if kind == "revoke" {
@@ -794,16 +795,19 @@ pub(super) async fn page(
     } else {
         String::new()
     };
-    let mask = l.pick(r#"<label>权限<select name="permissions"><option value="r--">读取文件</option><option value="r-x">读取、列目录和执行</option><option value="rw-">读写文件</option><option value="rwx">读写和执行</option></select></label>"#, r#"<label>Permissions<select name="permissions"><option value="r--">Read files</option><option value="r-x">Read, list directories and execute</option><option value="rw-">Read and write files</option><option value="rwx">Read, write and execute</option></select></label>"#);
+    let mask = l.pick(
+        r#"<label>权限（数字 + 符号）<select name="permissions"><option value="r--">4 (r--) — 只读文件</option><option value="r-x">5 (r-x) — 读取、列目录与执行</option><option value="rw-">6 (rw-) — 读写文件</option><option value="rwx">7 (rwx) — 完全权限（读写、列目录与执行）</option></select></label>"#,
+        r#"<label>Permissions (octal + symbolic)<select name="permissions"><option value="r--">4 (r--) — Read files only</option><option value="r-x">5 (r-x) — Read, list directories & execute</option><option value="rw-">6 (rw-) — Read & write files</option><option value="rwx">7 (rwx) — Full access (read, write, list & execute)</option></select></label>"#,
+    );
     let _ = crate::ui_write!(
         l,
         html,
         r#"</section></div><div class="panel-grid"><section class="panel-card"><h2>申请访问</h2><p>公开测试用户 @demo 和 @guest 提供独立练习，授权持续 10 分钟。真实用户需本人批准。</p>{start}<label>用户或资源路径<input name="path" value="{request}" placeholder="/_users/@demo/hello.txt" required></label>{mask}<label><input type="checkbox" name="select" value="yes">让对方选择资源，只填写用户路径</label><button name="kind" value="request">申请 10 分钟</button></form></section>
-    <section class="panel-card"><h2>邀请他人</h2>{start}<label>我的设备或资源<input name="path" value="{invite}" placeholder="/light/docs" required></label><label>接收人<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">仅测试用户可选，验证读取文件首字节</label><p>默认只检查元数据，测试用户不会获得文件内容。</p><button name="kind" value="invite">邀请 10 分钟</button></form></section></div>
+    <section class="panel-card"><h2>邀请他人</h2><p>也可直接在「我的资源」中点击任意文件或文件夹右侧的「分享与权限」。最终生效权限受设备本地挂载上限约束（冲突取最严）。</p>{start}<label>我的设备或资源<input name="path" value="{invite}" placeholder="/light/docs" required></label><label>接收人<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">仅测试用户可选，验证读取文件首字节</label><p>默认只检查元数据，测试用户不会获得文件内容。</p><button name="kind" value="invite">邀请 10 分钟</button></form></section></div>
     <section class="panel-card"><h2>团队目录</h2><div class="panel-grid">{start}<label>团队名<input name="team" required></label><button name="kind" value="team_create">创建团队</button></form>
     {start}<label>团队名<input name="team" required></label><label>成员连接名<input name="user" required></label><label>角色<select name="role"><option value="reader">读者</option><option value="writer">写入者</option></select></label><div class="access-actions"><button name="kind" value="team_add">添加或更改角色</button><button name="kind" value="team_remove">移除</button></div></form></div></section></div>"#,
         r#"</section></div><div class="panel-grid"><section class="panel-card"><h2>Request access</h2><p>Public test users @demo and @guest offer isolated practice with 10-minute grants. Real users must approve personally.</p>{start}<label>User or resource path<input name="path" value="{request}" placeholder="/_users/@demo/hello.txt" required></label>{mask}<label><input type="checkbox" name="select" value="yes">Let the owner select resources; enter only the user path</label><button name="kind" value="request">Request 10 minutes</button></form></section>
-    <section class="panel-card"><h2>Invite someone</h2>{start}<label>My device or resource<input name="path" value="{invite}" placeholder="/light/docs" required></label><label>Recipient<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">Test users only: verify reading the first byte of a file</label><p>Only metadata is checked by default; test users do not receive file contents.</p><button name="kind" value="invite">Invite for 10 minutes</button></form></section></div>
+    <section class="panel-card"><h2>Invite someone</h2><p>You can also click “Share & access” directly on any file or folder in My Resources. Effective permissions never exceed the local mount ceiling (strictest wins).</p>{start}<label>My device or resource<input name="path" value="{invite}" placeholder="/light/docs" required></label><label>Recipient<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">Test users only: verify reading the first byte of a file</label><p>Only metadata is checked by default; test users do not receive file contents.</p><button name="kind" value="invite">Invite for 10 minutes</button></form></section></div>
     <section class="panel-card"><h2>Team directories</h2><div class="panel-grid">{start}<label>Team name<input name="team" required></label><button name="kind" value="team_create">Create team</button></form>
     {start}<label>Team name<input name="team" required></label><label>Member connection name<input name="user" required></label><label>Role<select name="role"><option value="reader">Reader</option><option value="writer">Writer</option></select></label><div class="access-actions"><button name="kind" value="team_add">Add or change role</button><button name="kind" value="team_remove">Remove</button></div></form></div></section></div>"#
     );

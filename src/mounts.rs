@@ -1075,46 +1075,33 @@ fn render_with_options(
                             r#"<span class="entry-name"><span class="mark" aria-hidden="true">{icon}</span><span>{escaped_name}</span></span>"#
                         ),
                     };
-                    let collaboration = if target.starts_with("/_users/") {
-                        crate::ui_format!(
-                            l,
-                            r#"<a class="row-action" href="{}">申请</a>"#,
-                            r#"<a class="row-action" href="{}">Request</a>"#,
-                            escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
-                        )
-                    } else if target.starts_with("/_hosts/") {
-                        crate::ui_format!(
-                            l,
-                            r#"<a class="row-action" href="{}">共享</a>"#,
-                            r#"<a class="row-action" href="{}">Share</a>"#,
-                            escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
-                        )
-                    } else {
-                        String::new()
-                    };
                     let access = entry
                         .access_url
                         .as_deref()
                         .filter(|url| url.starts_with(&format!("{origin}{access_prefix}/resource?")))
                         .map(|url| {
-                            let title = if entry.locked {
-                                l.pick("资源已锁定，打开访问设置", "Resource locked; open access settings")
+                            let (title, mark) = if entry.locked {
+                                (
+                                    l.pick("资源已锁定，点击解锁或管理分享与权限", "Resource locked; unlock or manage share & access"),
+                                    format!(r#"{ICON_LOCK}<span>{}</span>"#, l.pick("已锁定", "Locked")),
+                                )
                             } else if entry.can_manage {
-                                l.pick("管理访问权限", "Manage access permissions")
+                                (
+                                    l.pick("设置该文件或文件夹的分享与权限", "Share and manage permissions for this item"),
+                                    format!(r#"<span>{}</span>"#, l.pick("分享与权限", "Share & access")),
+                                )
                             } else {
-                                l.pick("查看访问权限", "View access permissions")
-                            };
-                            let mark = if entry.locked {
-                                ICON_LOCK
-                            } else {
-                                l.pick("权限", "Permissions")
+                                (
+                                    l.pick("查看访问权限", "View access permissions"),
+                                    format!(r#"<span>{}</span>"#, l.pick("权限", "Permissions")),
+                                )
                             };
                             let projected = url
                                 .strip_prefix(&format!("{origin}{access_prefix}/resource?"))
                                 .map(|query| format!("{origin}{account_prefix}/resource?{query}"))
                                 .unwrap_or_else(|| url.to_owned());
                             format!(
-                                r#"<a class="lock-control" href="{}" aria-label="{title}" title="{title}">{mark}</a>"#,
+                                r#"<a class="row-action" href="{}" aria-label="{title}" title="{title}">{mark}</a>"#,
                                 escape(&projected)
                             )
                         })
@@ -1128,6 +1115,23 @@ fn render_with_options(
                                 String::new()
                             }
                         });
+                    let collaboration = if target.starts_with("/_users/") {
+                        crate::ui_format!(
+                            l,
+                            r#"<a class="row-action" href="{}">申请</a>"#,
+                            r#"<a class="row-action" href="{}">Request</a>"#,
+                            escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
+                        )
+                    } else if target.starts_with("/_hosts/") && access.is_empty() {
+                        crate::ui_format!(
+                            l,
+                            r#"<a class="row-action" href="{}">共享</a>"#,
+                            r#"<a class="row-action" href="{}">Share</a>"#,
+                            escape(&raw_link(&format!("{srv_prefix}/collaboration"), &target))
+                        )
+                    } else {
+                        String::new()
+                    };
                     let _ = crate::ui_write!(
                         l,
                         html,

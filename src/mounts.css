@@ -203,14 +203,24 @@ td code { display: block; overflow-wrap: anywhere; }
 .entry-heading { display: flex; align-items: center; gap: .5rem; }
 .entry-heading .entry-name { flex: 1; }
 .row-action {
+    display: inline-flex;
+    align-items: center;
+    gap: .3rem;
     flex: 0 0 auto;
     color: var(--muted);
-    font: .76rem system-ui, sans-serif;
+    font: 500 .76rem system-ui, sans-serif;
     text-decoration: none;
-    padding: .28rem .55rem;
+    padding: .28rem .65rem;
+    border: 1px solid transparent;
     border-radius: 999px;
+    white-space: nowrap;
 }
-.row-action:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink); }
+.row-action:hover {
+    background: color-mix(in srgb, var(--ink) 8%, transparent);
+    border-color: var(--line);
+    color: var(--ink);
+}
+.row-action .icon { width: .82rem; height: .82rem; }
 .lock-control {
     display: inline-flex;
     align-items: center;
@@ -417,3 +427,51 @@ body.mounts main .browser .access-form button:is(
     .mounts .masthead nav a { display: inline-flex; align-items: center; min-height: 2.5rem; }
     .cell-label { display: inline; margin-inline-end: .4rem; font: .72rem system-ui, sans-serif; }
 }
+
+.perm-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .45rem 1.25rem;
+    font-size: .84rem;
+    color: var(--muted);
+    margin: .2rem 0 .6rem;
+}
+.perm-meta code {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    padding: .1rem .38rem;
+    border-radius: .35rem;
+}
+body.mounts main .browser section.panel-card p.perm-rule {
+    margin: .4rem 0 0;
+    padding: .6rem .8rem;
+    border-left: 2px solid var(--accent, var(--line));
+    border-radius: 0 .45rem .45rem 0;
+    background: color-mix(in srgb, var(--ink) 4%, transparent);
+    color: var(--ink);
+    font-size: .84rem;
+}
+.perm-subhead {
+    margin-top: 1rem;
+    padding-top: .85rem;
+    border-top: 1px solid var(--line);
+}
+.perm-subhead h3 {
+    margin: 0 0 .25rem;
+    font-size: .86rem;
+    font-weight: 600;
+    color: var(--ink);
+}
+.panel-card details {
+    margin-top: .85rem;
+    padding-top: .7rem;
+    border-top: 1px solid var(--line);
+}
+.panel-card details summary {
+    cursor: pointer;
+    font-size: .84rem;
+    font-weight: 500;
+    color: var(--muted);
+}
+.panel-card details summary:hover { color: var(--ink); }
+.panel-item .access-form { margin-block: 0; }

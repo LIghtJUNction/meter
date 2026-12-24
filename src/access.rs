@@ -510,6 +510,25 @@ fn operation(name: &str) -> Option<Operation> {
     })
 }
 
+pub(self) fn format_perm_bits(bits: u8) -> String {
+    let b = bits & 7;
+    let r = if b & 4 != 0 { 'r' } else { '-' };
+    let w = if b & 2 != 0 { 'w' } else { '-' };
+    let x = if b & 1 != 0 { 'x' } else { '-' };
+    format!("{b} ({r}{w}{x})")
+}
+
+fn format_mode_breakdown(mode: u16, l: crate::site::Locale) -> String {
+    let u = format_perm_bits(((mode >> 6) & 7) as u8);
+    let g = format_perm_bits(((mode >> 3) & 7) as u8);
+    let o = format_perm_bits((mode & 7) as u8);
+    crate::ui_format!(
+        l,
+        "所有者 {u} · 组 {g} · 其他 {o}",
+        "owner {u} · group {g} · others {o}"
+    )
+}
+
 fn mode(value: &str) -> Result<u16> {
     if !(value.len() == 3 || (value.len() == 4 && value.starts_with('0')))
         || !value.bytes().all(|byte| (b'0'..=b'7').contains(&byte))
@@ -2247,49 +2266,95 @@ async fn resource_page(
         escape(&resource.path)
     );
     let endpoint = format!("{}/resource", prefix(&app));
-    let mut body = crate::ui_format!(
+    let display_path = if resource.path == "/" {
+        format!("/{}", resource.device)
+    } else {
+        format!("/{}{}", resource.device, resource.path)
+    };
+    let parent_display = match display_path.rsplit_once('/') {
+        Some(("", _)) | None => "/".to_owned(),
+        Some((parent, _)) => parent.to_owned(),
+    };
+    let back_href = if parent_display == "/" {
+        browser_page(&app).to_owned()
+    } else {
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", &parent_display)
+            .finish();
+        format!("{}?{query}", browser_page(&app))
+    };
+    let mode_detail = format_mode_breakdown(decision.mode, l);
+    let rule_note = if decision.read_only {
+        l.pick(
+            "旧只读规则仍限制写入；重新保存下方八进制权限后启用新权限位。",
+            "Legacy read-only rules still restrict writes; saving new octal permissions below applies the updated bits.",
+        )
+    } else {
+        l.pick(
+            "最终生效权限 = 设备本地挂载上限 ∩ 中继分享/基础权限（冲突时取最严）。本地挂载为只读或不可执行时，网页分享永远不会提权突破该上限。",
+            "Effective access = device mount ceiling ∩ relay share/mode permissions (strictest wins). Web sharing can never escalate past a read-only or non-executable local mount.",
+        )
+    };
+    let mut inner = crate::ui_format!(
         l,
-        "<h1>资源访问</h1><p class=\"intro\">{} · {} · <code>{}</code></p><p>权限 <code>{:04o}</code> · {}</p>",
-        "<h1>Resource access</h1><p class=\"intro\">{} · {} · <code>{}</code></p><p>Permissions <code>{:04o}</code> · {}</p>",
+        r#"<div class="toolbar"><h2 class="panel-title">分享与权限 · <code>{}</code></h2><div class="actions"><a href="{}">返回所在目录</a></div></div><div class="panel-stack"><section class="panel-card perm-banner"><h2>当前权限与冲突规则</h2><div class="perm-meta"><span>资源路径 <code>{}</code></span><span>所有者 <code>{}</code></span><span>当前模式 <code>{:04o}</code>（{mode_detail}）</span></div><p class="perm-rule">{rule_note}</p></section>"#,
+        r#"<div class="toolbar"><h2 class="panel-title">Share & access · <code>{}</code></h2><div class="actions"><a href="{}">Back to folder</a></div></div><div class="panel-stack"><section class="panel-card perm-banner"><h2>Effective permissions & precedence</h2><div class="perm-meta"><span>Path <code>{}</code></span><span>Owner <code>{}</code></span><span>Mode <code>{:04o}</code> ({mode_detail})</span></div><p class="perm-rule">{rule_note}</p></section>"#,
+        escape(&display_path),
+        escape(&back_href),
+        escape(&display_path),
         escape(&name),
-        escape(&resource.device),
-        escape(&resource.path),
         decision.mode,
-        if decision.read_only {
-            l.pick("旧只读规则仍限制写入；重新设置该路径权限后采用新的权限位", "Legacy read-only rules still restrict writes; changing this path’s permissions applies the new permission bits.")
-        } else {
-            l.pick("按上述权限访问；发布端挂载限制仍然生效", "Access follows the listed permissions and publisher mount restrictions remain in effect.")
-        }
     );
     let form_start =
         format!("<form method=\"post\" action=\"{endpoint}\" class=\"access-form\">{fields}");
     if let Some(locked) = decision.locked {
         let _ = crate::ui_write!(
             l,
-            body,
-            "<section><h2>口令锁</h2><p>受 <code>{}</code> 的口令锁保护。</p>{form_start}<button name=\"kind\" value=\"unlock\">为当前浏览器解锁</button></form></section>",
-            "<section><h2>Password lock</h2><p>Protected by the password lock on <code>{}</code>.</p>{form_start}<button name=\"kind\" value=\"unlock\">Unlock for this browser</button></form></section>",
+            inner,
+            r#"<section class="panel-card"><h2>口令锁</h2><p>受 <code>{}</code> 的口令锁保护。未解锁前，分享与访问均被拦截。</p>{form_start}<button name="kind" value="unlock">为当前浏览器解锁</button></form></section>"#,
+            r#"<section class="panel-card"><h2>Password lock</h2><p>Protected by the password lock on <code>{}</code>. Access and shares stay blocked until unlocked.</p>{form_start}<button name="kind" value="unlock">Unlock for this browser</button></form></section>"#,
             escape(&locked.path)
         );
     }
     if actor == resource.owner {
-        sharing::controls(&app, &resource, &form_start, &mut body);
-        body.push_str(l.pick("<section><h2>口令</h2>", "<section><h2>Password</h2>"));
-        body.push_str(&form_start);
-        if view.locked {
-            body.push_str(l.pick("<div class=\"access-actions\"><button name=\"kind\" value=\"change_password\">修改口令</button><button name=\"kind\" value=\"reset_password\">重置口令</button><button name=\"kind\" value=\"remove_password\">移除口令锁</button></div>", "<div class=\"access-actions\"><button name=\"kind\" value=\"change_password\">Change password</button><button name=\"kind\" value=\"reset_password\">Reset password</button><button name=\"kind\" value=\"remove_password\">Remove password lock</button></div>"));
-        } else {
-            body.push_str(l.pick(
-                "<button name=\"kind\" value=\"set_password\">设置口令</button>",
-                "<button name=\"kind\" value=\"set_password\">Set password</button>",
+        inner.push_str(r#"<div class="panel-grid">"#);
+        let _ = crate::ui_write!(
+            l,
+            inner,
+            r#"<section class="panel-card"><h2>分享给指定用户</h2><p>在设备挂载上限内，为指定用户放行权限（如目录需列表浏览，至少选 <code>5 (r-x)</code>）。</p>{form_start}<input type="hidden" name="kind" value="grant"><label>接收人（本站连接名或 用户@中继域名）<input name="user" placeholder="@alice 或 alice@relay.example" required maxlength="320"></label><label>权限（数字 + 符号）<select name="permissions"><option value="r--">4 (r--) — 只读文件</option><option value="r-x">5 (r-x) — 读取、列目录与执行（跨站仅浏览目录）</option><option value="rw-">6 (rw-) — 读写文件（不可列目录/执行）</option><option value="rwx">7 (rwx) — 完全权限（读写、列目录与执行）</option></select></label><label>有效期<select name="expires_in"><option value="86400">1 天</option><option value="604800">7 天</option><option value="2592000">30 天</option><option value="0">直到撤销</option></select></label><button>查看授权确认</button></form>"#,
+            r#"<section class="panel-card"><h2>Share with a user</h2><p>Grant access within your local mount ceiling (directories require at least <code>5 (r-x)</code> to list).</p>{form_start}<input type="hidden" name="kind" value="grant"><label>Recipient (local handle or user@relay domain)<input name="user" placeholder="@alice or alice@relay.example" required maxlength="320"></label><label>Permissions (octal + symbolic)<select name="permissions"><option value="r--">4 (r--) — Read files only</option><option value="r-x">5 (r-x) — Read, list & execute (cross-site browse only)</option><option value="rw-">6 (rw-) — Read & write files (no list/exec)</option><option value="rwx">7 (rwx) — Full access (read, write, list & execute)</option></select></label><label>Validity<select name="expires_in"><option value="86400">1 day</option><option value="604800">7 days</option><option value="2592000">30 days</option><option value="0">Until revoked</option></select></label><button>Review authorization</button></form>"#
+        );
+        if !view.grants.is_empty() {
+            inner.push_str(l.pick(
+                r#"<div class="perm-subhead"><h3>已有用户授权</h3><p>撤销仅停止后续访问，已下载的文件无法收回。</p></div>"#,
+                r#"<div class="perm-subhead"><h3>Active user grants</h3><p>Revoking stops future access; previously downloaded files cannot be recalled.</p></div>"#,
             ));
+            for grant in &view.grants {
+                let recipient = app
+                    .directory
+                    .lock()
+                    .ok()
+                    .and_then(|directory| recipient_handle(&directory, &grant.subject))
+                    .unwrap_or_else(|| l.pick("接收人不可用", "Recipient unavailable").to_owned());
+                let perm_str = format_perm_bits(grant.permissions);
+                let _ = crate::ui_write!(
+                    l,
+                    inner,
+                    r#"<div class="panel-item"><p><strong>{}</strong> · 权限 <code>{perm_str}</code></p>{form_start}<input type="hidden" name="user" value="{}"><button name="kind" value="revoke">撤销授权</button></form></div>"#,
+                    r#"<div class="panel-item"><p><strong>{}</strong> · Permissions <code>{perm_str}</code></p>{form_start}<input type="hidden" name="user" value="{}"><button name="kind" value="revoke">Revoke</button></form></div>"#,
+                    escape(&recipient),
+                    escape(&grant.subject)
+                );
+            }
         }
-        body.push_str(l.pick(
-            "</form></section><section><h2>访问权限</h2>",
-            "</form></section><section><h2>Access permissions</h2>",
-        ));
+        inner.push_str("</section>");
+        sharing::controls(&app, &resource, &form_start, &mut inner);
+        inner.push_str(r#"</div><div class="panel-grid"><section class="panel-card"><h2>基础权限位（八进制）</h2>"#);
         if view.permission_version < store::PERMISSION_VERSION {
-            body.push_str(l.pick("<p>旧权限保留读取和目录访问。确认新的权限位后，x 才授权文件执行。</p>", "<p>Legacy permissions retain read and directory access; x permits file execution only after confirming the new permission bits.</p>"));
+            inner.push_str(l.pick(
+                "<p>旧权限保留读取和目录访问。确认新的权限位后，x 才授权文件执行。</p>",
+                "<p>Legacy permissions retain read and directory access; x permits file execution only after confirming the new permission bits.</p>",
+            ));
         }
         let group = app
             .directory
@@ -2304,49 +2369,33 @@ async fn resource_page(
             .unwrap_or_default();
         let _ = crate::ui_write!(
             l,
-            body,
-            "{form_start}<input type=\"hidden\" name=\"kind\" value=\"permissions\"><label>模式（所有者 / 组 / 其他人）<input name=\"mode\" value=\"{:04o}\" pattern=\"0[0-7]{{3}}\" maxlength=\"4\" required></label><label>组成员（连接名，逗号分隔）<input name=\"group\" value=\"{}\" maxlength=\"4096\"></label><p>文件：r 读取，w 写入，x 执行。目录：r+x 列出，x 查找，w+x 创建条目。执行不要求文件可写。</p><button>确认权限</button></form></section>",
-            "{form_start}<input type=\"hidden\" name=\"kind\" value=\"permissions\"><label>Mode (owner / group / others)<input name=\"mode\" value=\"{:04o}\" pattern=\"0[0-7]{{3}}\" maxlength=\"4\" required></label><label>Group members (connection names, comma-separated)<input name=\"group\" value=\"{}\" maxlength=\"4096\"></label><p>Files: r reads, w writes, x executes. Directories: r+x lists, x searches, w+x creates entries. Execution does not require write access.</p><button>Review permissions</button></form></section>",
+            inner,
+            r#"{form_start}<input type="hidden" name="kind" value="permissions"><label>八进制模式（所有者 / 组 / 其他人）<input name="mode" value="{:04o}" pattern="0[0-7]{{3}}" maxlength="4" required></label><label>组成员（连接名，逗号分隔）<input name="group" value="{}" maxlength="4096"></label><p>数字含义：<code>4 = r (读)</code> · <code>2 = w (写)</code> · <code>1 = x (列目录/执行)</code>。常用：<code>0700</code> 仅自己 · <code>0750</code> 组只读浏览 · <code>0755</code> 公开只读浏览 · <code>0644</code> 文件公开只读。</p><button>确认权限</button></form></section>"#,
+            r#"{form_start}<input type="hidden" name="kind" value="permissions"><label>Octal mode (owner / group / others)<input name="mode" value="{:04o}" pattern="0[0-7]{{3}}" maxlength="4" required></label><label>Group members (connection names, comma-separated)<input name="group" value="{}" maxlength="4096"></label><p>Bits: <code>4 = r (read)</code> · <code>2 = w (write)</code> · <code>1 = x (list/exec)</code>. Common: <code>0700</code> owner only · <code>0750</code> group read/list · <code>0755</code> public read/list · <code>0644</code> public read file.</p><button>Review permissions</button></form></section>"#,
             view.mode,
             escape(&group)
         );
-        let _ = crate::ui_write!(
-            l,
-            body,
-            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人（本站连接名或 用户@中继域名）<input name=\"user\" required maxlength=\"320\"></label><label>权限<select name=\"permissions\"><option value=\"r--\">读取文件</option><option value=\"r-x\">本站读取与执行，跨站仅浏览目录</option><option value=\"rwx\">读取、写入与执行</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>",
-            "<section><h2>Share with a user</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>Recipient (local connection name or user@relay domain)<input name=\"user\" required maxlength=\"320\"></label><label>Permissions<select name=\"permissions\"><option value=\"r--\">Read files</option><option value=\"r-x\">Local read and execute; cross-site directory browsing only</option><option value=\"rwx\">Read, write and execute</option></select></label><label>Validity<select name=\"expires_in\"><option value=\"86400\">1 day</option><option value=\"604800\">7 days</option><option value=\"2592000\">30 days</option><option value=\"0\">Until revoked</option></select></label><button>Review authorization</button></form>"
-        );
-        if !view.grants.is_empty() {
-            body.push_str(l.pick("<h3>已有授权</h3><p>撤销须再次确认，仅停止该项授权的后续使用；其他权限仍可能允许访问。已下载的文件不会被收回。</p><ul>", "<h3>Existing grants</h3><p>Review revocation to stop future use of this grant. Other permissions may still allow access. Previously downloaded files cannot be recalled.</p><ul>"));
-            for grant in &view.grants {
-                let recipient = app
-                    .directory
-                    .lock()
-                    .ok()
-                    .and_then(|directory| recipient_handle(&directory, &grant.subject))
-                    .unwrap_or_else(|| l.pick("接收人不可用", "Recipient unavailable").to_owned());
-                let _ = crate::ui_write!(
-                    l,
-                    body,
-                    "<li>{} · 权限 {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">撤销授权</button></form></li>",
-                    "<li>{} · Permissions {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">Revoke access</button></form></li>",
-                    escape(&recipient),
-                    grant.permissions,
-                    escape(&grant.subject)
-                );
-            }
-            body.push_str("</ul>");
+        inner.push_str(l.pick(
+            r#"<section class="panel-card"><h2>口令锁保护</h2><p>给敏感目录或文件加一道独立口令锁；锁定后，所有分享链接和他人访问都会被阻断，直到本浏览器解锁或移除口令锁。</p>"#,
+            r#"<section class="panel-card"><h2>Password lock</h2><p>Protect sensitive paths with an extra password lock; while locked, share links and external access stay blocked.</p>"#,
+        ));
+        inner.push_str(&form_start);
+        if view.locked {
+            inner.push_str(l.pick(
+                r#"<div class="access-actions"><button name="kind" value="change_password">修改口令</button><button name="kind" value="reset_password">重置口令</button><button name="kind" value="remove_password">移除口令锁</button></div>"#,
+                r#"<div class="access-actions"><button name="kind" value="change_password">Change password</button><button name="kind" value="reset_password">Reset password</button><button name="kind" value="remove_password">Remove password lock</button></div>"#,
+            ));
+        } else {
+            inner.push_str(l.pick(
+                r#"<button name="kind" value="set_password">设置口令锁</button>"#,
+                r#"<button name="kind" value="set_password">Set password lock</button>"#,
+            ));
         }
-        body.push_str("</section>");
+        inner.push_str("</form></section></div>");
     }
-    let _ = crate::ui_write!(
-        l,
-        body,
-        "<p><a href=\"{}\">返回我的资源</a></p>",
-        "<p><a href=\"{}\">Back to mounts</a></p>",
-        browser_page(&app)
-    );
-    document(&app, l.pick("资源访问", "Resource access"), &body)
+    inner.push_str("</div>");
+    let wrapped = crate::mounts::shell(browser_page(&app), crate::mounts::Tab::Resources, &inner);
+    document(&app, l.pick("分享与权限", "Share & access"), &wrapped)
 }
 
 #[derive(Deserialize)]
