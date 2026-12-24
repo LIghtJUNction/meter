@@ -124,6 +124,20 @@ def snapshot(root):
     return list(json.loads((root / "state" / "oauth-refresh.json").read_text()).values())
 
 def revoke_terminal_grants(site, client, owner, sessions, resources, refreshes):
+    # The privileged management grant retains native callback restrictions,
+    # including rejection of an explicitly submitted manual web handoff.
+    scope = "mcp ssmcp.manage"
+    status, headers, _ = browser_authorize(site, client, owner, extra={"scope": scope, "ssmcp_account": "1"})
+    assert status == 303
+    cookies = owner + "; " + headers["Set-Cookie"].split(";", 1)[0]
+    status, _, page = request(site, PREFIX + "/consent", cookie=cookies, html=True)
+    assert status == 200 and "name=management value=account" in page
+    assert "return_mode" not in page
+    status, _, _ = request(site, PREFIX + "/consent", cookie=cookies, origin=site.origin, html=True,
+                           fields={"flow": re.search(r'name=flow value="([^"]+)"', page)[1],
+                                   "management": "account", "return_mode": "manual"})
+    assert status == 400
+
     scope = "mcp ssmcp.manage"
     status, headers, _ = browser_authorize(site, client, owner, extra={"scope": scope, "ssmcp_account": "1"})
     assert status == 303

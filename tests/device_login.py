@@ -192,6 +192,32 @@ def hosted_browser_checks(site, provider, session, keys):
     assert status == 303 and post(browser, key)[0] == 400
     grant = redeem(headers)
     assert grant["scope"] == "mcp" and "management_token" not in grant
+    # A real hosted HTTPS web callback must still use ordinary redirect, even
+    # when a browser explicitly supplies the standalone-only return option.
+    https_callback = "https://registered-callback.test/oauth/receive"
+    status, _, body = request(site, prefix + "/register", document={
+        "client_name": "Hosted HTTPS fixture", "redirect_uris": [https_callback],
+        "token_endpoint_auth_method": "none", "grant_types": ["authorization_code"],
+        "response_types": ["code"],
+    })
+    assert status == 201
+    https_client = json.loads(body)["client_id"]
+    query = urlencode(dict(response_type="code", client_id=https_client,
+                           redirect_uri=https_callback, resource=resource, scope="mcp",
+                           state="hosted-https", code_challenge_method="S256",
+                           code_challenge=challenge))
+    status, headers, _ = request(site, prefix + "/authorize?" + query,
+                                 cookie=session, html=True)
+    assert status == 303
+    flow_cookie = next(v.split(";", 1)[0] for v in headers.get_all("Set-Cookie")
+                       if v.startswith("__Host-meter-mcp-flow="))
+    hosted_browser = session + "; " + flow_cookie
+    status, _, page = request(site, headers["Location"], cookie=hosted_browser, html=True)
+    assert status == 200 and "return_mode" not in page
+    key = re.search(r'name=flow value="([^"]+)"', page)[1]
+    assert request(site, prefix + "/consent", cookie=hosted_browser, html=True,
+                   origin=site.origin, fields={"flow": key, "return_mode": "manual"})[0] == 400
+
     class ConsentForm(HTMLParser):
         def __init__(self, html):
             super().__init__()
