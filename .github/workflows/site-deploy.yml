@@ -49,6 +49,10 @@ jobs:
           python3 tests/relay_policy.py target/debug/meter
           python3 tests/cloud_context.py target/debug/meter
           python3 tests/profile_visibility.py target/debug/meter
+          node tests/consent_submit.js
+          python3 tests/consent_recovery.py --meter target/debug/meter
+          python3 tests/consent_manual_callback.py --meter target/debug/meter
+          python3 tests/owner_terminal_consent.py --meter target/debug/meter
       - name: Build the complete site at the triggering commit
         env:
           SOURCE_COMMIT: ${{ github.sha }}
