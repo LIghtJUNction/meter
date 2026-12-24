@@ -185,11 +185,14 @@ fn document(app: &App, title: &str, body: &str) -> Response {
 }
 
 fn failure(app: &App, status: StatusCode, message: &str) -> Response {
+    let l = crate::site::Locale::current();
     let mut response = document(
         app,
-        "操作未完成",
-        &format!(
+        l.pick("操作未完成", "Operation incomplete"),
+        &crate::ui_format!(
+            l,
             "<h1>操作未完成</h1><p>{}</p><p><a href=\"{}\">返回挂载资源</a></p>",
+            "<h1>Operation incomplete</h1><p>{}</p><p><a href=\"{}\">Back to mounts</a></p>",
             escape(message),
             browser_page(app)
         ),
@@ -516,8 +519,11 @@ fn action_reply(app: &App, id: &str, action: &Action) -> Value {
 }
 
 fn summary(action: &Action) -> String {
+    summary_localized(action, crate::site::Locale::Zh)
+}
+fn summary_localized(action: &Action, l: crate::site::Locale) -> String {
     if action.spec.plan.is_some() {
-        return collaboration::description(action);
+        return collaboration::description_localized(action, l);
     }
     let resource = format!(
         "{}/{}{}",
@@ -525,38 +531,69 @@ fn summary(action: &Action) -> String {
     );
     match action.spec.kind.as_str() {
         "visibility" => if action.spec.visible == Some(true) {
-            "公开显示连接名"
+            l.pick("公开显示连接名", "Show connection name publicly")
         } else {
-            "隐藏连接名"
+            l.pick("隐藏连接名", "Hide connection name")
         }
         .into(),
-        "publish" => format!("{} · {resource}", sharing::describe(&action.spec)),
-        "revoke_link" => format!(
+        "publish" => format!(
+            "{} · {resource}",
+            sharing::describe_localized(&action.spec, l)
+        ),
+        "revoke_link" => crate::ui_format!(
+            l,
             "撤销 {resource} 的分享 · {} · {}",
-            sharing::describe(&action.spec),
+            "Revoke share for {resource} · {} · {}",
+            sharing::describe_localized(&action.spec, l),
             action.spec.share_id.as_deref().unwrap_or("")
         ),
-        "permissions" => format!("修改 {resource} 的访问权限"),
-        "grant" => format!(
+        "permissions" => crate::ui_format!(
+            l,
+            "修改 {resource} 的访问权限",
+            "Change access permissions for {resource}"
+        ),
+        "grant" => crate::ui_format!(
+            l,
             "将 {resource} 授权给 {}（{}）",
+            "Grant {resource} to {} ({})",
             action.spec.user.as_deref().unwrap_or(""),
             action.spec.permissions.as_deref().unwrap_or("")
         ),
-        "revoke" => format!(
+        "revoke" => crate::ui_format!(
+            l,
             "撤销 {} 对 {resource} 的授权",
+            "Revoke access for {} to {resource}",
             action.spec.user.as_deref().unwrap_or("")
         ),
-        "set_password" => format!("为 {resource} 设置口令"),
-        "change_password" => format!("修改 {resource} 的口令"),
-        "reset_password" => format!("重置 {resource} 的口令，并使现有解锁失效"),
-        "remove_password" => format!("移除 {resource} 的口令锁"),
-        "unlock" => format!("为发起请求的客户端解锁 {resource}，有效期30分钟"),
+        "set_password" => {
+            crate::ui_format!(l, "为 {resource} 设置口令", "Set password for {resource}")
+        }
+        "change_password" => crate::ui_format!(
+            l,
+            "修改 {resource} 的口令",
+            "Change password for {resource}"
+        ),
+        "reset_password" => crate::ui_format!(
+            l,
+            "重置 {resource} 的口令，并使现有解锁失效",
+            "Reset password for {resource} and invalidate existing unlocks"
+        ),
+        "remove_password" => crate::ui_format!(
+            l,
+            "移除 {resource} 的口令锁",
+            "Remove password lock for {resource}"
+        ),
+        "unlock" => crate::ui_format!(
+            l,
+            "为发起请求的客户端解锁 {resource}，有效期30分钟",
+            "Unlock {resource} for the requesting client for 30 minutes"
+        ),
         "choice" | "confirm" => action
             .spec
             .question
             .clone()
-            .unwrap_or_else(|| "请确认此操作".into()),
-        _ => "人工操作".into(),
+            .unwrap_or_else(|| l.pick("请确认此操作", "Confirm this operation").into()),
+        _ => l.pick("人工操作", "Human operation").into(),
     }
 }
 
@@ -1189,22 +1226,32 @@ fn render_form(
     error: Option<&str>,
     picker: Option<&str>,
 ) -> Response {
+    let l = crate::site::Locale::current();
     if action.status == Outcome::Expired
         || (action.status == Outcome::Pending && action.expires <= now())
     {
         return failure(
             app,
             StatusCode::GONE,
-            "此请求已过期或资源权限已变化。请重新发起操作。",
+            l.pick(
+                "此请求已过期或资源权限已变化。请重新发起操作。",
+                "The request expired or resource permissions changed. Start again.",
+            ),
         );
     }
     if action.status != Outcome::Pending {
         let message = if action.status == Outcome::Cancelled {
-            "发起人已撤回此操作。"
+            l.pick(
+                "发起人已撤回此操作。",
+                "The requester withdrew this operation.",
+            )
         } else if action.status == Outcome::Rejected {
-            "你已拒绝此请求。"
+            l.pick("你已拒绝此请求。", "You denied this request.")
         } else {
-            "此操作已完成。可以返回 agent 继续。"
+            l.pick(
+                "此操作已完成。可以返回 agent 继续。",
+                "The operation is complete. Return to the agent to continue.",
+            )
         };
         let shared =
             if action.spec.kind == "publish" && matches!(action.status, Outcome::Approved(_)) {
@@ -1216,8 +1263,10 @@ fn render_form(
                 }
                 links
             } else if action.spec.kind == "grant" && matches!(action.status, Outcome::Approved(_)) {
-                format!(
+                crate::ui_format!(
+                    l,
                     "<p>共享路径：<code>{}</code></p>",
+                    "<p>Shared path: <code>{}</code></p>",
                     escape(&format!(
                         "/_users/{}/~{}{}",
                         action.owner_name, action.resource.device, action.resource.path
@@ -1228,16 +1277,20 @@ fn render_form(
             };
         return document(
             app,
-            "操作结果",
-            &format!(
+            l.pick("操作结果", "Operation result"),
+            &crate::ui_format!(
+                l,
                 "<h1>操作结果</h1><p>{message}</p>{shared}<p><a href=\"{}\">返回挂载资源</a></p>",
+                "<h1>Operation result</h1><p>{message}</p>{shared}<p><a href=\"{}\">Back to mounts</a></p>",
                 browser_page(app)
             ),
         );
     }
-    let mut body = format!(
+    let mut body = crate::ui_format!(
+        l,
         "<h1>请你确认</h1><p class=\"intro\">{}</p>",
-        escape(&summary(action))
+        "<h1>Review and confirm</h1><p class=\"intro\">{}</p>",
+        escape(&summary_localized(action, l))
     );
     if let Some(error) = error {
         let _ = write!(
@@ -1256,9 +1309,11 @@ fn render_form(
             "visibility" | "confirm" | "choice"
         )
     {
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             body,
             "<dl class=\"access-details\"><dt>账户</dt><dd>{}</dd><dt>设备</dt><dd>{}</dd><dt>资源</dt><dd><code>{}</code></dd></dl>",
+            "<dl class=\"access-details\"><dt>Account</dt><dd>{}</dd><dt>Device</dt><dd>{}</dd><dt>Resource</dt><dd><code>{}</code></dd></dl>",
             escape(&action.owner_name),
             escape(&action.resource.device),
             escape(&action.resource.path)
@@ -1267,14 +1322,22 @@ fn render_form(
     body.push_str(&sharing::confirmation(app, action));
     if action.spec.kind == "permissions" {
         if let Some(mode) = &action.spec.mode {
-            let _ = write!(
+            let _ = crate::ui_write!(
+                l,
                 body,
                 "<p>访问模式：<code>{}</code>（所有者 / 组 / 其他人）</p>",
+                "<p>Access mode: <code>{}</code> (owner / group / others)</p>",
                 escape(mode)
             );
         }
         if let Some(group) = &action.spec.group {
-            let _ = write!(body, "<p>组成员：{}</p>", escape(&group.join(", ")));
+            let _ = crate::ui_write!(
+                l,
+                body,
+                "<p>组成员：{}</p>",
+                "<p>Group members: {}</p>",
+                escape(&group.join(", "))
+            );
         }
     }
     if action.spec.kind == "grant" {
@@ -1283,16 +1346,20 @@ fn render_form(
             .expires_in
             .filter(|value| *value > 0)
             .map_or_else(
-                || "直到撤销".into(),
-                |seconds| format!("批准后 {seconds} 秒"),
+                || l.pick("直到撤销", "Until revoked").into(),
+                |seconds| {
+                    crate::ui_format!(l, "批准后 {seconds} 秒", "{seconds} seconds after approval")
+                },
             );
         let shared = format!(
             "/_users/{}/~{}{}",
             action.owner_name, action.resource.device, action.resource.path
         );
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             body,
             "<p>有效期：{}</p><p>共享路径：<code>{}</code></p><p>授权包含该资源的子项；发布端只读限制和口令锁继续生效。</p>",
+            "<p>Validity: {}</p><p>Shared path: <code>{}</code></p><p>Authorization includes child resources. Publisher read-only restrictions and password locks still apply.</p>",
             escape(&lifetime),
             escape(&shared)
         );
@@ -1306,7 +1373,7 @@ fn render_form(
     );
     collaboration::fields(&mut body, action, picker);
     if action.spec.kind == "change_password" {
-        body.push_str("<label>当前口令<input type=\"password\" name=\"old_password\" autocomplete=\"current-password\" required maxlength=\"1024\"></label>");
+        body.push_str(l.pick("<label>当前口令<input type=\"password\" name=\"old_password\" autocomplete=\"current-password\" required maxlength=\"1024\"></label>", "<label>Current password<input type=\"password\" name=\"old_password\" autocomplete=\"current-password\" required maxlength=\"1024\"></label>"));
     }
     if matches!(
         action.spec.kind.as_str(),
@@ -1316,7 +1383,11 @@ fn render_form(
         let _ = write!(
             body,
             "<label>{}<input type=\"password\" name=\"password\" autocomplete=\"{}\" minlength=\"8\" maxlength=\"1024\" required></label>",
-            if new { "新口令" } else { "口令" },
+            if new {
+                l.pick("新口令", "New password")
+            } else {
+                l.pick("口令", "Password")
+            },
             if new {
                 "new-password"
             } else {
@@ -1324,12 +1395,15 @@ fn render_form(
             }
         );
         if new {
-            body.push_str("<label>再次输入新口令<input type=\"password\" name=\"repeat_password\" autocomplete=\"new-password\" minlength=\"8\" maxlength=\"1024\" required></label>");
+            body.push_str(l.pick("<label>再次输入新口令<input type=\"password\" name=\"repeat_password\" autocomplete=\"new-password\" minlength=\"8\" maxlength=\"1024\" required></label>", "<label>Repeat new password<input type=\"password\" name=\"repeat_password\" autocomplete=\"new-password\" minlength=\"8\" maxlength=\"1024\" required></label>"));
         }
-        body.push_str("<p>口令直接提交给本站。agent 只会收到完成状态。</p>");
+        body.push_str(l.pick("<p>口令直接提交给本站。agent 只会收到完成状态。</p>", "<p>Passwords are submitted directly to this site. The agent receives only completion status.</p>"));
     }
     if action.spec.kind == "choice" {
-        body.push_str("<fieldset><legend>请选择</legend>");
+        body.push_str(l.pick(
+            "<fieldset><legend>请选择</legend>",
+            "<fieldset><legend>Choose an option</legend>",
+        ));
         for (index, choice) in action.spec.choices.iter().enumerate() {
             let _ = write!(
                 body,
@@ -1339,8 +1413,8 @@ fn render_form(
         }
         body.push_str("</fieldset>");
     }
-    body.push_str("<div class=\"access-actions\"><button name=\"decision\" value=\"approve\">确认</button><button name=\"decision\" value=\"reject\" formnovalidate>拒绝</button></div></form><p class=\"summary\">请求在生成后10分钟过期，仅可成功执行一次。</p>");
-    document(app, "人工确认", &body)
+    body.push_str(l.pick("<div class=\"access-actions\"><button name=\"decision\" value=\"approve\">确认</button><button name=\"decision\" value=\"reject\" formnovalidate>拒绝</button></div></form><p class=\"summary\">请求在生成后10分钟过期，仅可成功执行一次。</p>", "<div class=\"access-actions\"><button name=\"decision\" value=\"approve\">Confirm</button><button name=\"decision\" value=\"reject\" formnovalidate>Deny</button></div></form><p class=\"summary\">Requests expire after 10 minutes and can succeed only once.</p>"));
+    document(app, l.pick("人工确认", "Human confirmation"), &body)
 }
 
 #[derive(Default, Deserialize)]
@@ -1926,6 +2000,7 @@ async fn resource_page(
     headers: HeaderMap,
     Query(query): Query<ResourceQuery>,
 ) -> Response {
+    let l = crate::site::Locale::current();
     let Some(actor) = app.subject(&headers) else {
         let encoded = form_urlencoded::Serializer::new(String::new())
             .append_pair("owner", query.owner.as_deref().unwrap_or(""))
@@ -1953,13 +2028,20 @@ async fn resource_page(
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
     if actor != resource.owner && !decision.allowed {
-        return failure(&app, StatusCode::NOT_FOUND, "资源不存在或未授权。");
+        return failure(
+            &app,
+            StatusCode::NOT_FOUND,
+            l.pick(
+                "资源不存在或未授权。",
+                "Resource does not exist or is not authorized.",
+            ),
+        );
     }
     if actor != resource.owner && decision.reason == "name_only" {
         return failure(
             &app,
             StatusCode::FORBIDDEN,
-            "你可以看见此资源的名称。进入或查看访问设置需要所有者授权。",
+            l.pick("你可以看见此资源的名称。进入或查看访问设置需要所有者授权。", "You can see the resource name. Opening it or viewing its access settings requires owner authorization."),
         );
     }
     let csrf = match form_csrf(&app, &headers) {
@@ -1974,39 +2056,49 @@ async fn resource_page(
         escape(&resource.path)
     );
     let endpoint = format!("{}/resource", prefix(&app));
-    let mut body = format!(
+    let mut body = crate::ui_format!(
+        l,
         "<h1>资源访问</h1><p class=\"intro\">{} · {} · <code>{}</code></p><p>权限 <code>{:04o}</code> · {}</p>",
+        "<h1>Resource access</h1><p class=\"intro\">{} · {} · <code>{}</code></p><p>Permissions <code>{:04o}</code> · {}</p>",
         escape(&name),
         escape(&resource.device),
         escape(&resource.path),
         decision.mode,
         if decision.read_only {
-            "旧只读规则仍限制写入；重新设置该路径权限后采用新的权限位"
+            l.pick("旧只读规则仍限制写入；重新设置该路径权限后采用新的权限位", "Legacy read-only rules still restrict writes; changing this path’s permissions applies the new permission bits.")
         } else {
-            "按上述权限访问；发布端挂载限制仍然生效"
+            l.pick("按上述权限访问；发布端挂载限制仍然生效", "Access follows the listed permissions and publisher mount restrictions remain in effect.")
         }
     );
     let form_start =
         format!("<form method=\"post\" action=\"{endpoint}\" class=\"access-form\">{fields}");
     if let Some(locked) = decision.locked {
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             body,
             "<section><h2>口令锁</h2><p>受 <code>{}</code> 的口令锁保护。</p>{form_start}<button name=\"kind\" value=\"unlock\">为当前浏览器解锁</button></form></section>",
+            "<section><h2>Password lock</h2><p>Protected by the password lock on <code>{}</code>.</p>{form_start}<button name=\"kind\" value=\"unlock\">Unlock for this browser</button></form></section>",
             escape(&locked.path)
         );
     }
     if actor == resource.owner {
         sharing::controls(&app, &resource, &form_start, &mut body);
-        body.push_str("<section><h2>口令</h2>");
+        body.push_str(l.pick("<section><h2>口令</h2>", "<section><h2>Password</h2>"));
         body.push_str(&form_start);
         if view.locked {
-            body.push_str("<div class=\"access-actions\"><button name=\"kind\" value=\"change_password\">修改口令</button><button name=\"kind\" value=\"reset_password\">重置口令</button><button name=\"kind\" value=\"remove_password\">移除口令锁</button></div>");
+            body.push_str(l.pick("<div class=\"access-actions\"><button name=\"kind\" value=\"change_password\">修改口令</button><button name=\"kind\" value=\"reset_password\">重置口令</button><button name=\"kind\" value=\"remove_password\">移除口令锁</button></div>", "<div class=\"access-actions\"><button name=\"kind\" value=\"change_password\">Change password</button><button name=\"kind\" value=\"reset_password\">Reset password</button><button name=\"kind\" value=\"remove_password\">Remove password lock</button></div>"));
         } else {
-            body.push_str("<button name=\"kind\" value=\"set_password\">设置口令</button>");
+            body.push_str(l.pick(
+                "<button name=\"kind\" value=\"set_password\">设置口令</button>",
+                "<button name=\"kind\" value=\"set_password\">Set password</button>",
+            ));
         }
-        body.push_str("</form></section><section><h2>访问权限</h2>");
+        body.push_str(l.pick(
+            "</form></section><section><h2>访问权限</h2>",
+            "</form></section><section><h2>Access permissions</h2>",
+        ));
         if view.permission_version < store::PERMISSION_VERSION {
-            body.push_str("<p>旧权限保留读取和目录访问。确认新的权限位后，x 才授权文件执行。</p>");
+            body.push_str(l.pick("<p>旧权限保留读取和目录访问。确认新的权限位后，x 才授权文件执行。</p>", "<p>Legacy permissions retain read and directory access; x permits file execution only after confirming the new permission bits.</p>"));
         }
         let group = app
             .directory
@@ -2019,27 +2111,33 @@ async fn resource_page(
                     .join(", ")
             })
             .unwrap_or_default();
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             body,
             "{form_start}<input type=\"hidden\" name=\"kind\" value=\"permissions\"><label>模式（所有者 / 组 / 其他人）<input name=\"mode\" value=\"{:04o}\" pattern=\"0[0-7]{{3}}\" maxlength=\"4\" required></label><label>组成员（连接名，逗号分隔）<input name=\"group\" value=\"{}\" maxlength=\"4096\"></label><p>文件：r 读取，w 写入，x 执行。目录：r+x 列出，x 查找，w+x 创建条目。执行不要求文件可写。</p><button>确认权限</button></form></section>",
+            "{form_start}<input type=\"hidden\" name=\"kind\" value=\"permissions\"><label>Mode (owner / group / others)<input name=\"mode\" value=\"{:04o}\" pattern=\"0[0-7]{{3}}\" maxlength=\"4\" required></label><label>Group members (connection names, comma-separated)<input name=\"group\" value=\"{}\" maxlength=\"4096\"></label><p>Files: r reads, w writes, x executes. Directories: r+x lists, x searches, w+x creates entries. Execution does not require write access.</p><button>Review permissions</button></form></section>",
             view.mode,
             escape(&group)
         );
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             body,
-            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人（本站连接名或 用户@中继域名）<input name=\"user\" required maxlength=\"320\"></label><label>权限<select name=\"permissions\"><option value=\"r--\">读取文件</option><option value=\"r-x\">本站读取与执行，跨站仅浏览目录</option><option value=\"rwx\">读取、写入与执行</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>"
+            "<section><h2>共享给用户</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>接收人（本站连接名或 用户@中继域名）<input name=\"user\" required maxlength=\"320\"></label><label>权限<select name=\"permissions\"><option value=\"r--\">读取文件</option><option value=\"r-x\">本站读取与执行，跨站仅浏览目录</option><option value=\"rwx\">读取、写入与执行</option></select></label><label>有效期<select name=\"expires_in\"><option value=\"86400\">1天</option><option value=\"604800\">7天</option><option value=\"2592000\">30天</option><option value=\"0\">直到撤销</option></select></label><button>查看授权确认</button></form>",
+            "<section><h2>Share with a user</h2>{form_start}<input type=\"hidden\" name=\"kind\" value=\"grant\"><label>Recipient (local connection name or user@relay domain)<input name=\"user\" required maxlength=\"320\"></label><label>Permissions<select name=\"permissions\"><option value=\"r--\">Read files</option><option value=\"r-x\">Local read and execute; cross-site directory browsing only</option><option value=\"rwx\">Read, write and execute</option></select></label><label>Validity<select name=\"expires_in\"><option value=\"86400\">1 day</option><option value=\"604800\">7 days</option><option value=\"2592000\">30 days</option><option value=\"0\">Until revoked</option></select></label><button>Review authorization</button></form>"
         );
         if !view.grants.is_empty() {
-            body.push_str("<h3>已有授权</h3><ul>");
+            body.push_str(l.pick("<h3>已有授权</h3><ul>", "<h3>Existing grants</h3><ul>"));
             for grant in &view.grants {
                 let recipient = app
                     .directory
                     .lock()
                     .map(|directory| directory.account(&grant.subject).name())
                     .unwrap_or_default();
-                let _ = write!(
+                let _ = crate::ui_write!(
+                    l,
                     body,
                     "<li>{} · 权限 {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">撤销授权</button></form></li>",
+                    "<li>{} · Permissions {}{form_start}<input type=\"hidden\" name=\"user\" value=\"{}\"><button name=\"kind\" value=\"revoke\">Revoke access</button></form></li>",
                     escape(&recipient),
                     grant.permissions,
                     escape(&recipient)
@@ -2049,12 +2147,14 @@ async fn resource_page(
         }
         body.push_str("</section>");
     }
-    let _ = write!(
+    let _ = crate::ui_write!(
+        l,
         body,
         "<p><a href=\"{}\">返回挂载资源</a></p>",
+        "<p><a href=\"{}\">Back to mounts</a></p>",
         browser_page(&app)
     );
-    document(&app, "资源访问", &body)
+    document(&app, l.pick("资源访问", "Resource access"), &body)
 }
 
 #[derive(Deserialize)]

@@ -500,7 +500,7 @@ fn forms(app: &App, binding: bool, step: EmailStep, email: &str, notice: &str) -
     // Only reflect a validated email in a quoted, escaped value. Never reflect a code.
     let email = normalize(email).map_or_else(String::new, |email| crate::manage::escape(&email));
     let email_input = format!(
-        r#"<label for="signin-email">{}</label><input id="signin-email" required type="email" name="email" maxlength="254" autocomplete="email" inputmode="email" value="{email}">"#,
+        r#"<label for="signin-email">{}</label><input id="signin-email" required type="email" name=email maxlength="254" autocomplete="email" inputmode="email" value="{email}">"#,
         locale.pick("邮箱", "Email address")
     );
     let github = crate::manage::escape(app.github.login_path());
@@ -541,7 +541,7 @@ fn forms(app: &App, binding: bool, step: EmailStep, email: &str, notice: &str) -
         ),
         EmailStep::Verify => format!(
             r#"<form class="signin-form" action="/account/email/confirm" method="post"><input type="hidden" name="purpose" value="{mode}">
-{email_input}<label for="signin-code">{code}</label><input id="signin-code" required name="code" minlength="12" maxlength="12" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" placeholder="{placeholder}">
+{email_input}<label for="signin-code">{code}</label><input id="signin-code" required name=code minlength="12" maxlength="12" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" placeholder="{placeholder}">
 <button class="signin-primary primary" type="submit">{title} <span aria-hidden="true">→</span></button></form>
 <p class="signin-switch"><a href="/account/email">{change}</a></p>"#,
             code = locale.pick("验证码", "Verification code"),

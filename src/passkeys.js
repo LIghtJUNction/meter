@@ -1,5 +1,6 @@
 "use strict";
 (() => {
+  const en = document.documentElement.lang === "en";
   const status = document.getElementById("status");
   const buttons = [...document.querySelectorAll("#login,#enroll,#remove")];
   async function request(action, body) {
@@ -14,7 +15,7 @@
     return result.json();
   }
   async function run(action) {
-    if (action === "remove" && !window.confirm("移除这个账户的全部通行密钥？之后需要通过 GitHub 登录。")) return;
+    if (action === "remove" && !window.confirm(en ? "Remove all passkeys from this account? You will need to sign in with GitHub afterwards." : "移除这个账户的全部通行密钥？之后需要通过 GitHub 登录。")) return;
     buttons.forEach(b => {b.disabled = true;});
     try {
       let result;
@@ -23,10 +24,10 @@
       } else {
         const pk = window.PublicKeyCredential;
         if (!pk || !pk.parseCreationOptionsFromJSON || !pk.parseRequestOptionsFromJSON || !pk.prototype.toJSON) {
-          status.textContent = "请使用支持通行密钥的新版浏览器。";
+          status.textContent = en ? "Use a newer browser with passkey support." : "请使用支持通行密钥的新版浏览器。";
           return;
         }
-        status.textContent = "在设备上确认身份…";
+        status.textContent = en ? "Verify your identity on your device…" : "在设备上确认身份…";
         const oauth = new URLSearchParams(location.search).get("oauth") === "1";
         const challenge = await request(action, {oauth});
         const credential = action === "enroll"
@@ -38,8 +39,8 @@
       location.replace(result.next);
     } catch (error) {
       status.textContent = error.name === "NotAllowedError"
-        ? "已取消或验证超时，请重试。"
-        : "通行密钥验证未完成，请重试或用 GitHub 登录。";
+        ? (en ? "Cancelled or timed out. Try again." : "已取消或验证超时，请重试。")
+        : (en ? "Passkey verification did not complete. Try again or sign in with GitHub." : "通行密钥验证未完成，请重试或用 GitHub 登录。");
     } finally {
       buttons.forEach(b => {b.disabled = false;});
     }

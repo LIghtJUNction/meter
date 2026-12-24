@@ -42,12 +42,12 @@ fn valid_rights(directory: bool, permissions: &str, sha256: Option<&str>) -> boo
     }
 }
 
-fn rights_label(rights: &str) -> &'static str {
+fn rights_label(rights: &str, l: crate::site::Locale) -> &'static str {
     match rights {
-        "rw-" => "读写单个文件",
-        "--x" => "仅执行指定程序",
-        "r-x" => "只读浏览目录",
-        _ => "只读文件",
+        "rw-" => l.pick("读写单个文件", "Read and write one file"),
+        "--x" => l.pick("仅执行指定程序", "Execute the specified program only"),
+        "r-x" => l.pick("只读浏览目录", "Read-only directory browsing"),
+        _ => l.pick("只读文件", "Read-only file"),
     }
 }
 
@@ -241,13 +241,25 @@ pub(super) fn apply(state: &mut State, a: &Action) -> Result<()> {
     )
 }
 
-pub(super) fn describe(spec: &ActionSpec) -> String {
+pub(super) fn describe_localized(spec: &ActionSpec, l: crate::site::Locale) -> String {
     match spec.visibility.as_deref() {
-        Some("public") => "公开展示，任何人可在本站公开目录发现并下载".to_owned(),
-        Some("unlisted") => "仅凭链接访问，持有链接的任何人均可下载".to_owned(),
-        _ => format!(
+        Some("public") => l
+            .pick(
+                "公开展示，任何人可在本站公开目录发现并下载",
+                "Public listing; anyone can discover and download from the public directory",
+            )
+            .to_owned(),
+        Some("unlisted") => l
+            .pick(
+                "仅凭链接访问，持有链接的任何人均可下载",
+                "Unlisted link; anyone with the link can download",
+            )
+            .to_owned(),
+        _ => crate::ui_format!(
+            l,
             "跨站授权 · {} · {}",
-            rights_label(spec.permissions.as_deref().unwrap_or("r--")),
+            "Cross-site grant · {} · {}",
+            rights_label(spec.permissions.as_deref().unwrap_or("r--"), l),
             spec.user.as_deref().unwrap_or_default()
         ),
     }
@@ -283,80 +295,121 @@ pub(super) fn result(app: &App, a: &Action, mut reply: Value) -> Value {
     reply
 }
 pub(super) fn confirmation(app: &App, a: &Action) -> String {
+    let l = crate::site::Locale::current();
     if a.spec.kind != "publish" {
         return String::new();
     }
     if matches!(a.status, Outcome::Approved(_)) {
         let v = result(app, a, json!({}));
         if let Some(address) = v["url"].as_str() {
-            return format!(
+            return crate::ui_format!(
+                l,
                 "<p>下载链接</p><a href=\"{0}\"><code>{0}</code></a>",
+                "<p>Download link</p><a href=\"{0}\"><code>{0}</code></a>",
                 escape(address)
             );
         }
-        return format!(
+        return crate::ui_format!(
+            l,
             "<p>跨站授权已生效 · {}</p><code>{}</code>",
-            rights_label(a.spec.permissions.as_deref().unwrap_or("r--")),
+            "<p>Cross-site grant active · {}</p><code>{}</code>",
+            rights_label(a.spec.permissions.as_deref().unwrap_or("r--"), l),
             escape(v["path"].as_str().unwrap_or_default())
         );
     }
     let expiry = match a.spec.expires_in {
-        Some(0) => "直到你撤销".into(),
-        n => format!("批准后 {} 秒", n.unwrap_or(86400)),
+        Some(0) => l.pick("直到你撤销", "Until you revoke it").into(),
+        n => crate::ui_format!(
+            l,
+            "批准后 {} 秒",
+            "{} seconds after approval",
+            n.unwrap_or(86400)
+        ),
     };
     let scope = if a.spec.directory == Some(true) {
-        "整个目录，包括今后新增的可读文件。"
+        l.pick(
+            "整个目录，包括今后新增的可读文件。",
+            "Entire directory, including readable files added later.",
+        )
     } else {
-        "仅此路径的单个文件，替换后会提供新内容。"
+        l.pick(
+            "仅此路径的单个文件，替换后会提供新内容。",
+            "Only the single file at this path; replacements make new contents available.",
+        )
     };
     let identity = a
         .spec
         .remote_id
         .as_deref()
-        .map(|v| format!("<p>接收账号 ID <code>{}</code></p>", escape(v)))
+        .map(|v| {
+            crate::ui_format!(
+                l,
+                "<p>接收账号 ID <code>{}</code></p>",
+                "<p>Recipient account ID <code>{}</code></p>",
+                escape(v)
+            )
+        })
         .unwrap_or_default();
     if a.spec.snapshot == Some(true) {
-        return format!(
-            "{identity}<p><strong>创建离线快照</strong>。批准后将此刻的单个文件复制到中继配置的私有对象存储，最大 32 MiB。设备离线或文件变化后仍可读取此副本。有效期为{expiry}。传到中继的文件流量按段计入账户，即使存储写入失败也可能计费。下载流量同样计入账户。撤销会停止访问并安排删除，已下载的副本无法收回。</p>"
+        return crate::ui_format!(
+            l,
+            "{identity}<p><strong>创建离线快照</strong>。批准后将此刻的单个文件复制到中继配置的私有对象存储，最大 32 MiB。设备离线或文件变化后仍可读取此副本。有效期为{expiry}。传到中继的文件流量按段计入账户，即使存储写入失败也可能计费。下载流量同样计入账户。撤销会停止访问并安排删除，已下载的副本无法收回。</p>",
+            "{identity}<p><strong>Create an offline snapshot</strong>。Approval copies the current single file to the relay’s configured private object storage, up to 32 MiB. The copy remains readable after the device goes offline or the file changes. Validity: {expiry}. Transfer traffic is charged by segment; failed storage writes may still incur traffic charges. Downloads are charged too. Revoking stops access and schedules deletion; copies already downloaded cannot be recovered.</p>"
         );
     }
     if a.spec.permissions.as_deref() == Some("--x") {
-        return format!(
+        return crate::ui_format!(
+            l,
             "{identity}<p><strong>仅执行此程序</strong>。请核对 SHA-256 指纹。</p><code>{}</code><p>对方可重复运行该程序并查看输出。程序以发布端用户的身份运行，不接收对方提供的参数或输入。程序内容变化后需要重新授权。</p><p>有效期为{expiry}。撤销后无法再发起执行，已经发生的更改会保留。</p>",
+            "{identity}<p><strong>Execute this program only</strong>。Review the SHA-256 fingerprint.</p><code>{}</code><p>The recipient may run the program repeatedly and see output. It runs as the publisher user and accepts no recipient-supplied arguments or input. Changes to program contents require a new grant.</p><p>Validity: {expiry}. Revocation prevents future execution; prior changes remain.</p>",
             escape(a.spec.sha256.as_deref().unwrap_or_default())
         );
     }
     if a.spec.permissions.as_deref() == Some("rw-") {
-        return format!(
-            "{identity}<p><strong>允许读取并覆盖这个文件</strong>。对方可在授权期间反复替换文件内容。授权仅适用于这个路径，不包含其他文件或执行权限。</p><p>有效期为{expiry}。撤销无法恢复已覆盖的内容。</p>"
+        return crate::ui_format!(
+            l,
+            "{identity}<p><strong>允许读取并覆盖这个文件</strong>。对方可在授权期间反复替换文件内容。授权仅适用于这个路径，不包含其他文件或执行权限。</p><p>有效期为{expiry}。撤销无法恢复已覆盖的内容。</p>",
+            "{identity}<p><strong>Allow reading and overwriting this file</strong>。The recipient may repeatedly replace file contents during the grant. Authorization applies only to this path, not other files or execution.</p><p>Validity: {expiry}. Revoking cannot restore overwritten content.</p>"
         );
     }
-    format!(
-        "{identity}<p>{scope}有效期为{expiry}。设备需在线，下载流量计入你的账户。撤销不能收回已下载的副本。</p>"
+    crate::ui_format!(
+        l,
+        "{identity}<p>{scope}有效期为{expiry}。设备需在线，下载流量计入你的账户。撤销不能收回已下载的副本。</p>",
+        "{identity}<p>{scope}Validity: {expiry}. The device must remain online and downloads count against your account. Revocation cannot retrieve downloaded copies.</p>"
     )
 }
 
 pub(super) fn controls(app: &App, root: &Resource, start: &str, body: &mut String) {
+    let l = crate::site::Locale::current();
     if !safe(&root.path) {
         return;
     }
     let storage = if snapshot::enabled() {
-        r#"<label>文件来源<select name="snapshot"><option value="false">实时读取，设备须在线</option><option value="true">离线快照，单文件最多 32 MiB</option></select></label>"#
+        l.pick(r#"<label>文件来源<select name="snapshot"><option value="false">实时读取，设备须在线</option><option value="true">离线快照，单文件最多 32 MiB</option></select></label>"#, r#"<label>File source<select name="snapshot"><option value="false">Read live; device must be online</option><option value="true">Offline snapshot; one file up to 32 MiB</option></select></label>"#)
     } else {
-        "<p>实时读取，设备须在线。</p>"
+        l.pick(
+            "<p>实时读取，设备须在线。</p>",
+            "<p>Read live; device must be online.</p>",
+        )
     };
-    let _ = write!(
+    let _ = crate::ui_write!(
+        l,
         body,
-        r#"<section><h2>分享链接</h2>{start}<input type="hidden" name="kind" value="grant"><label>访问范围<select name="visibility"><option value="unlisted">获得链接的人</option><option value="public">所有人，在公开目录展示</option></select></label><label>内容<select name="directory"><option value="false">单个文件</option><option value="true">整个目录及今后新增的文件</option></select></label>{storage}<label>有效期<select name="expires_in"><option value="86400">1 天</option><option value="604800">7 天</option><option value="2592000">30 天</option><option value="0">直到撤销</option></select></label><p>仅供下载。隐藏文件、程序、工具和上锁的内容不可访问。</p><button>检查分享范围</button></form>"#
+        r#"<section><h2>分享链接</h2>{start}<input type="hidden" name="kind" value="grant"><label>访问范围<select name="visibility"><option value="unlisted">获得链接的人</option><option value="public">所有人，在公开目录展示</option></select></label><label>内容<select name="directory"><option value="false">单个文件</option><option value="true">整个目录及今后新增的文件</option></select></label>{storage}<label>有效期<select name="expires_in"><option value="86400">1 天</option><option value="604800">7 天</option><option value="2592000">30 天</option><option value="0">直到撤销</option></select></label><p>仅供下载。隐藏文件、程序、工具和上锁的内容不可访问。</p><button>检查分享范围</button></form>"#,
+        r#"<section><h2>Share link</h2>{start}<input type="hidden" name="kind" value="grant"><label>Access scope<select name="visibility"><option value="unlisted">Anyone with the link</option><option value="public">Everyone, listed publicly</option></select></label><label>Content<select name="directory"><option value="false">Single file</option><option value="true">Entire directory and files added later</option></select></label>{storage}<label>Validity<select name="expires_in"><option value="86400">1 day</option><option value="604800">7 days</option><option value="2592000">30 days</option><option value="0">Until revoked</option></select></label><p>Download only. Hidden files, programs, tools and locked content are inaccessible.</p><button>Review share scope</button></form>"#
     );
-    let _ = write!(
+    let _ = crate::ui_write!(
+        l,
         body,
-        r#"<details><summary>跨站写入或执行</summary>{start}<input type="hidden" name="kind" value="remote_active"><label>接收账号<input name="user" placeholder="alice@relay.example" required maxlength="320" pattern="[^@]+@[^@]+"></label><label>授权范围<select name="permissions"><option value="rw-">读取并覆盖此文件</option><option value="--x">仅执行此程序，不接受参数</option></select></label><label>程序的 SHA-256（执行时必填，写入时留空）<input name="sha256" autocomplete="off" maxlength="64" pattern="[0-9a-f]{{64}}"></label><label>有效期<select name="expires_in"><option value="3600">1 小时</option><option value="86400">1 天</option><option value="604800">7 天</option></select></label><p>仅适用于指定账号和单个文件。程序须由发布端单独挂载。</p><button>核对授权</button></form></details>"#
+        r#"<details><summary>跨站写入或执行</summary>{start}<input type="hidden" name="kind" value="remote_active"><label>接收账号<input name="user" placeholder="alice@relay.example" required maxlength="320" pattern="[^@]+@[^@]+"></label><label>授权范围<select name="permissions"><option value="rw-">读取并覆盖此文件</option><option value="--x">仅执行此程序，不接受参数</option></select></label><label>程序的 SHA-256（执行时必填，写入时留空）<input name="sha256" autocomplete="off" maxlength="64" pattern="[0-9a-f]{{64}}"></label><label>有效期<select name="expires_in"><option value="3600">1 小时</option><option value="86400">1 天</option><option value="604800">7 天</option></select></label><p>仅适用于指定账号和单个文件。程序须由发布端单独挂载。</p><button>核对授权</button></form></details>"#,
+        r#"<details><summary>Cross-site write or execute</summary>{start}<input type="hidden" name="kind" value="remote_active"><label>Recipient account<input name="user" placeholder="alice@relay.example" required maxlength="320" pattern="[^@]+@[^@]+"></label><label>Grant scope<select name="permissions"><option value="rw-">Read and overwrite this file</option><option value="--x">Execute this program only, without arguments</option></select></label><label>Program SHA-256 (required for execution; leave empty for write)<input name="sha256" autocomplete="off" maxlength="64" pattern="[0-9a-f]{{64}}"></label><label>Validity<select name="expires_in"><option value="3600">1 hour</option><option value="86400">1 day</option><option value="604800">7 days</option></select></label><p>Applies only to the named account and one file. The program must be mounted separately by the publisher.</p><button>Review grant</button></form></details>"#
     );
     if snapshot::enabled() {
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             body,
-            r#"<details><summary>向跨站账号发送离线快照</summary>{start}<input type="hidden" name="kind" value="grant"><input type="hidden" name="snapshot" value="true"><input type="hidden" name="permissions" value="r--"><label>接收账号<input name="user" required maxlength="320" placeholder="alice@relay.example" pattern="[^@]+@[^@]+"></label><label>有效期<select name="expires_in"><option value="86400">1 天</option><option value="604800">7 天</option><option value="2592000">30 天</option></select></label><p>仅供指定账号读取，单文件最多 32 MiB。</p><button>检查分享范围</button></form></details>"#
+            r#"<details><summary>向跨站账号发送离线快照</summary>{start}<input type="hidden" name="kind" value="grant"><input type="hidden" name="snapshot" value="true"><input type="hidden" name="permissions" value="r--"><label>接收账号<input name="user" required maxlength="320" placeholder="alice@relay.example" pattern="[^@]+@[^@]+"></label><label>有效期<select name="expires_in"><option value="86400">1 天</option><option value="604800">7 天</option><option value="2592000">30 天</option></select></label><p>仅供指定账号读取，单文件最多 32 MiB。</p><button>检查分享范围</button></form></details>"#,
+            r#"<details><summary>Send offline snapshot to cross-site account</summary>{start}<input type="hidden" name="kind" value="grant"><input type="hidden" name="snapshot" value="true"><input type="hidden" name="permissions" value="r--"><label>Recipient account<input name="user" required maxlength="320" placeholder="alice@relay.example" pattern="[^@]+@[^@]+"></label><label>Validity<select name="expires_in"><option value="86400">1 day</option><option value="604800">7 days</option><option value="2592000">30 days</option></select></label><p>Read by named account only; one file up to 32 MiB.</p><button>Review share scope</button></form></details>"#
         );
     }
     if let Ok(state) = app.access.lock() {
@@ -367,12 +420,18 @@ pub(super) fn controls(app: &App, root: &Resource, start: &str, body: &mut Strin
             .filter(|(_, l)| l.root == *root && l.active())
         {
             let desc = if let Some(name) = &link.recipient {
-                format!("跨站{} · {}", rights_label(link.rights()), escape(name))
+                crate::ui_format!(
+                    l,
+                    "跨站{} · {}",
+                    "Cross-site {} · {}",
+                    rights_label(link.rights(), l),
+                    escape(name)
+                )
             } else {
                 let title = if link.visibility == "public" {
-                    "公开"
+                    l.pick("公开", "Public")
                 } else {
-                    "凭链接访问"
+                    l.pick("凭链接访问", "Unlisted link")
                 };
                 format!(
                     "{title} · <a href=\"{0}\"><code>{0}</code></a>",
@@ -380,17 +439,22 @@ pub(super) fn controls(app: &App, root: &Resource, start: &str, body: &mut Strin
                 )
             };
             let storage_kind = if link.object.is_some() {
-                " · 离线快照"
+                l.pick(" · 离线快照", " · Offline snapshot")
             } else {
                 ""
             };
-            let _ = write!(
+            let _ = crate::ui_write!(
+                l,
                 body,
-                r#"<p>{desc}{storage_kind}</p>{start}<input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">撤销分享</button></form>"#
+                r#"<p>{desc}{storage_kind}</p>{start}<input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">撤销分享</button></form>"#,
+                r#"<p>{desc}{storage_kind}</p>{start}<input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">Revoke share</button></form>"#
             );
         }
     }
-    body.push_str(r#"<p><a href="/mcp/_shares/">查看公开目录</a></p></section>"#);
+    body.push_str(l.pick(
+        r#"<p><a href="/mcp/_shares/">查看公开目录</a></p></section>"#,
+        r#"<p><a href="/mcp/_shares/">View public directory</a></p></section>"#,
+    ));
 }
 
 // Invoked only after internal() authenticated the MCP client and excluded WAG.
@@ -658,6 +722,7 @@ pub(super) async fn manage(
     ExtractState(app): ExtractState<Arc<App>>,
     headers: HeaderMap,
 ) -> Response {
+    let l = crate::site::Locale::current();
     let base = prefix(&app);
     let Some(actor) = app.subject(&headers) else {
         return login(&app, &format!("{base}/shares"));
@@ -668,8 +733,10 @@ pub(super) async fn manage(
     let Ok(state) = app.access.lock() else {
         return BUSY.into_response();
     };
-    let mut body = format!(
+    let mut body = crate::ui_format!(
+        l,
         r#"<h1>我的分享</h1><p><a href="{}">挂载资源</a> · <a href="{}?path=%2F_shared">收到的跨站分享</a> · <a href="/mcp/_shares/">公开目录</a></p>"#,
+        r#"<h1>My shares</h1><p><a href="{}">Mounts</a> · <a href="{}?path=%2F_shared">Incoming cross-site shares</a> · <a href="/mcp/_shares/">Public directory</a></p>"#,
         browser_page(&app),
         browser_page(&app)
     );
@@ -683,12 +750,18 @@ pub(super) async fn manage(
         count += 1;
         let r = &link.root;
         let detail = if let Some(name) = &link.recipient {
-            format!("跨站{} · {}", rights_label(link.rights()), escape(name))
+            crate::ui_format!(
+                l,
+                "跨站{} · {}",
+                "Cross-site {} · {}",
+                rights_label(link.rights(), l),
+                escape(name)
+            )
         } else {
             let title = if link.visibility == "public" {
-                "公开"
+                l.pick("公开", "Public")
             } else {
-                "凭链接访问"
+                l.pick("凭链接访问", "Unlisted link")
             };
             format!(
                 "{title} · <a href=\"{0}\"><code>{0}</code></a>",
@@ -696,28 +769,30 @@ pub(super) async fn manage(
             )
         };
         let storage_kind = if link.object.is_some() {
-            " · 离线快照"
+            l.pick(" · 离线快照", " · Offline snapshot")
         } else {
             ""
         };
         let expiry = if link.expires == 0 {
-            "直到撤销".into()
+            l.pick("直到撤销", "Until revoked").into()
         } else {
             crate::commerce::expiry_label(link.expires, app.settings.commerce.utc_offset_minutes)
                 .unwrap_or_else(|_| link.expires.to_string())
         };
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             body,
             r#"<section><h2>{device} · {path}</h2><p>{detail}{storage_kind}</p><p>{expiry}</p><form class="access-form" method="post" action="{base}/resource"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="device" value="{device}"><input type="hidden" name="path" value="{path}"><input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">撤销分享</button></form></section>"#,
+            r#"<section><h2>{device} · {path}</h2><p>{detail}{storage_kind}</p><p>{expiry}</p><form class="access-form" method="post" action="{base}/resource"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="device" value="{device}"><input type="hidden" name="path" value="{path}"><input type="hidden" name="share_id" value="{id}"><button name="kind" value="revoke_link">Revoke share</button></form></section>"#,
             device = escape(&r.device),
             path = escape(&r.path),
             csrf = escape(&csrf)
         );
     }
     if count == 0 {
-        body.push_str("<p>暂无有效分享。打开挂载资源，选择文件或目录的权限即可创建。</p>");
+        body.push_str(l.pick("<p>暂无有效分享。打开挂载资源，选择文件或目录的权限即可创建。</p>", "<p>No active shares. Browse mounts and open a file or directory’s permissions to create one.</p>"));
     }
-    document(&app, "我的分享", &body)
+    document(&app, l.pick("我的分享", "My shares"), &body)
 }
 
 #[cfg(test)]

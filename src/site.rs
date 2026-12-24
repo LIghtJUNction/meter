@@ -378,3 +378,19 @@ mod tests {
         );
     }
 }
+
+/// Select source-owned templates before formatting their unchanged dynamic values.
+#[macro_export]
+macro_rules! ui_format {
+    ($l:expr, $zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {{
+        if $l == $crate::site::Locale::En { format!($en $(, $arg)*) }
+        else { format!($zh $(, $arg)*) }
+    }};
+}
+#[macro_export]
+macro_rules! ui_write {
+    ($l:expr, $out:expr, $zh:literal, $en:literal $(, $arg:expr)* $(,)?) => {{
+        if $l == $crate::site::Locale::En { write!($out, $en $(, $arg)*) }
+        else { write!($out, $zh $(, $arg)*) }
+    }};
+}

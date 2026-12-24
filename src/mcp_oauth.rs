@@ -1281,12 +1281,14 @@ fn consent_script(prefix: &str) -> (String, String) {
     if prefix != "/oauth" {
         return (String::new(), String::new());
     }
+    let recovery = crate::site::Locale::current()
+        .pick("检查当前授权请求", "Check current authorization request");
     let checksum = data_encoding::BASE64
         .encode(digest::digest(&digest::SHA256, STANDALONE_CONSENT_SCRIPT.as_bytes()).as_ref());
     (
         format!("; script-src 'sha256-{checksum}'"),
         format!(
-            "<p id=ssmcp-oauth-consent-status role=status></p><p id=ssmcp-oauth-consent-recovery hidden><a href=\"/oauth/consent?check=1\">检查当前授权请求</a></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
+            "<p id=ssmcp-oauth-consent-status role=status></p><p id=ssmcp-oauth-consent-recovery hidden><a href=\"/oauth/consent?check=1\">{recovery}</a></p><script>{STANDALONE_CONSENT_SCRIPT}</script>"
         ),
     )
 }

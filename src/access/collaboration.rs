@@ -481,7 +481,7 @@ pub(super) fn accept(state: &mut State, a: &Action, form: &Submission) -> Result
             .collect::<Vec<_>>(),
     )?))
 }
-pub(super) fn description(a: &Action) -> String {
+pub(super) fn description_localized(a: &Action, l: crate::site::Locale) -> String {
     let spec = &a.spec;
     let user = spec.user.as_deref().unwrap_or_default();
     let perm = spec.permissions.as_deref().unwrap_or("");
@@ -495,68 +495,112 @@ pub(super) fn description(a: &Action) -> String {
         .unwrap_or("");
     match spec.kind.as_str() {
         "test_request" => {
-            format!("以测试用户 {name} 的身份批准本次练习，申请人 {user}，权限 {perm}")
+            crate::ui_format!(
+                l,
+                "以测试用户 {name} 的身份批准本次练习，申请人 {user}，权限 {perm}",
+                "Approve practice as test user {name}, requester {user}, permissions {perm}"
+            )
         }
-        "test_release" | "release" => format!("放弃对 {target} 的授权"),
-        "test_invite" if spec.plan.as_ref().is_some_and(|p| p.read_sample) => format!(
+        "test_release" | "release" => {
+            crate::ui_format!(l, "放弃对 {target} 的授权", "Release access to {target}")
+        }
+        "test_invite" if spec.plan.as_ref().is_some_and(|p| p.read_sample) => crate::ui_format!(
+            l,
             "允许 {user} 测试读取 /_hosts/{}{} 的首个字节。只返回是否成功，内容不回传。请使用专门的测试文件。",
-            r.device, r.path
+            "Allow {user} to test reading the first byte of /_hosts/{}{}. Only success status is returned, not content. Use a dedicated test file.",
+            r.device,
+            r.path
         ),
-        "test_invite" => format!(
+        "test_invite" => crate::ui_format!(
+            l,
             "邀请 {user} 测试 /_hosts/{}{} 的访问权限。仅核对这一路径的元数据，不读取正文或执行命令。",
-            r.device, r.path
+            "Invite {user} to test access to /_hosts/{}{}. Only its metadata is checked; no file content or commands.",
+            r.device,
+            r.path
         ),
-        "test_revoke" => format!("撤销 {user} 对 {target} 的测试权限"),
-        "request" => format!("{user} 申请访问 {name} 的资源，权限 {perm}"),
+        "test_revoke" => crate::ui_format!(
+            l,
+            "撤销 {user} 对 {target} 的测试权限",
+            "Revoke test access for {user} to {target}"
+        ),
+        "request" => crate::ui_format!(
+            l,
+            "{user} 申请访问 {name} 的资源，权限 {perm}",
+            "{user} requests access to resources of {name}, permissions {perm}"
+        ),
         "invite" if a.requester == a.approver => {
-            format!("邀请 {user} 访问 {target}，权限 {perm}。对方接受后才能使用。")
+            crate::ui_format!(
+                l,
+                "邀请 {user} 访问 {target}，权限 {perm}。对方接受后才能使用。",
+                "Invite {user} to access {target}, permissions {perm}. They must accept before access."
+            )
         }
-        "invite" => format!("{name} 邀请你访问 {target}，权限 {perm}"),
-        "team_create" => format!("创建团队目录 /_teams/{team}"),
-        "team_add" => format!(
+        "invite" => crate::ui_format!(
+            l,
+            "{name} 邀请你访问 {target}，权限 {perm}",
+            "{name} invites you to access {target}, permissions {perm}"
+        ),
+        "team_create" => crate::ui_format!(
+            l,
+            "创建团队目录 /_teams/{team}",
+            "Create team directory /_teams/{team}"
+        ),
+        "team_add" => crate::ui_format!(
+            l,
             "将 {user} 设为 /_teams/{team} 的{}",
+            "Set {user} as {} for /_teams/{team}",
             if spec.plan.as_ref().and_then(|p| p.role.as_deref()) == Some("writer") {
-                "写入者"
+                l.pick("写入者", "writer")
             } else {
-                "读者"
+                l.pick("读者", "reader")
             }
         ),
-        "team_remove" => format!("移除 {user} 对 /_teams/{team} 的所有访问权限"),
-        _ => "操作无效".into(),
+        "team_remove" => crate::ui_format!(
+            l,
+            "移除 {user} 对 /_teams/{team} 的所有访问权限",
+            "Remove all access for {user} to /_teams/{team}"
+        ),
+        _ => l.pick("操作无效", "Invalid operation").into(),
     }
 }
 
 pub(super) fn fields(body: &mut String, a: &Action, picker: Option<&str>) {
+    let l = crate::site::Locale::current();
     let Some(p) = a.spec.plan.as_ref() else {
         return;
     };
     if let Some(seconds) = a.spec.expires_in {
-        let _ = write!(
+        let _ = crate::ui_write!(
+            l,
             body,
-            "<p>授权自生效起持续 {seconds} 秒。可在协作页提前撤销。</p>"
+            "<p>授权自生效起持续 {seconds} 秒。可在协作页提前撤销。</p>",
+            "<p>Authorization lasts {seconds} seconds after activation. Revoke it early on the collaboration page.</p>"
         );
         if matches!(a.spec.kind.as_str(), "request" | "invite") {
-            body.push_str("<p>目录授权会覆盖子项。授予执行权限时，对方可使用发布进程的身份运行程序。请核对设备、路径与权限。</p>");
+            body.push_str(l.pick("<p>目录授权会覆盖子项。授予执行权限时，对方可使用发布进程的身份运行程序。请核对设备、路径与权限。</p>", "<p>Directory authorization includes child items. Execution permission lets the recipient run programs as the publisher process. Review the device, path and permissions.</p>"));
             if a.resource.path == "/" && p.paths.is_empty() && !p.select {
                 body.push_str(
-                    "<p role=\"alert\"><strong>这将授权整台设备上的所有普通挂载资源。</strong></p>",
+                    l.pick("<p role=\"alert\"><strong>这将授权整台设备上的所有普通挂载资源。</strong></p>", "<p role=\"alert\"><strong>This authorizes all regular mounted resources on the entire device.</strong></p>"),
                 );
             }
         }
     }
     if p.select {
         if fixture(&a.owner_name) {
-            body.push_str(r#"<label>选择一项测试资源<select name="selected" required><option value="">请选择</option><option>/hello.txt</option><option>/docs/example.txt</option><option>/bin/echo</option></select></label>"#);
+            body.push_str(l.pick(r#"<label>选择一项测试资源<select name="selected" required><option value="">请选择</option><option>/hello.txt</option><option>/docs/example.txt</option><option>/bin/echo</option></select></label>"#, r#"<label>Choose a test resource<select name="selected" required><option value="">Choose an option</option><option>/hello.txt</option><option>/docs/example.txt</option><option>/bin/echo</option></select></label>"#));
         } else {
             if let Some(html) = picker {
                 body.push_str(html);
             } else {
-                body.push_str(r#"<p><a href="?path=%2F_hosts">浏览设备并勾选资源</a></p><label>或输入资源路径<input name="selected" placeholder="/_hosts/light/docs/readme.txt" required maxlength="4096"></label>"#);
+                body.push_str(l.pick(r#"<p><a href="?path=%2F_hosts">浏览设备并勾选资源</a></p><label>或输入资源路径<input name="selected" placeholder="/_hosts/light/docs/readme.txt" required maxlength="4096"></label>"#, r#"<p><a href="?path=%2F_hosts">Browse devices and select resources</a></p><label>Or enter a resource path<input name="selected" placeholder="/_hosts/light/docs/readme.txt" required maxlength="4096"></label>"#));
             }
         }
     }
     if !p.paths.is_empty() {
-        body.push_str("<fieldset><legend>只授权勾选的资源</legend>");
+        body.push_str(l.pick(
+            "<fieldset><legend>只授权勾选的资源</legend>",
+            "<fieldset><legend>Authorize selected resources only</legend>",
+        ));
         for (i, path) in p.paths.iter().enumerate() {
             let _ = write!(
                 body,
@@ -579,6 +623,7 @@ pub(super) async fn page(
     headers: HeaderMap,
     Query(query): Query<PageQuery>,
 ) -> Response {
+    let l = crate::site::Locale::current();
     let base = prefix(&app);
     let endpoint = format!("{base}/collaboration");
     let Some(actor) = app.subject(&headers) else {
@@ -591,8 +636,10 @@ pub(super) async fn page(
         r#"<form method="post" action="{endpoint}" class="access-form"><input type="hidden" name="csrf" value="{}">"#,
         escape(&csrf)
     );
-    let mut html = format!(
+    let mut html = crate::ui_format!(
+        l,
         r#"<h1>协作</h1><p><a href="{}">浏览挂载</a> · <a href="{base}/profile">用户可见性</a></p><section><h2>待处理</h2>"#,
+        r#"<h1>Collaboration</h1><p><a href="{}">Browse mounts</a> · <a href="{base}/profile">Profile visibility</a></p><section><h2>Pending</h2>"#,
         browser_page(&app)
     );
     {
@@ -602,27 +649,46 @@ pub(super) async fn page(
         let pending = inbox(&app, &state, actor);
         if let Some(items) = pending["entries"].as_array() {
             if items.is_empty() {
-                html.push_str("<p>暂无请求或邀请。</p>");
+                html.push_str(l.pick(
+                    "<p>暂无请求或邀请。</p>",
+                    "<p>No requests or invitations.</p>",
+                ));
             }
             for item in items {
                 let id = item["action_id"].as_str().unwrap_or("");
                 let _ = write!(
                     html,
                     "<p>{}</p>",
-                    escape(item["summary"].as_str().unwrap_or(""))
+                    escape(
+                        &state
+                            .actions
+                            .get(id)
+                            .map(|action| summary_localized(action, l))
+                            .unwrap_or_default()
+                    )
                 );
                 if item["can_approve"] == true {
-                    let _ = write!(html, r#"<a href="{base}/actions/{id}">查看并决定</a>"#);
+                    let _ = crate::ui_write!(
+                        l,
+                        html,
+                        r#"<a href="{base}/actions/{id}">查看并决定</a>"#,
+                        r#"<a href="{base}/actions/{id}">Review and decide</a>"#
+                    );
                 }
                 if item["can_cancel"] == true {
-                    let _ = write!(
+                    let _ = crate::ui_write!(
+                        l,
                         html,
-                        r#"{start}<input type="hidden" name="id" value="{id}"><button name="kind" value="cancel">撤回</button></form>"#
+                        r#"{start}<input type="hidden" name="id" value="{id}"><button name="kind" value="cancel">撤回</button></form>"#,
+                        r#"{start}<input type="hidden" name="id" value="{id}"><button name="kind" value="cancel">Withdraw</button></form>"#
                     );
                 }
             }
         }
-        html.push_str("</section><section><h2>正在共享</h2>");
+        html.push_str(l.pick(
+            "</section><section><h2>正在共享</h2>",
+            "</section><section><h2>Active shares</h2>",
+        ));
         let Ok(dir) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -631,23 +697,29 @@ pub(super) async fn page(
             let name = dir.account(&r.owner).name();
             let path = format!("/_users/{name}/~{}{}", r.device, r.path);
             let other = dir.account(&g.subject).name();
-            let _ = write!(
+            let _ = crate::ui_write!(
+                l,
                 html,
                 r#"<p><code>{}</code> → {} · 权限 {}</p>"#,
+                r#"<p><code>{}</code> → {} · Permissions {}</p>"#,
                 escape(&path),
                 escape(&other),
                 g.permissions
             );
             if r.owner == actor {
-                let _ = write!(
+                let _ = crate::ui_write!(
+                    l,
                     html,
                     r#"<a href="{}">管理或撤销</a>"#,
+                    r#"<a href="{}">Manage or revoke</a>"#,
                     escape(&access_url(&app, &name, r))
                 );
             } else {
-                let _ = write!(
+                let _ = crate::ui_write!(
+                    l,
                     html,
                     r#"{start}<input type="hidden" name="path" value="{}"><button name="kind" value="release">放弃授权</button></form>"#,
+                    r#"{start}<input type="hidden" name="path" value="{}"><button name="kind" value="release">Release access</button></form>"#,
                     escape(&path)
                 );
             }
@@ -663,24 +735,31 @@ pub(super) async fn page(
                 } else {
                     continue;
                 };
-                let _ = write!(
+                let _ = crate::ui_write!(
+                    l,
                     html,
                     r#"<p>测试 · {name} · <code>{}</code> · 权限 {bits}</p>{start}<input type="hidden" name="path" value="{}">"#,
+                    r#"<p>Test · {name} · <code>{}</code> · Permissions {bits}</p>{start}<input type="hidden" name="path" value="{}">"#,
                     escape(&path),
                     escape(&path)
                 );
                 if kind == "revoke" {
                     let _ = write!(html, r#"<input type="hidden" name="user" value="{name}">"#);
                 }
-                let _ = write!(
+                let _ = crate::ui_write!(
+                    l,
                     html,
-                    r#"<button name="kind" value="{kind}">撤销测试授权</button></form>"#
+                    r#"<button name="kind" value="{kind}">撤销测试授权</button></form>"#,
+                    r#"<button name="kind" value="{kind}">Revoke test access</button></form>"#
                 );
                 count += 1;
             }
         }
         if count == 0 {
-            html.push_str("<p>暂无有效的个人授权。</p>");
+            html.push_str(l.pick(
+                "<p>暂无有效的个人授权。</p>",
+                "<p>No active personal grants.</p>",
+            ));
         }
     }
     let path = query.path.as_deref().unwrap_or_default();
@@ -694,15 +773,20 @@ pub(super) async fn page(
     } else {
         String::new()
     };
-    let mask = r#"<label>权限<select name="permissions"><option value="r--">读取文件</option><option value="r-x">读取、列目录和执行</option><option value="rw-">读写文件</option><option value="rwx">读写和执行</option></select></label>"#;
-    let _ = write!(
+    let mask = l.pick(r#"<label>权限<select name="permissions"><option value="r--">读取文件</option><option value="r-x">读取、列目录和执行</option><option value="rw-">读写文件</option><option value="rwx">读写和执行</option></select></label>"#, r#"<label>Permissions<select name="permissions"><option value="r--">Read files</option><option value="r-x">Read, list directories and execute</option><option value="rw-">Read and write files</option><option value="rwx">Read, write and execute</option></select></label>"#);
+    let _ = crate::ui_write!(
+        l,
         html,
         r#"</section><section><h2>申请访问</h2><p>公开测试用户 @demo 和 @guest 提供独立练习，授权持续 10 分钟。真实用户需本人批准。</p>{start}<label>用户或资源路径<input name="path" value="{request}" placeholder="/_users/@demo/hello.txt" required></label>{mask}<label><input type="checkbox" name="select" value="yes">让对方选择资源，只填写用户路径</label><button name="kind" value="request">申请 10 分钟</button></form></section>
     <section><h2>邀请他人</h2>{start}<label>我的设备或资源<input name="path" value="{invite}" placeholder="/_hosts/light/docs" required></label><label>接收人<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">仅测试用户可选，验证读取文件首字节</label><p>默认只检查元数据，测试用户不会获得文件内容。</p><button name="kind" value="invite">邀请 10 分钟</button></form></section>
     <section><h2>团队目录</h2>{start}<label>团队名<input name="team" required></label><button name="kind" value="team_create">创建</button></form>
-    {start}<label>团队名<input name="team" required></label><label>成员连接名<input name="user" required></label><label>角色<select name="role"><option value="reader">读者</option><option value="writer">写入者</option></select></label><div class="access-actions"><button name="kind" value="team_add">添加或更改角色</button><button name="kind" value="team_remove">移除</button></div></form></section>"#
+    {start}<label>团队名<input name="team" required></label><label>成员连接名<input name="user" required></label><label>角色<select name="role"><option value="reader">读者</option><option value="writer">写入者</option></select></label><div class="access-actions"><button name="kind" value="team_add">添加或更改角色</button><button name="kind" value="team_remove">移除</button></div></form></section>"#,
+        r#"</section><section><h2>Request access</h2><p>Public test users @demo and @guest offer isolated practice with 10-minute grants. Real users must approve personally.</p>{start}<label>User or resource path<input name="path" value="{request}" placeholder="/_users/@demo/hello.txt" required></label>{mask}<label><input type="checkbox" name="select" value="yes">Let the owner select resources; enter only the user path</label><button name="kind" value="request">Request 10 minutes</button></form></section>
+    <section><h2>Invite someone</h2>{start}<label>My device or resource<input name="path" value="{invite}" placeholder="/_hosts/light/docs" required></label><label>Recipient<input name="user" placeholder="@demo" required></label>{mask}<label><input type="checkbox" name="read_sample" value="yes">Test users only: verify reading the first byte of a file</label><p>Only metadata is checked by default; test users do not receive file contents.</p><button name="kind" value="invite">Invite for 10 minutes</button></form></section>
+    <section><h2>Team directories</h2>{start}<label>Team name<input name="team" required></label><button name="kind" value="team_create">Create</button></form>
+    {start}<label>Team name<input name="team" required></label><label>Member connection name<input name="user" required></label><label>Role<select name="role"><option value="reader">Reader</option><option value="writer">Writer</option></select></label><div class="access-actions"><button name="kind" value="team_add">Add or change role</button><button name="kind" value="team_remove">Remove</button></div></form></section>"#
     );
-    document(&app, "协作", &html)
+    document(&app, l.pick("协作", "Collaboration"), &html)
 }
 
 #[derive(Deserialize)]
