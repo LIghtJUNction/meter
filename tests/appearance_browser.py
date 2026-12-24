@@ -195,6 +195,27 @@ def checks(binary, screenshots=None, compare_old=False):
                         assert evaluate("getComputedStyle(document.querySelector('.access-form select')).borderTopWidth") == "0px"
                         assert evaluate("getComputedStyle(document.querySelector('.access-form button')).borderTopWidth") == "0px"
                     snapshot("mobile-en-resource")
+            if not compare_old:
+                navigate("/account/mounts", "Legacy layout")
+                assert evaluate("document.documentElement.lang") == "en"
+                assert evaluate("Array.from(document.querySelectorAll('a.entry-name')).map(a=>a.innerText.trim()).join(',')") == "home,mnt,srv,etc,usr"
+                assert evaluate("""document.querySelector('a.entry-name[href*="path=%2Fhome"]').getAttribute('href')""") == "/account/mounts?layout=fhs&path=%2Fhome"
+                assert evaluate("""document.querySelector('a.entry-name[href*="path=%2Fmnt"]').getAttribute('href')""") == "/account/mounts?layout=fhs&path=%2Fmnt"
+                snapshot("mobile-en-fhs-root")
+                # This fixture deliberately has no trusted receiver TLS, so the
+                # real canonical home/devices request must fail closed.
+                navigate("/account/mounts?layout=fhs&path=%2Fhome", "Cannot read mounts right now")
+                assert evaluate("""document.querySelector('nav[aria-label="Current path"] [aria-current=page]').innerText""") == "home"
+                navigate("/account/mounts?layout=fhs&path=%2Fmnt", "Cannot read mounts right now")
+                assert evaluate("""document.querySelector('nav[aria-label="Current path"] [aria-current=page]').innerText""") == "mnt"
+                navigate("/account/mounts?layout=legacy", "Cannot read mounts right now")
+                assert evaluate("""document.querySelector('nav[aria-label="Current path"] [aria-current=page]').innerText""") == "Device"
+                save_pref("zh", "light", "zh-CN")
+                navigate("/account/mounts", "旧布局")
+                assert evaluate("document.documentElement.lang") == "zh-CN"
+                assert evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(250, 249, 246)"
+                snapshot("mobile-zh-fhs-root")
+                save_pref("en", "system", "en")
             navigate("/_/profile", "Profile visibility")
             assert evaluate("document.querySelector('input[name=visible]').checked") is False
             snapshot("mobile-en-profile")
