@@ -121,6 +121,16 @@ pub(super) fn explicit_language() -> bool {
 pub(super) fn theme() -> &'static str {
     PREFERENCES.try_with(|p| p.theme.tag()).unwrap_or("system")
 }
+/// Only the actual standalone request scope may opt into the quieter visual
+/// treatment. Hosted LMM pages can share stylesheet bytes but never this flag.
+pub(super) fn surface_attribute() -> &'static str {
+    if capture_preferences().is_some() {
+        r#" data-surface="standalone""#
+    } else {
+        ""
+    }
+}
+
 pub(super) fn appearance_link(locale: Locale) -> String {
     if PREFERENCES.try_with(|_| ()).is_err() {
         return String::new();
@@ -323,6 +333,7 @@ pub(super) fn localized_document(
     };
     let scope = if standalone { " standalone" } else { "" };
     let theme = if standalone { theme() } else { "system" };
+    let surface = if standalone { surface_attribute() } else { "" };
     let appearance = if standalone {
         appearance_link(locale)
     } else {
@@ -333,7 +344,7 @@ pub(super) fn localized_document(
 <html lang="{lang}" data-theme="{theme}">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · SSMCP</title><link rel="stylesheet" href="{css}">{extra_css}</head>
-<body class="{layout}{scope}"><header class="masthead">{header}{appearance}
+<body class="{layout}{scope}"{surface}><header class="masthead">{header}{appearance}
 </header><main>{body}</main></body>
 </html>"#
     ))
@@ -376,6 +387,30 @@ mod tests {
         let preference = preferences(&headers);
         assert_eq!(preference.locale, Locale::Zh);
         assert_eq!(preference.theme, Theme::System);
+    }
+
+    #[test]
+    fn quieter_surface_is_only_present_on_actual_standalone_scope() {
+        let plain = localized_page(Locale::Zh, "Account", "<h1>Example</h1>").0;
+        assert!(!plain.contains(r#"data-surface="standalone""#));
+        let pref = Preferences {
+            locale: Locale::En,
+            choice: "en",
+            theme: Theme::Dark,
+        };
+        with_preferences(Some(pref), || {
+            let standalone = localized_page(Locale::En, "Account", "<h1>Example</h1>").0;
+            assert!(standalone.contains(r#"data-surface="standalone""#));
+            let hosted = localized_document(
+                Locale::En,
+                "Account",
+                Layout::HostedOAuth,
+                "<h1>Example</h1>",
+            )
+            .0;
+            assert!(!hosted.contains(r#"data-surface="standalone""#));
+        });
+        assert!(surface_attribute().is_empty());
     }
 
     #[test]

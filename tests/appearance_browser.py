@@ -7,6 +7,7 @@ import base64
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -14,18 +15,19 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlencode
 from urllib.request import urlopen
 
-from mount_browser import Meter, signed_cookie
+from mount_browser import Meter, signed_cookie, b64
+from device_login import request
 
 ALLOWED = {"/", "/appearance", "/account", "/account/settings", "/account/email",
            "/account/mounts", "/account/context", "/_/resource", "/_/profile", "/_/collaboration", "/_/shares",
-           "/oauth/device", "/site.css", "/account/mounts.css"}
+           "/oauth/device", "/oauth/consent", "/site.css", "/account/mounts.css"}
 ORIGIN = "https://appearance-fixture.invalid"
 
 
-def checks(binary, screenshots=None):
+def checks(binary, screenshots=None, compare_old=False):
     import websocket
     chromium = shutil.which("chromium")
     assert chromium, "Chromium is required"
@@ -131,6 +133,26 @@ def checks(binary, screenshots=None):
                 image = cdp("Page.captureScreenshot", {"format": "png"})["data"]
                 (screenshots / (name + ".png")).write_bytes(base64.b64decode(image))
 
+        def quiet_home(name, heading):
+            navigate("/", heading)
+            # Both links remain separate native navigations. The corrected UI
+            # uses a single borderless filled primary and a spaced secondary.
+            computed = evaluate("""(()=>{const group=document.querySelector('.hero-actions'), p=group.children[0], q=group.children[1], a=p.getBoundingClientRect(), b=q.getBoundingClientRect(), c=getComputedStyle(p), f=getComputedStyle(group); return {border:c.borderTopWidth,bg:c.backgroundColor, radius:c.borderTopLeftRadius,gap:f.columnGap,layout:f.display,separation:(a.right<=b.left?b.left-a.right:b.top-a.bottom), primary:p.getAttribute('href'), secondary:q.getAttribute('href'),surface:document.body.dataset.surface||''}})()""")
+            assert computed["primary"]=="/account/mounts" and computed["secondary"].startswith("/guide/"), computed
+            if not compare_old:
+                assert computed["surface"]=="standalone", computed
+                assert computed["border"]=="0px" and computed["bg"]!="rgba(0, 0, 0, 0)", computed
+                assert computed["layout"]=="flex" and float(computed["gap"].removesuffix("px"))>=16, computed
+                assert computed["separation"]>=12, computed
+                # Keyboard focus is conspicuous independently of the removal of
+                # default square button outlines.
+                cdp("Input.dispatchKeyEvent", {"type":"keyDown","key":"Tab","code":"Tab","windowsVirtualKeyCode":9})
+                cdp("Input.dispatchKeyEvent", {"type":"keyUp","key":"Tab","code":"Tab","windowsVirtualKeyCode":9})
+                assert evaluate("document.activeElement.matches(':focus-visible') && getComputedStyle(document.activeElement).outlineStyle !== 'none'")
+                evaluate("document.activeElement.blur();true")
+            print(name, computed)
+            snapshot(name)
+
         try:
             portfile = profile / "DevToolsActivePort"
             wait(lambda: portfile.exists())
@@ -143,8 +165,10 @@ def checks(binary, screenshots=None):
             cdp("Network.setExtraHTTPHeaders", {"headers": {"Accept-Language": "zh-CN,zh;q=0.9"}})
             cdp("Emulation.setDeviceMetricsOverride", {"width": 390,"height": 844,"deviceScaleFactor": 1,"mobile": True})
             cdp("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]})
+            quiet_home("mobile-zh-home-light", "把本机资源")
             navigate("/account", "欢迎回来")
             save_pref("en", "dark", "en")
+            quiet_home("mobile-en-home-dark", "Your devices.")
             navigate("/account/email", "Email sign-in")
             assert evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(25, 25, 23)"
             snapshot("mobile-en-dark")
@@ -169,8 +193,31 @@ def checks(binary, screenshots=None):
             navigate("/_/profile", "Profile visibility")
             assert evaluate("document.querySelector('input[name=visible]').checked") is False
             snapshot("mobile-en-profile")
+            # Read a genuine consent page from a disposable registered client.
+            # No approve/deny button is clicked; the synthetic flow expires.
+            status,_,body=request(site,"/oauth/register",document={
+                "client_name":"Quiet UI fixture","redirect_uris":["https://callback.example.invalid/oauth"],
+                "grant_types":["authorization_code"],"response_types":["code"],"token_endpoint_auth_method":"none"})
+            assert status==201
+            client=json.loads(body)["client_id"]
+            status,headers,_=request(site,"/oauth/authorize?"+urlencode({
+                "response_type":"code","client_id":client,"state":"fixture-state","scope":"mcp",
+                "redirect_uri":"https://callback.example.invalid/oauth","resource":ORIGIN+"/mcp",
+                "code_challenge_method":"S256","code_challenge":b64(hashlib.sha256(("v"*43).encode()).digest())
+            }),cookie=owner,html=True)
+            assert status==303
+            for item in headers.get_all("Set-Cookie",[]):
+                key,value=item.split(";",1)[0].split("=",1)
+                assert cdp("Network.setCookie", {"name":key,"value":value,"url":origin+"/","path":"/","secure":True,"httpOnly":True})["success"]
+            navigate("/oauth/consent","Authorize connection")
+            assert evaluate("!!document.querySelector('#ssmcp-oauth-consent input[name=flow]')")
+            assert evaluate("!!document.querySelector('#ssmcp-oauth-consent button[name=return_mode][value=manual]')")
+            if not compare_old:
+                assert evaluate("getComputedStyle(document.querySelector('#ssmcp-oauth-consent button')).borderTopWidth")=="0px"
+            snapshot("mobile-en-consent")
             cdp("Emulation.setDeviceMetricsOverride", {"width":1280,"height":800,"deviceScaleFactor":1,"mobile":False})
             cdp("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]})
+            quiet_home("desktop-en-home-light", "Your devices.")
             navigate("/account", "Browse mounts")
             assert evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(250, 249, 246)"
             snapshot("desktop-en-system")
@@ -190,5 +237,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     parser.add_argument("--screenshots",type=Path)
+    parser.add_argument("--compare-old",action="store_true",help="capture baseline without applying the new style assertions")
     args = parser.parse_args()
-    checks(args.binary.resolve(), args.screenshots)
+    checks(args.binary.resolve(), args.screenshots, args.compare_old)

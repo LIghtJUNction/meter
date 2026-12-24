@@ -45,6 +45,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         announcement = announcement,
         lang = locale.language(),
         theme = crate::site::theme(),
+        surface = crate::site::surface_attribute(),
         appearance = crate::site::appearance_link(locale),
         title = locale.pick("SSMCP", "SSMCP | Self-hosted MCP gateway"),
         description = locale.pick("通过一个 MCP 地址访问发布端挂载的本地服务、命令、技能和文件。", "Access authorized files, commands, skills and local MCP services from one endpoint."),

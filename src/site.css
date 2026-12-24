@@ -279,3 +279,182 @@ summary { cursor: pointer; }
 .appearance-form { display: grid; max-width: 25rem; gap: .6rem; }
 .appearance-form select { font: inherit; padding: .65rem; border: 1px solid var(--line); background: var(--page); color: var(--ink); border-radius: .5rem; }
 .appearance-form button { justify-self: start; margin-top: .9rem; }
+
+/* Standalone: editorial spacing, one calm action color and unobtrusive fields.
+   Hosted LMM pages share these stylesheet bytes but never opt into this scope. */
+body[data-surface="standalone"] {
+    --accent: #365b4c;
+    --accent-ink: #fffdf8;
+    --accent-hover: #28473a;
+    --field-quiet: #efede7;
+    --focus-quiet: #365b4c;
+}
+@media (prefers-color-scheme: dark) {
+    body[data-surface="standalone"] {
+        --accent: #bed5bf;
+        --accent-ink: #1d3428;
+        --accent-hover: #d3e3d5;
+        --field-quiet: #292923;
+        --focus-quiet: #bed5bf;
+    }
+}
+:root[data-theme="light"] body[data-surface="standalone"] {
+    --accent: #365b4c; --accent-ink: #fffdf8; --accent-hover: #28473a;
+    --field-quiet: #efede7; --focus-quiet: #365b4c;
+}
+:root[data-theme="dark"] body[data-surface="standalone"] {
+    --accent: #bed5bf; --accent-ink: #1d3428; --accent-hover: #d3e3d5;
+    --field-quiet: #292923; --focus-quiet: #bed5bf;
+}
+body[data-surface="standalone"] .masthead {
+    align-items: center;
+    gap: .45rem clamp(.9rem, 2.4vw, 1.6rem);
+}
+body[data-surface="standalone"] .masthead nav { margin-inline-start: auto; }
+body[data-surface="standalone"] .masthead > a[href="/appearance"] {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+}
+body[data-surface="standalone"] .eyebrow {
+    margin: 0 0 1.15rem;
+    color: var(--muted);
+    font: 500 .72rem/1.45 var(--mono);
+    letter-spacing: .095em;
+}
+body[data-surface="standalone"].home-page main {
+    max-width: 48rem;
+    padding-top: clamp(4.4rem, 12vw, 10rem);
+}
+body[data-surface="standalone"].home-page h1 {
+    font-size: clamp(2.2rem, 6.3vw, 4.25rem);
+    letter-spacing: -.045em;
+    line-height: 1.19;
+}
+body[data-surface="standalone"] .hero-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .9rem 1.8rem;
+    margin-block: 2.2rem 1.3rem;
+}
+body[data-surface="standalone"] .hero-actions .text-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    text-decoration: none;
+    color: var(--accent);
+    font-weight: 600;
+}
+body[data-surface="standalone"] .hero-actions .text-link:hover,
+body[data-surface="standalone"] .hero-actions .text-link:focus-visible { text-decoration: underline; }
+
+/* Keep labels, states and all form semantics; simplify visual chrome only. */
+body[data-surface="standalone"] main section {
+    border-top: 0;
+    padding-top: 0;
+    margin-top: clamp(2.8rem, 7vw, 4.7rem);
+}
+body[data-surface="standalone"] .signin section {
+    border-top: 0;
+    padding-top: 0;
+    margin-top: 2.6rem;
+}
+body[data-surface="standalone"] .account-footer { border-top: 0; }
+body[data-surface="standalone"] .toolbar {
+    border-bottom: 0;
+    padding-bottom: .6rem;
+}
+body[data-surface="standalone"] button,
+body[data-surface="standalone"] a.button {
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.75rem;
+    border: 0;
+    border-radius: 1.6rem;
+    padding: .6rem 1rem;
+    color: var(--ink);
+    background: transparent;
+    font: 600 .92rem/1.4 system-ui, sans-serif;
+    text-decoration: none;
+    cursor: pointer;
+}
+body[data-surface="standalone"] button:hover,
+body[data-surface="standalone"] a.button:hover { background: var(--hover); }
+body[data-surface="standalone"] :is(a.button.primary, button.primary, .signin-primary,
+    .appearance-form button, .access-form > button, button[value="approve"]),
+body[data-surface="standalone"] #ssmcp-oauth-consent > button:first-of-type {
+    color: var(--accent-ink);
+    background: var(--accent);
+    border: 0;
+}
+body[data-surface="standalone"] :is(a.button.primary, button.primary, .signin-primary,
+    .appearance-form button, .access-form > button, button[value="approve"]):hover,
+body[data-surface="standalone"] #ssmcp-oauth-consent > button:first-of-type:hover { background: var(--accent-hover); }
+body[data-surface="standalone"] .access-form > button:is([value="revoke"],[value="revoke_link"],[value="release"],[value="cancel"]) {
+    color: var(--ink);
+    background: transparent;
+    text-decoration: underline;
+}
+body[data-surface="standalone"] .access-form > button:is([value="revoke"],[value="revoke_link"],[value="release"],[value="cancel"]):hover { background: var(--hover); }
+body[data-surface="standalone"] .signin .signin-primary,
+body[data-surface="standalone"] .signin .signin-method {
+    justify-content: space-between;
+    border-radius: .9rem;
+    padding-inline: .95rem;
+}
+body[data-surface="standalone"] .signin .signin-method { border: 0; }
+body[data-surface="standalone"] button[disabled] {
+    opacity: .5;
+    cursor: not-allowed;
+}
+body[data-surface="standalone"] .account-footer > form button {
+    padding-inline: .15rem;
+    background: transparent;
+    text-decoration: underline;
+}
+body[data-surface="standalone"] #ssmcp-oauth-consent {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .8rem 1.25rem;
+    margin-block: 1.8rem 1rem;
+}
+body[data-surface="standalone"] #ssmcp-oauth-consent > p {
+    flex-basis: 100%;
+    margin: 0;
+}
+body[data-surface="standalone"] #ssmcp-oauth-consent > button { max-width: 100%; }
+body[data-surface="standalone"] :is(input:not([type=hidden],[type=checkbox],[type=radio]), textarea, select) {
+    box-sizing: border-box;
+    max-width: 100%;
+    min-width: 0;
+    min-height: 2.75rem;
+    border: 0;
+    border-radius: .65rem;
+    background: var(--field-quiet);
+    color: var(--ink);
+    padding: .65rem .85rem;
+    font: inherit;
+}
+body[data-surface="standalone"] .access-form { grid-template-columns: minmax(0, 1fr); }
+body[data-surface="standalone"] .access-form label { min-width: 0; }
+body[data-surface="standalone"] .access-form :is(input[type=checkbox],input[type=radio]) {
+    flex: none;
+    accent-color: var(--accent);
+}
+body[data-surface="standalone"] :focus-visible {
+    outline: 2px solid var(--focus-quiet);
+    outline-offset: 4px;
+}
+@media (max-width: 480px) {
+    body[data-surface="standalone"] .masthead nav {
+        flex-basis: auto;
+        margin-inline-start: auto;
+        column-gap: .8rem;
+    }
+    body[data-surface="standalone"] .masthead > a[href="/appearance"] { min-height: 2.3rem; }
+    body[data-surface="standalone"] .hero-actions { gap: .9rem 1.25rem; }
+}
