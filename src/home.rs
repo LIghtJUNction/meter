@@ -50,6 +50,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         account_link = account_link,
         announcement = announcement,
         hosting = hosting,
+        tool_calls = crate::tool_calls::display(&app, None),
         lang = locale.language(),
         theme = crate::site::theme(),
         surface = crate::site::surface_attribute(),
@@ -125,10 +126,14 @@ mod tests {
             "ssmcp@lmm.best",
             "It remains private until the account owner explicitly confirms",
             "Existing account visibility settings remain unchanged",
+            "When tool-call statistics are enabled",
+            "short-lived random event identifiers and timestamps",
+            "累计范围限统计启用期间",
+            "totals for deleted accounts remain included",
         ] {
             assert!(policy.contains(text), "missing {text}");
         }
-        assert_eq!(policy.matches("<p lang=\"en\">").count(), 7);
+        assert_eq!(policy.matches("<p lang=\"en\">").count(), 8);
         assert!(!policy.contains("<script"));
     }
 }

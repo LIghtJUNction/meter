@@ -19,6 +19,7 @@ mod portal;
 mod relay;
 mod site;
 mod skills;
+mod tool_calls;
 mod traffic;
 mod user_policy;
 mod username;
@@ -92,6 +93,8 @@ struct Config {
     #[serde(default)]
     existing_ledger: bool,
     #[serde(default)]
+    tool_call_statistics: bool,
+    #[serde(default)]
     banned_github_ids: BTreeSet<u64>,
     #[serde(default)]
     admin_github_ids: BTreeSet<u64>,
@@ -156,6 +159,7 @@ struct App {
     state_dir: File,
     _lease: File,
     traffic: Mutex<TrafficLedger>,
+    tool_calls: Option<Mutex<tool_calls::Ledger>>,
     directory: Mutex<accounts::Directory>,
     access: Mutex<access::State>,
 }
@@ -346,6 +350,20 @@ impl App {
         };
         let commerce = Commerce::open(settings.commerce.clone(), &settings.state_dir)?;
         let traffic = TrafficLedger::open_for_store(&state_dir, settings.existing_ledger)?;
+        // Statistics are standalone-only and separately enabled. Existing billing
+        // and installed receivers work unchanged when this flag is absent.
+        if settings.tool_call_statistics
+            && (publisher_frontend.is_some()
+                || !settings.oauth_issuer_path.is_empty()
+                || settings.lmm_wallet.is_some())
+        {
+            return Err("tool_call_statistics is supported only on standalone Meter".into());
+        }
+        let tool_calls = settings
+            .tool_call_statistics
+            .then(|| tool_calls::Ledger::open(&state_dir))
+            .transpose()?
+            .map(Mutex::new);
         Ok(Self {
             settings,
             policy,
@@ -366,6 +384,7 @@ impl App {
             state_dir,
             _lease: lease,
             traffic: Mutex::new(traffic),
+            tool_calls,
             directory: Mutex::new(directory),
             access: Mutex::new(access),
         })
@@ -594,6 +613,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             r#"<section><h2>Set account visibility</h2><p>New accounts are offered discoverability of their chosen connection name to other signed-in users. Until you confirm, it stays private; email, devices and files are not published. You may opt out.</p><p><a href="/account/profile">Set visibility</a></p></section>"#,
         ));
     }
+    html.push_str(&tool_calls::display(&app, Some(subject)));
     let account_footer = format!(
         r#"<footer class="account-footer"><form method="post" action="/account/logout"><button>{}</button></form></footer>"#,
         locale.pick("退出登录", "Sign out")
@@ -1156,6 +1176,22 @@ fn router(app: Arc<App>) -> Router {
         .layer(DefaultBodyLimit::max(commerce::pancake::MAX_WEBHOOK));
     let router = if site::standalone(&app) {
         router.route("/appearance", get(site::appearance))
+    } else {
+        router
+    };
+    let router = if app.tool_calls.is_some() {
+        router
+            .route(
+                "/internal/tool-calls",
+                post(tool_calls::accept).layer(DefaultBodyLimit::max(1024)),
+            )
+            .route(
+                "/internal/tool-calls/capability",
+                get(tool_calls::capability),
+            )
+            .route("/tool-calls", get(tool_calls::public))
+            .route("/account/tool-calls", get(tool_calls::own))
+            .route("/account/admin/tool-calls", get(tool_calls::admin))
     } else {
         router
     };
