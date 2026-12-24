@@ -338,7 +338,28 @@ async fn browse(
         View::Directory
     };
     let hide_special = query.special != Some(1);
-    let contents = load(&app.mounts_client, &endpoint, &token, &canonical, view).await;
+    let mut contents = load(&app.mounts_client, &endpoint, &token, &canonical, view).await;
+    // When the user unchecks "Hide special folders" at personal root `/`, also surface
+    // server-reserved `/_...` directories (excluding removed legacy `/_host`).
+    if !hide_special
+        && matches!(view, View::Directory)
+        && canonical == DEVICES
+        && let Ok(Contents::Listing(ref mut list)) = contents
+        && let Ok(Contents::Listing(root_list)) =
+            load(&app.mounts_client, &endpoint, &token, "/", View::Directory).await
+    {
+        for entry in root_list.entries {
+            if entry.name.starts_with('_')
+                && entry.name != "_host"
+                && !list
+                    .entries
+                    .iter()
+                    .any(|existing| existing.name == entry.name)
+            {
+                list.entries.push(entry);
+            }
+        }
+    }
     render_with_options(origin, page, &canonical, view, hide_special, contents)
 }
 
@@ -910,7 +931,15 @@ fn render_with_options(
                     r#"<table role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Name</th><th role="columnheader" scope="col">Type</th><th role="columnheader" scope="col">Modified</th><th role="columnheader" scope="col">Permissions</th><th role="columnheader" scope="col">Size</th></tr></thead><tbody role="rowgroup">"#,
                 ));
                 for entry in visible_entries {
-                    let target = child(path, &entry.name);
+                    if entry.name == "_host" {
+                        continue;
+                    }
+                    let is_root_special = path == DEVICES && entry.name.starts_with('_');
+                    let target = if is_root_special {
+                        format!("/{}", entry.name)
+                    } else {
+                        child(path, &entry.name)
+                    };
                     let device_label = (entry.kind == Kind::Directory)
                         .then(|| user_device_label(path, &entry.name))
                         .flatten();
@@ -929,10 +958,12 @@ fn render_with_options(
                     } else {
                         escape(display_name)
                     };
-                    let label = if path == DEVICES {
+                    let label = if is_root_special {
+                        l.pick("系统保留", "Reserved")
+                    } else if path == DEVICES {
                         l.pick("前缀根", "Prefix")
                     } else if device_label.is_some() {
-                        l.pick("设备", "Device")
+                        l.pick("前缀", "Prefix")
                     } else {
                         entry.label(l)
                     };
@@ -943,7 +974,9 @@ fn render_with_options(
                         .map_or_else(|| "—".to_owned(), human_size);
                     let empty_modified = modified == "—";
                     let empty_detail = entry.size.is_none();
-                    let icon = if path == DEVICES {
+                    let icon = if is_root_special {
+                        ICON_DRIVE
+                    } else if path == DEVICES {
                         ICON_HOST
                     } else if entry.kind == Kind::Directory {
                         ICON_DRIVE
