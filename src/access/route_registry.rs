@@ -67,7 +67,8 @@ fn device_segment(path: &str) -> &str {
 /// The challenge belongs to a previously authenticated publisher owner.
 /// In a future negotiated transport, the server must issue and consume this
 /// challenge once and bind its origin and owner to the validated credential.
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Challenge {
     nonce: String,
     origin: String,
@@ -82,7 +83,8 @@ struct Challenge {
 /// Source identity is an installation-local random mount key, not a native
 /// path or a hash of a potentially guessable native path. Publisher integration
 /// must rotate it on mount source replacement. No tunnel/session ID is used.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
     schema: u32,
     expected_revision: u64,
@@ -151,6 +153,231 @@ fn verify_manifest(
             .encode(digest::digest(&digest::SHA256, &receipt_bytes).as_ref()),
         manifest,
     })
+}
+
+// Trusted receiver snapshot for the synthetic negotiated exchange. The
+// connection identity is ephemeral and never becomes a durable route ID.
+// Production must construct this only from the current authenticated live
+// publisher lease, not from any client-supplied JSON fields.
+#[derive(Clone, PartialEq, Eq)]
+struct LeaseIdentity {
+    owner: String,
+    origin: String,
+    connection: String,
+    device: String,
+}
+struct LiveLease {
+    identity: LeaseIdentity,
+    declared_targets: BTreeSet<String>,
+    legacy_devices: BTreeSet<String>,
+}
+
+impl LiveLease {
+    fn accepts(&self, target: &str) -> bool {
+        valid_subject(&self.identity.owner)
+            && self.identity.origin.starts_with("https://")
+            && hex(&self.identity.connection, 32)
+            && explicit_device(&self.identity.device)
+            && self.declared_targets.len() <= LIMIT
+            && self.declared_targets.contains(target)
+            && self.legacy_devices.len() <= LIMIT
+            && !self.legacy_devices.contains(&self.identity.device)
+            && valid_resource(&Resource {
+                owner: self.identity.owner.clone(),
+                device: self.identity.device.clone(),
+                path: target.into(),
+            })
+    }
+}
+
+const CHALLENGE_TTL: u64 = 120;
+const MAX_TICKETS: usize = 256;
+const MAX_OWNER_TICKETS: usize = 8;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChallengeOffer {
+    challenge: Challenge,
+    expected_revision: u64,
+    device: String,
+    target: String,
+}
+
+/// Verified receipt for only that current negotiated live connection.
+struct RegisteredLease {
+    identity: LeaseIdentity,
+    route_id: String,
+    installation: String,
+    mount_key: String,
+}
+struct AwaitingProof {
+    challenge: Challenge,
+    lease: LeaseIdentity,
+    target: String,
+    issued: u64,
+    revision: u64,
+}
+
+struct AwaitingCommit {
+    verified: VerifiedManifest,
+    lease: LeaseIdentity,
+    target: String,
+    issued: u64,
+    expires: u64,
+}
+
+#[derive(Default)]
+struct RegistrationFlow {
+    challenges: BTreeMap<String, AwaitingProof>,
+    verified: BTreeMap<String, AwaitingCommit>,
+}
+
+impl RegistrationFlow {
+    fn reap(&mut self, now: u64) {
+        self.challenges
+            .retain(|_, p| p.issued <= now && now < p.challenge.expires);
+        self.verified
+            .retain(|_, p| p.issued <= now && now < p.expires);
+    }
+
+    fn issue(
+        &mut self,
+        registry: &Registry,
+        live: &LiveLease,
+        target: &str,
+        now: u64,
+    ) -> Result<Vec<u8>> {
+        self.reap(now);
+        if registry.failed || !live.accepts(target) {
+            return Err("publisher route lease unavailable".into());
+        }
+        let owner = &live.identity.owner;
+        let count = self
+            .challenges
+            .values()
+            .filter(|p| &p.lease.owner == owner)
+            .count()
+            + self
+                .verified
+                .values()
+                .filter(|p| &p.lease.owner == owner)
+                .count();
+        if count >= MAX_OWNER_TICKETS || self.challenges.len() + self.verified.len() >= MAX_TICKETS
+        {
+            return Err("publisher identity challenge capacity reached".into());
+        }
+        let nonce = random()?;
+        if self.challenges.contains_key(&nonce) || self.verified.contains_key(&nonce) {
+            return Err("publisher identity challenge collision".into());
+        }
+        let challenge = Challenge {
+            nonce: nonce.clone(),
+            owner: owner.clone(),
+            origin: live.identity.origin.clone(),
+            expires: now
+                .checked_add(CHALLENGE_TTL)
+                .ok_or("challenge clock invalid")?,
+            legacy_devices: live.legacy_devices.clone(),
+        };
+        let wire = serde_json::to_vec(&ChallengeOffer {
+            challenge: challenge.clone(),
+            expected_revision: registry.revision(),
+            device: live.identity.device.clone(),
+            target: target.into(),
+        })?;
+        self.challenges.insert(
+            nonce,
+            AwaitingProof {
+                challenge,
+                lease: live.identity.clone(),
+                target: target.into(),
+                issued: now,
+                revision: registry.revision(),
+            },
+        );
+        Ok(wire)
+    }
+
+    fn submit(
+        &mut self,
+        live: &LiveLease,
+        nonce: &str,
+        manifest: Manifest,
+        key: &[u8],
+        proof: &[u8],
+        now: u64,
+    ) -> Result<String> {
+        self.reap(now);
+        let ticket = self.challenges.get(nonce).ok_or("challenge unavailable")?;
+        // An unrelated connection cannot consume another connection's ticket.
+        if live.identity != ticket.lease {
+            return Err("publisher route lease changed".into());
+        }
+        // Consume every actual proof attempt, including invalid signatures.
+        let ticket = self
+            .challenges
+            .remove(nonce)
+            .ok_or("challenge unavailable")?;
+        if manifest.device != live.identity.device
+            || manifest.target != ticket.target
+            || manifest.expected_revision != ticket.revision
+            || !live.accepts(&ticket.target)
+        {
+            return Err("publisher route manifest changed".into());
+        }
+        let result = verify_manifest(&ticket.challenge, manifest, key, proof, now)?;
+        let receipt = result.receipt.clone();
+        if self.verified.contains_key(nonce) {
+            return Err("publisher identity proof collision".into());
+        }
+        self.verified.insert(
+            nonce.into(),
+            AwaitingCommit {
+                verified: result,
+                lease: ticket.lease,
+                target: ticket.target,
+                issued: ticket.issued,
+                expires: ticket.challenge.expires,
+            },
+        );
+        Ok(receipt)
+    }
+
+    fn commit(
+        &mut self,
+        registry: &mut Registry,
+        live: &LiveLease,
+        nonce: &str,
+        approval: Option<RegistrationConsent>,
+        now: u64,
+    ) -> Result<RegisteredLease> {
+        self.reap(now);
+        let ticket = self
+            .verified
+            .get(nonce)
+            .ok_or("verified challenge unavailable")?;
+        if live.identity != ticket.lease {
+            return Err("publisher route lease changed".into());
+        }
+        // Only an explicit commit consumes a verified proof. Recheck the live
+        // lease and current authoritative target catalog before durable CAS.
+        let ticket = self
+            .verified
+            .remove(nonce)
+            .ok_or("verified challenge unavailable")?;
+        if !live.accepts(&ticket.target) {
+            return Err("publisher route lease unavailable".into());
+        }
+        let installation = ticket.verified.installation.clone();
+        let mount_key = ticket.verified.manifest.mount_key.clone();
+        let route_id = registry.register(ticket.verified, approval)?;
+        Ok(RegisteredLease {
+            identity: ticket.lease,
+            route_id,
+            installation,
+            mount_key,
+        })
+    }
 }
 
 /// Future constructor belongs to the existing human-confirmation flow.
@@ -452,6 +679,32 @@ impl Registry {
         route.retired = true;
         self.commit(next, approval.revision)
     }
+    /// Test-only negotiated alias resolution. A current trusted publisher
+    /// lease AND its receipt from the successful proof/commit are required.
+    /// Caller still must recheck canonical resource access before dispatch.
+    fn resolve_owner_live(
+        &self,
+        owner: &str,
+        alias: &str,
+        live: &LiveLease,
+        registered: &RegisteredLease,
+    ) -> Option<Resource> {
+        if owner != live.identity.owner || live.identity != registered.identity {
+            return None;
+        }
+        let id = self.state.aliases.get(owner)?.get(alias)?;
+        let route = self.state.routes.get(id)?;
+        if id != &registered.route_id
+            || route.installation != registered.installation
+            || route.mount_key != registered.mount_key
+            || route.device != live.identity.device
+            || !live.accepts(&route.target)
+        {
+            return None;
+        }
+        self.resolve_owner(owner, alias, &live.legacy_devices)
+    }
+
     fn resolve_owner(
         &self,
         owner: &str,
@@ -534,6 +787,373 @@ mod tests {
             manifest_receipt: v.receipt.clone(),
         }
     }
+    #[test]
+    fn local_socket_pair_publisher_exchange_uses_explicit_wire_manifest() {
+        use std::{os::unix::net::UnixStream, time::Duration};
+        #[derive(Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WireProof {
+            nonce: String,
+            manifest: Manifest,
+            public_key: Vec<u8>,
+            proof: Vec<u8>,
+        }
+        fn send(s: &mut UnixStream, bytes: &[u8]) {
+            assert!(bytes.len() <= 16 * 1024);
+            s.write_all(&(bytes.len() as u32).to_be_bytes()).unwrap();
+            s.write_all(bytes).unwrap();
+        }
+        fn recv(s: &mut UnixStream) -> Vec<u8> {
+            let mut frame = [0; 4];
+            s.read_exact(&mut frame).unwrap();
+            let length = u32::from_be_bytes(frame) as usize;
+            assert!(length <= 16 * 1024);
+            let mut data = vec![0; length];
+            s.read_exact(&mut data).unwrap();
+            data
+        }
+        let path = std::env::temp_dir().join(format!("meter-route-wire-{}", random().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = File::open(&path).unwrap();
+        let mut reg = Registry::open(&dir, true).unwrap();
+        let live = LiveLease {
+            identity: LeaseIdentity {
+                owner: "42".into(),
+                origin: "https://fixture.invalid".into(),
+                connection: random().unwrap(),
+                device: "fixture".into(),
+            },
+            declared_targets: BTreeSet::from(["/docs".into()]),
+            legacy_devices: BTreeSet::from(["private-legacy-name".into()]),
+        };
+        let (mut receiver, mut publisher) = UnixStream::pair().unwrap();
+        for stream in [&receiver, &publisher] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        }
+        let publisher = std::thread::spawn(move || {
+            let bytes = recv(&mut publisher);
+            assert!(!String::from_utf8_lossy(&bytes).contains("private-legacy-name"));
+            let offer: ChallengeOffer = serde_json::from_slice(&bytes).unwrap();
+            // Publisher signs only its independently expected device + declared target.
+            assert_eq!(offer.device, "fixture");
+            assert_eq!(offer.target, "/docs");
+            assert_eq!(offer.challenge.origin, "https://fixture.invalid");
+            assert_eq!(offer.challenge.owner, "42");
+            let installation = key();
+            let manifest = Manifest {
+                schema: 1,
+                expected_revision: offer.expected_revision,
+                route_id: None,
+                mount_key: random().unwrap(),
+                device: offer.device,
+                target: offer.target,
+            };
+            let proof = installation.sign(&signed_payload(&offer.challenge, &manifest).unwrap());
+            let wire = WireProof {
+                nonce: offer.challenge.nonce,
+                manifest,
+                public_key: installation.public_key().as_ref().to_vec(),
+                proof: proof.as_ref().to_vec(),
+            };
+            send(&mut publisher, &serde_json::to_vec(&wire).unwrap());
+        });
+        let mut flow = RegistrationFlow::default();
+        send(&mut receiver, &flow.issue(&reg, &live, "/docs", 1).unwrap());
+        let proof: WireProof = serde_json::from_slice(&recv(&mut receiver)).unwrap();
+        let receipt = flow
+            .submit(
+                &live,
+                &proof.nonce,
+                proof.manifest,
+                &proof.public_key,
+                &proof.proof,
+                2,
+            )
+            .unwrap();
+        assert_eq!(reg.revision(), 0);
+        let registered = flow
+            .commit(
+                &mut reg,
+                &live,
+                &proof.nonce,
+                Some(RegistrationConsent {
+                    owner: "42".into(),
+                    manifest_receipt: receipt,
+                }),
+                3,
+            )
+            .unwrap();
+        assert!(hex(&registered.route_id, 32));
+        assert_eq!(reg.revision(), 1);
+        publisher.join().unwrap();
+        drop(reg);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn negotiated_exchange_requires_one_shot_live_proof_and_owner_commit() {
+        let path = std::env::temp_dir().join(format!("meter-route-flow-{}", random().unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let dir = File::open(&path).unwrap();
+        let mut reg = Registry::open(&dir, true).unwrap();
+        let install = key();
+        let source = random().unwrap();
+        let other = key();
+        let mut flow = RegistrationFlow::default();
+        let live = |device: &str| LiveLease {
+            identity: LeaseIdentity {
+                owner: "42".into(),
+                origin: "https://fixture.invalid".into(),
+                connection: random().unwrap(),
+                device: device.into(),
+            },
+            declared_targets: BTreeSet::from(["/docs".into()]),
+            legacy_devices: BTreeSet::new(),
+        };
+        let first = live("phone");
+        let rogue = live("phone");
+        // Publisher observes only wire challenge, then signs declared target.
+        let offer = |flow: &mut RegistrationFlow, reg: &Registry, current: &LiveLease, now| {
+            serde_json::from_slice::<ChallengeOffer>(
+                &flow.issue(reg, current, "/docs", now).unwrap(),
+            )
+            .unwrap()
+        };
+        let packet = |offer: &ChallengeOffer, source: &str, id: Option<String>| {
+            let manifest = Manifest {
+                schema: 1,
+                expected_revision: offer.expected_revision,
+                route_id: id,
+                mount_key: source.into(),
+                device: offer.device.clone(),
+                target: offer.target.clone(),
+            };
+            serde_json::from_slice::<Manifest>(&serde_json::to_vec(&manifest).unwrap()).unwrap()
+        };
+        let sign = |offer: &ChallengeOffer, m: &Manifest, k: &Ed25519KeyPair| {
+            k.sign(&signed_payload(&offer.challenge, m).unwrap())
+        };
+        let allow = |receipt: String| RegistrationConsent {
+            owner: "42".into(),
+            manifest_receipt: receipt,
+        };
+        let challenge = offer(&mut flow, &reg, &first, 1);
+        let nonce = &challenge.challenge.nonce;
+        let m = packet(&challenge, &source, None);
+        let sig = sign(&challenge, &m, &install);
+        assert!(
+            flow.submit(
+                &rogue,
+                nonce,
+                m.clone(),
+                install.public_key().as_ref(),
+                sig.as_ref(),
+                2
+            )
+            .is_err()
+        );
+        let receipt = flow
+            .submit(
+                &first,
+                nonce,
+                m.clone(),
+                install.public_key().as_ref(),
+                sig.as_ref(),
+                2,
+            )
+            .unwrap();
+        assert!(
+            flow.submit(
+                &first,
+                nonce,
+                m,
+                install.public_key().as_ref(),
+                sig.as_ref(),
+                2
+            )
+            .is_err()
+        );
+        assert!(
+            flow.commit(&mut reg, &rogue, nonce, Some(allow(receipt.clone())), 3)
+                .is_err()
+        );
+        assert!(flow.commit(&mut reg, &first, nonce, None, 3).is_err());
+        assert!(
+            flow.commit(&mut reg, &first, nonce, Some(allow(receipt)), 3)
+                .is_err()
+        );
+        assert_eq!(reg.revision(), 0);
+        // Invalid proof consumes its own ticket; a valid retry needs a fresh challenge.
+        let invalid = offer(&mut flow, &reg, &first, 3);
+        let n = &invalid.challenge.nonce;
+        let attempted = packet(&invalid, &source, None);
+        let valid = sign(&invalid, &attempted, &install);
+        assert!(
+            flow.submit(
+                &first,
+                n,
+                attempted.clone(),
+                install.public_key().as_ref(),
+                &[],
+                3
+            )
+            .is_err()
+        );
+        assert!(
+            flow.submit(
+                &first,
+                n,
+                attempted,
+                install.public_key().as_ref(),
+                valid.as_ref(),
+                3
+            )
+            .is_err()
+        );
+        // A real owner approval for verified packet, before expiry.
+        let challenge = offer(&mut flow, &reg, &first, 4);
+        let nonce = &challenge.challenge.nonce;
+        let m = packet(&challenge, &source, None);
+        let sig = sign(&challenge, &m, &install);
+        let receipt = flow
+            .submit(
+                &first,
+                nonce,
+                m,
+                install.public_key().as_ref(),
+                sig.as_ref(),
+                5,
+            )
+            .unwrap();
+        let registered = flow
+            .commit(&mut reg, &first, nonce, Some(allow(receipt)), 6)
+            .unwrap();
+        let id = registered.route_id.clone();
+        let before = reg.revision();
+        reg.bind(AliasConsent {
+            owner: "42".into(),
+            alias: "~/docs".into(),
+            route: id.clone(),
+            revision: before,
+            legacy_devices: BTreeSet::new(),
+        })
+        .unwrap();
+        assert!(
+            reg.resolve_owner_live("42", "~/docs", &first, &registered)
+                .is_some()
+        );
+        assert!(
+            reg.resolve_owner_live("43", "~/docs", &first, &registered)
+                .is_none()
+        );
+        assert!(
+            reg.resolve_owner_live("42", "~/docs", &rogue, &registered)
+                .is_none()
+        );
+        // New proof under a fresh authenticated connection can retain route ID,
+        // but cannot substitute a different installation or a changed source.
+        let renamed = live("renamed");
+        for (key, mount) in [(&other, source.clone()), (&install, random().unwrap())] {
+            let challenge = offer(&mut flow, &reg, &renamed, 7);
+            let nonce = &challenge.challenge.nonce;
+            let m = packet(&challenge, &mount, Some(id.clone()));
+            let sig = sign(&challenge, &m, key);
+            flow.submit(
+                &renamed,
+                nonce,
+                m,
+                key.public_key().as_ref(),
+                sig.as_ref(),
+                8,
+            )
+            .unwrap();
+            assert!(flow.commit(&mut reg, &renamed, nonce, None, 9).is_err());
+        }
+        let challenge = offer(&mut flow, &reg, &renamed, 10);
+        let nonce = &challenge.challenge.nonce;
+        let m = packet(&challenge, &source, Some(id.clone()));
+        let sig = sign(&challenge, &m, &install);
+        flow.submit(
+            &renamed,
+            nonce,
+            m.clone(),
+            install.public_key().as_ref(),
+            sig.as_ref(),
+            11,
+        )
+        .unwrap();
+        // Expiry is checked at commit, not just at signature verification.
+        assert!(flow.commit(&mut reg, &renamed, nonce, None, 130).is_err());
+        let challenge = offer(&mut flow, &reg, &renamed, 131);
+        let nonce = &challenge.challenge.nonce;
+        let m = packet(&challenge, &source, Some(id.clone()));
+        let sig = sign(&challenge, &m, &install);
+        flow.submit(
+            &renamed,
+            nonce,
+            m.clone(),
+            install.public_key().as_ref(),
+            sig.as_ref(),
+            132,
+        )
+        .unwrap();
+        let mut unavailable = live("renamed");
+        unavailable.identity = renamed.identity.clone();
+        unavailable.declared_targets.clear();
+        assert!(
+            flow.commit(&mut reg, &unavailable, nonce, None, 133)
+                .is_err()
+        );
+        let challenge = offer(&mut flow, &reg, &renamed, 134);
+        let nonce = &challenge.challenge.nonce;
+        let m = packet(&challenge, &source, Some(id.clone()));
+        let sig = sign(&challenge, &m, &install);
+        flow.submit(
+            &renamed,
+            nonce,
+            m,
+            install.public_key().as_ref(),
+            sig.as_ref(),
+            135,
+        )
+        .unwrap();
+        let new_lease = flow.commit(&mut reg, &renamed, nonce, None, 136).unwrap();
+        assert_eq!(new_lease.route_id, id);
+        assert!(
+            reg.resolve_owner_live("42", "~/docs", &first, &registered)
+                .is_none()
+        );
+        assert_eq!(
+            reg.resolve_owner_live("42", "~/docs", &renamed, &new_lease)
+                .unwrap()
+                .device,
+            "renamed"
+        );
+        reg.retire(RouteRetirementConsent {
+            owner: "42".into(),
+            route: id,
+            revision: reg.revision(),
+        })
+        .unwrap();
+        assert!(
+            reg.resolve_owner_live("42", "~/docs", &renamed, &new_lease)
+                .is_none()
+        );
+        // Expiry and per-owner bounds hold independently of network activity.
+        for _ in 0..MAX_OWNER_TICKETS {
+            let _ = offer(&mut flow, &reg, &first, 140);
+        }
+        assert!(flow.issue(&reg, &first, "/docs", 140).is_err());
+        assert!(flow.issue(&reg, &first, "/docs", 260).is_ok());
+        drop(reg);
+        fs::remove_dir_all(path).unwrap();
+    }
+
     #[test]
     fn proof_rejects_legacy_device_name_and_wrong_owner_origin_or_challenge() {
         let publisher = key();

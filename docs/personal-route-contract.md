@@ -26,8 +26,17 @@ publisher identity protocol and keep the legacy publisher API intact.
   relay origin, and verifies a signature over the versioned mount manifest.
   The trusted current route catalog must be checked under the corresponding
   connection/registration lease, including single-use nonce consumption and
-  expiry revalidation at commit. The fixture models the catalog constraint;
-  it does not implement the network challenge lifecycle yet.
+  expiry revalidation at commit. The test-only negotiated flow now implements
+  a bounded, single-use challenge and a separate verified-commit ticket:
+  at most 256 outstanding tickets and eight per authenticated owner, 120s
+  validity across both stages, one proof attempt per challenge. A mismatched
+  lease cannot consume another connection's ticket. The same lease and
+  declared target catalog must still be current at commit. A failed proof or
+  consumed commit needs another fresh challenge. The socket-pair test uses
+  an actual isolated bounded JSON exchange and Ed25519 signature between
+  receiver and synthetic publisher processes/threads, not an external HTTP
+  endpoint. Production connection identity, publisher persistence and owner
+  review still need integration.
 - A new registration requires an independent explicit owner human confirmation
   bound to the exact verified manifest and registry revision. The server then
   allocates an opaque route ID and persists the owner, installation key
@@ -49,7 +58,10 @@ publisher identity protocol and keep the legacy publisher API intact.
   with the same display name must not revive an old alias.
 - The future reader obtains a canonical resource only after the registry
   verifies this exact owner binding and the current live lease matches the
-  registered installation, mount key and route ID; it must then invoke the
+  registered installation, mount key and route ID. The test-only resolver now
+  also requires the exact receipt issued to that validated current lease.
+  The existing relay must establish that the passed lease is actually live,
+  not simply accept a client-supplied lease snapshot; it must then invoke the
   existing resource ACL, publisher constraints, lock checks and per-operation
   permissions.
   Registry identity is never an authorization grant. An alias must not bypass
