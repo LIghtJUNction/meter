@@ -39,10 +39,17 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             locale.pick("登录", "Sign in")
         )
     };
+    let hosting = hosting_note(
+        locale,
+        crate::site::standalone(&app),
+        &app.settings.public_url,
+        app.commerce.is_some() && app.policy.billing.local_quota(),
+    );
     Html(format!(
         include_str!("home.html"),
         account_link = account_link,
         announcement = announcement,
+        hosting = hosting,
         lang = locale.language(),
         theme = crate::site::theme(),
         surface = crate::site::surface_attribute(),
@@ -59,4 +66,65 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         quickstart = locale.pick("快速入门", "Quickstart"),
     ))
     .into_response()
+}
+
+// This offer and the static legal documents belong to this hosted instance,
+// not a generic standalone installation or a hosted account frontend.
+fn hosting_note(locale: Locale, standalone: bool, origin: &str, paid_traffic: bool) -> String {
+    if standalone && origin == "https://ssmcp.lmm.best" && paid_traffic {
+        format!(
+            r#"<section aria-labelledby="hosting-title"><h2 id="hosting-title">{}</h2><p>{}</p><p><a href="/account/traffic">{}</a> · <a href="/legal/privacy">{}</a> · <a href="/legal/terms">{}</a></p></section>"#,
+            locale.pick("免费自建，按需托管", "Free self-hosting, optional managed hosting"),
+            locale.pick("SSMCP 原生核心使用 MIT 许可证，软件免费自建，服务器与网络费用由你承担。本托管中继提供免费流量额度，额外流量按页面说明自愿购买。你可以选择自建，或信任运营者，通过付费托管支持项目。", "Self-host the native MIT-licensed SSMCP core without a software license fee; your own infrastructure and network costs still apply. This hosted relay includes a free traffic allowance, with optional purchases of additional traffic as shown on the account page. Self-host, or choose to trust the operator and support the project through paid hosting."),
+            locale.pick("用量与购买", "Usage and purchases"),
+            locale.pick("隐私政策", "Privacy"),
+            locale.pick("服务条款", "Terms"),
+        )
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosted_business_note_is_bilingual_and_instance_scoped() {
+        for locale in [Locale::Zh, Locale::En] {
+            let html = hosting_note(locale, true, "https://ssmcp.lmm.best", true);
+            for link in ["/account/traffic", "/legal/privacy", "/legal/terms"] {
+                assert!(html.contains(link));
+            }
+            assert!(html.contains("MIT"));
+            assert!(hosting_note(locale, false, "https://ssmcp.lmm.best", true).is_empty());
+            assert!(hosting_note(locale, true, "https://other.example", true).is_empty());
+            assert!(hosting_note(locale, true, "https://ssmcp.lmm.best", false).is_empty());
+        }
+        assert!(
+            hosting_note(Locale::Zh, true, "https://ssmcp.lmm.best", true).contains("免费流量额度")
+        );
+        assert!(
+            hosting_note(Locale::En, true, "https://ssmcp.lmm.best", true)
+                .contains("free traffic allowance")
+        );
+    }
+
+    #[test]
+    fn policy_source_keeps_scope_licenses_and_controls_distinct() {
+        let policy = include_str!("../deploy/legal/privacy.html");
+        for text in [
+            "persistent call history",
+            "Explicit storage and temporary files",
+            "uploaded and downloaded bytes",
+            "https://github.com/LIghtJUNction/ssmcp/blob/main/LICENSE",
+            "https://github.com/LIghtJUNction/meter/blob/main/LICENSE",
+            "/account/traffic",
+            "ssmcp@lmm.best",
+        ] {
+            assert!(policy.contains(text), "missing {text}");
+        }
+        assert_eq!(policy.matches("<p lang=\"en\">").count(), 6);
+        assert!(!policy.contains("<script"));
+    }
 }

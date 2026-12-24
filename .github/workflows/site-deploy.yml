@@ -46,6 +46,7 @@ jobs:
           cargo test --locked --all-targets
           cargo build --locked
           python3 tests/email_login.py target/debug/meter
+          python3 tests/privacy_home.py target/debug/meter
           python3 tests/relay_policy.py target/debug/meter
           python3 tests/cloud_context.py target/debug/meter
           python3 tests/profile_visibility.py target/debug/meter
