@@ -1,6 +1,6 @@
 //! Small private order ledger. Inventory reservation and payment transitions share one writer lock.
 use super::pancake::WebhookEvent;
-use super::{CHECKOUT_SECONDS, CommerceConfig, Error, GB, month, parse_amount, valid_subject};
+use super::{CHECKOUT_SECONDS, CommerceConfig, Error, GB, GIB, month, parse_amount, valid_subject};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -195,11 +195,8 @@ impl OrderStore {
                     if id != &order.id
                         || !valid_subject(&order.subject)
                         || order.quantity_gb == 0
-                        || order.bytes
-                            != order
-                                .quantity_gb
-                                .checked_mul(GB)
-                                .ok_or("commerce ledger has invalid byte count")?
+                        || (order.quantity_gb.checked_mul(GIB) != Some(order.bytes)
+                            && order.quantity_gb.checked_mul(GB) != Some(order.bytes))
                         || order.base_minor == 0
                         || order.currency_decimals > 3
                         || month(order.created_at, order.utc_offset_minutes)
@@ -334,6 +331,7 @@ impl OrderStore {
         if !valid_subject(subject)
             || nonce.len() != 32
             || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            || quantity < config.min_gb_per_order
             || quantity == 0
             || quantity > config.max_gb_per_order
         {
@@ -382,7 +380,7 @@ impl OrderStore {
             period,
             utc_offset_minutes: config.utc_offset_minutes,
             quantity_gb: quantity,
-            bytes: quantity.checked_mul(GB).ok_or(Error::Invalid)?,
+            bytes: quantity.checked_mul(GIB).ok_or(Error::Invalid)?,
             base_minor,
             currency: config.currency.clone(),
             currency_decimals: config.currency_decimals,

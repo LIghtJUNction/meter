@@ -699,11 +699,11 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             .find(|order| order.period == period && order.state == OrderState::Reserved)
         {
             if timestamp < pending.checkout_deadline {
-                html.push_str(&crate::ui_format!(locale, "<h2>待付款订单</h2><p>你已预留 {} GB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>", "<h2>Orders awaiting payment</h2><p>You reserved {} GB. <a href=\"/account/traffic/orders/{}\">View order</a></p>",
+                html.push_str(&crate::ui_format!(locale, "<h2>待付款订单</h2><p>你已预留 {} GiB。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>", "<h2>Orders awaiting payment</h2><p>You reserved {} GiB. <a href=\"/account/traffic/orders/{}\">View order</a></p>",
                     pending.quantity_gb, pending.id
                 ));
             } else {
-                html.push_str(&crate::ui_format!(locale, "<h2>待核对订单</h2><p>这笔 {} GB 订单已超过付款窗口，付款结果仍待核对。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>", "<h2>Order awaiting reconciliation</h2><p>This {} GB order is past its payment window. The payment result still needs verification. <a href=\"/account/traffic/orders/{}\">View order</a></p>",
+                html.push_str(&crate::ui_format!(locale, "<h2>待核对订单</h2><p>这笔 {} GiB 订单已超过付款窗口，付款结果仍待核对。<a href=\"/account/traffic/orders/{}\">查看订单</a></p>", "<h2>Order awaiting reconciliation</h2><p>This {} GiB order is past its payment window. The payment result still needs verification. <a href=\"/account/traffic/orders/{}\">View order</a></p>",
                     pending.quantity_gb, pending.id
                 ));
             }
@@ -720,7 +720,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             );
             let currency = &billing.config.currency;
             let expiry = commerce::expiry_label(end, offset).unwrap_or_else(|_| period.clone());
-            html.push_str(&crate::ui_format!(locale, "<h2>购买流量</h2><p>每 GB {price} {currency}（税前），到期时间 {expiry}。</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>我确认流量在本月末到期。</label><button>创建订单</button></form>", "<h2>Purchase traffic</h2><p>{price} {currency} per GB before tax; expires {expiry}.</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>I confirm traffic expires at the end of this month.</label><button>Create order</button></form>"));
+            html.push_str(&crate::ui_format!(locale, "<h2>购买流量</h2><p>每 GiB {price} {currency}（税前，{min} GiB 起购），到期时间 {expiry}。</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GiB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>我确认流量在本月末到期。</label><button>创建订单</button></form>", "<h2>Purchase traffic</h2><p>{price} {currency} per GiB before tax (minimum {min} GiB); expires {expiry}.</p><form method=post action=/account/traffic/orders><input type=hidden name=nonce value={nonce}><input type=hidden name=period value={period}><label>GiB <input name=quantity type=number value={min} min={min} max={max} required></label><label><input type=checkbox name=confirmed value=yes required>I confirm traffic expires at the end of this month.</label><button>Create order</button></form>"));
         }
         html.push_str(locale.pick("<h2>订单记录</h2><ul>", "<h2>Order history</h2><ul>"));
         for order in orders {
@@ -905,8 +905,8 @@ fn order_page(order: &Order, detail: &str) -> Response {
     let base = commerce::amount(order.base_minor, order.currency_decimals);
     let mut html = crate::ui_format!(
         l,
-        "<h1>订单</h1><p>{} GB，{} {}（税前），{}</p>",
-        "<h1>Order</h1><p>{} GB，{} {} (before tax)，{}</p>",
+        "<h1>订单</h1><p>{} GiB，{} {}（税前），{}</p>",
+        "<h1>Order</h1><p>{} GiB，{} {} (before tax)，{}</p>",
         order.quantity_gb,
         base,
         order.currency,

@@ -11,6 +11,7 @@ use std::{
 use store::{Order, OrderStore};
 
 pub const GB: u64 = 1_000_000_000;
+pub const GIB: u64 = 1_073_741_824;
 pub(crate) const CHECKOUT_SECONDS: u64 = 900;
 
 #[derive(Clone, Deserialize)]
@@ -30,6 +31,7 @@ pub struct CommerceConfig {
     pub currency_decimals: u8,
     pub price_per_gb_minor: Option<u64>,
     pub monthly_sellable_gb: u64,
+    pub min_gb_per_order: u64,
     pub max_gb_per_order: u64,
     pub utc_offset_minutes: i32,
 }
@@ -48,8 +50,9 @@ impl Default for CommerceConfig {
             webhook_public_key_file: None,
             currency: "CNY".into(),
             currency_decimals: 2,
-            price_per_gb_minor: Some(100),
+            price_per_gb_minor: Some(200),
             monthly_sellable_gb: 0,
+            min_gb_per_order: 10,
             max_gb_per_order: 100,
             utc_offset_minutes: 480,
         }
@@ -73,8 +76,9 @@ impl CommerceConfig {
             || !self.currency.bytes().all(|b| b.is_ascii_uppercase())
             || self.currency_decimals > 3
             || self.price_per_gb_minor.unwrap_or(0) == 0
-            || self.max_gb_per_order == 0
-            || self.monthly_sellable_gb.checked_mul(GB).is_none()
+            || self.min_gb_per_order == 0
+            || self.min_gb_per_order > self.max_gb_per_order
+            || self.monthly_sellable_gb.checked_mul(GIB).is_none()
             || self
                 .max_gb_per_order
                 .checked_mul(self.price_per_gb_minor.unwrap_or(0))
@@ -133,7 +137,7 @@ impl CommerceConfig {
         if decimals != self.currency_decimals {
             return None;
         }
-        let minimum = min.div_ceil(unit).max(1);
+        let minimum = min.div_ceil(unit).max(self.min_gb_per_order).max(1);
         let maximum = self.max_gb_per_order.min(available).min(max / unit);
         (minimum <= maximum).then_some((minimum, maximum))
     }

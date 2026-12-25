@@ -26,7 +26,9 @@ impl Drop for Fixture {
 fn config() -> CommerceConfig {
     CommerceConfig {
         enabled: true,
+        price_per_gb_minor: Some(100),
         monthly_sellable_gb: 3,
+        min_gb_per_order: 1,
         max_gb_per_order: 3,
         store_id: "STO_test".into(),
         ..CommerceConfig::default()
@@ -316,6 +318,7 @@ fn provider_price_bounds_reject_before_inventory_reservation() {
     let mut store = fixture.store();
     let mut c = config();
     c.monthly_sellable_gb = 2000;
+    c.min_gb_per_order = 1;
     c.max_gb_per_order = 2000;
     assert!(matches!(
         store.reserve(&c, "123", &nonce(1), 1001, 100),
