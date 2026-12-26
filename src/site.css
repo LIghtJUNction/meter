@@ -690,3 +690,26 @@ body[data-surface="standalone"] .notification-preferences button {
     min-height: 2.75rem;
     padding-inline: 1rem;
 }
+
+/* Tool call statistics counter */
+.tool-calls-count {
+    margin: .65rem 0 .45rem;
+    line-height: 1.05;
+}
+.tool-calls-count strong {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: clamp(2.75rem, 8vw, 4.5rem);
+    font-weight: 700;
+    letter-spacing: -.04em;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent, var(--ink));
+}
+.tool-calls-note {
+    margin-top: .55rem;
+}
+.tool-calls-since {
+    margin-top: .35rem;
+    color: var(--muted);
+    font: 400 .875rem/1.5 var(--mono);
+}

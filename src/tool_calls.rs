@@ -504,7 +504,9 @@ pub(super) fn display(app: &App, subject: Option<&str>) -> String {
             "统计暂不可用，请稍后刷新。",
             "Statistics temporarily unavailable. Refresh later.",
         );
-        return format!("<section><h2>{title}</h2><p>{notice}</p></section>");
+        return format!(
+            r#"<section class="tool-calls"><h2>{title}</h2><p class="tool-calls-note">{notice}</p></section>"#
+        );
     };
     let count = subject.map_or(ledger.total(), |s| ledger.count(s));
     let explanation = l.pick(
@@ -515,7 +517,7 @@ pub(super) fn display(app: &App, subject: Option<&str>) -> String {
         .unwrap_or_else(|_| ledger.since().to_string());
     let since_label = l.pick("首次启用时间", "First enabled");
     format!(
-        "<section><h2>{title}</h2><p><strong>{count}</strong></p><p>{explanation}</p><p>{since_label}: {first_enabled}</p></section>"
+        r#"<section class="tool-calls"><h2>{title}</h2><p class="tool-calls-count"><strong>{count}</strong></p><p class="tool-calls-note">{explanation}</p><p class="tool-calls-since">{since_label}: {first_enabled}</p></section>"#
     )
 }
 
