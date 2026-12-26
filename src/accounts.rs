@@ -114,6 +114,10 @@ impl Account {
             .then_some(handle)
     }
 
+    pub(super) fn uses_default_name(&self) -> bool {
+        self.handle.is_none() || self.previous_fields.contains_key("generated_handle")
+    }
+
     pub(super) fn name(&self) -> String {
         self.handle.clone().unwrap_or_else(|| {
             if self.subject.starts_with("oidc-") {

@@ -158,6 +158,57 @@ async fn mutate(
     .map_err(|_| Problem::Storage)?
 }
 
+pub(super) fn default_name_reminder(
+    app: &App,
+    subject: Option<&str>,
+    include_link: bool,
+) -> String {
+    let Some(subject) = subject else {
+        return String::new();
+    };
+    if !app.settings.mobile_username_policy.enabled()
+        || app.hosted_admin()
+        || subject.starts_with("oidc-")
+    {
+        return String::new();
+    }
+    let Ok(directory) = app.directory.lock() else {
+        return String::new();
+    };
+    let account = directory.account(subject);
+    if !account.uses_default_name() {
+        return String::new();
+    }
+    let l = crate::site::Locale::current();
+    let name = escape(&account.name());
+    let reminder = if account.uses_default_name()
+        && app.settings.mobile_username_policy.enabled()
+        && !app.hosted_admin()
+        && !subject.starts_with("oidc-")
+    {
+        crate::ui_format!(
+            l,
+            r#"<p class="rename-notice" role="status">当前仍在使用默认用户名 <code>{name}</code>，建议立即在下方修改为你自己的用户名。</p>"#,
+            r#"<p class="rename-notice" role="status">You are still using the default username <code>{name}</code>. Consider choosing your own username below.</p>"#
+        )
+    } else {
+        String::new()
+    };
+    if include_link {
+        crate::ui_format!(
+            l,
+            r#"<p class="rename-notice" role="status">当前仍在使用默认用户名 <code>{name}</code>，建议前往 <a href="/account/settings">个人设置</a> 修改为自定义用户名。</p>"#,
+            r#"<p class="rename-notice" role="status">You are still using the default username <code>{name}</code>. Consider choosing a custom username in <a href="/account/settings">Profile settings</a>.</p>"#
+        )
+    } else {
+        crate::ui_format!(
+            l,
+            r#"<p class="rename-notice" role="status">当前仍在使用默认用户名 <code>{name}</code>，建议立即在下方修改为你自己的用户名。</p>"#,
+            r#"<p class="rename-notice" role="status">You are still using the default username <code>{name}</code>. Consider choosing your own username below.</p>"#
+        )
+    }
+}
+
 async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let l = crate::site::Locale::current();
     let Some(subject) = app.subject(&headers) else {
@@ -192,7 +243,7 @@ async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     );
     page(
         l.pick("个人设置", "Profile settings"),
-        &crate::ui_format!(l, r#"<h1>个人设置</h1><h2>用户名</h2><p>当前连接名 <code>{name}</code></p>{form}{browsing}"#, r#"<h1>Profile settings</h1><h2>Username</h2><p>Current connection name <code>{name}</code></p>{form}{browsing}"#),
+        &crate::ui_format!(l, r#"<h1>个人设置</h1>{reminder}<h2>用户名</h2><p>当前连接名 <code>{name}</code></p>{form}{browsing}"#, r#"<h1>Profile settings</h1>{reminder}<h2>Username</h2><p>Current connection name <code>{name}</code></p>{form}{browsing}"#),
     )
     .into_response()
 }

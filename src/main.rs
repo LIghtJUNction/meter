@@ -634,7 +634,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         String::new()
     };
     let mut html = format!(
-        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{inbox_nav}{passkey_nav}{email_nav}{admin}</nav><p>{instructions}</p>{announcement}"#,
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{inbox_nav}{passkey_nav}{email_nav}{admin}</nav>{rename_notice}<p>{instructions}</p>{announcement}"#,
         navigation=locale.pick("账户导航","Account navigation"), mounts=locale.pick("我的资源","My Resources"),
         settings=locale.pick("个人设置","Profile settings"), context=locale.pick("云端上下文","Cloud context"),
         instructions=locale.pick("发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。","Run <code>ssmcp login</code> with the connection name and host on the publishing device. Authorize the mount in your MCP client."),

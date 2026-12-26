@@ -100,6 +100,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         intro = locale.pick("用 SSMCP 发布本地 MCP 服务、命令行工具、技能和文件。在 MCP 客户端连接 <code>/mcp</code>，也可以在网页上浏览挂载目录。", "Publish selected files, commands, skills and local MCP services. Connect your MCP client at <code>/mcp</code> or browse the authorized mounts."),
         browse = locale.pick("我的资源", "My Resources"),
         quickstart = locale.pick("快速入门", "Quickstart"),
+        rename_notice = manage::default_name_reminder(&app, subject.as_deref(), true),
         install_section = install_section,
         rescue_section = rescue_section,
     ))
