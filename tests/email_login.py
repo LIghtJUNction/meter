@@ -80,7 +80,7 @@ def main(binary):
             assert status == 200 and "登录或注册 SSMCP" in html and 'data-theme="light"' in html
 
             status, headers, _ = site.request("/account/mounts")
-            assert status == 303 and headers["Location"] == "/account/email"
+            assert status == 303 and headers["Location"] == "/account"
             status, _, html = site.request("/account/email")
             assert status == 200 and "邮箱登录" in html and "用 GitHub 登录" in html
             assert html.count('name=email') == 1 and 'action="/account/email/request"' in html
@@ -118,7 +118,7 @@ def main(binary):
             assert site.request("/account/email/request", method="POST", body=data, origin=site.origin)[0] == 401
             fabricated = signed_cookie(keys["MOUNT_TEST_SESSION"], "email-web1", "123~" + "a" * 32)
             status, headers, _ = site.request("/account/mounts", fabricated)
-            assert status == 303 and headers["Location"] == "/account/email"
+            assert status == 303 and headers["Location"] == "/account"
         finally:
             site.close()
         print("email routes, native sign-in chooser, same-origin, unknown mailbox, primary-only bind, and unbound session: PASS")
@@ -339,7 +339,7 @@ def http_scenario(test_exe, endpoint, delivery, mode):
                     "code_challenge": challenge, "code_challenge_method": "S256",
                     "scope": "mcp", "resource": site.origin + "/mcp", "state": "fixture-state",
                 }))
-                assert status == 303 and headers["Location"] == "/account/email", (status, body)
+                assert status == 303 and headers["Location"] == "/account", (status, body)
                 consent = "/oauth/consent"
             else:
                 status, _, body = web("/oauth/device/code", {
@@ -353,7 +353,7 @@ def http_scenario(test_exe, endpoint, delivery, mode):
                 status, headers, body = web(consent + "?" + urlencode({"user_code": code}))
                 assert status == 303 and headers["Location"] == consent, (status, body)
                 status, headers, body = web(consent)
-                assert status == 303 and headers["Location"] == "/account/email", (status, body)
+                assert status == 303 and headers["Location"] == "/account", (status, body)
             (status, headers, body), consumed = assert_mail_flow("login")
             assert status == 303 and headers["Location"] == consent, (status, headers, body)
             assert "Secure" in headers["Set-Cookie"] and "HttpOnly" in headers["Set-Cookie"]
@@ -387,7 +387,7 @@ def http_scenario(test_exe, endpoint, delivery, mode):
             status, _, body = web("/account/email/remove", {}, github)
             assert status == 200 and "已移除邮箱绑定" in body
             status, headers, _ = web("/account/mounts", cookie=saved_email)
-            assert status == 303 and headers["Location"] == "/account/email"
+            assert status == 303 and headers["Location"] == "/account"
         finally:
             site.close()
 

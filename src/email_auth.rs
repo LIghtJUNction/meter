@@ -338,8 +338,18 @@ impl Service {
             .send()
             .await;
         let sent = match response {
-            Ok(reply) => accepted(reply).await,
-            Err(_) => false,
+            Ok(reply) => {
+                let status = reply.status();
+                let ok = accepted(reply).await;
+                if !ok {
+                    eprintln!("email_auth delivery not accepted: status={status}");
+                }
+                ok
+            }
+            Err(err) => {
+                eprintln!("email_auth delivery request failed: {err}");
+                false
+            }
         };
         if let Ok(mut gate) = self.gate.lock()
             && gate
@@ -478,7 +488,7 @@ fn source_ip(peer: IpAddr, trusted_proxy: Option<IpAddr>, headers: &HeaderMap) -
 
 pub(super) fn login_path(app: &App) -> &str {
     if app.email.is_some() {
-        ACCOUNT
+        "/account"
     } else {
         app.github.login_path()
     }
@@ -571,6 +581,10 @@ fn forms(app: &App, binding: bool, step: EmailStep, email: &str, notice: &str) -
             notice,
             "If the email is eligible, a code will be sent. Check your inbox.",
         ),
+        "如果邮箱符合条件（已绑定到现有账户），验证码将会发出，请检查收件箱或垃圾邮件。未绑定邮箱的新用户不会收到验证码，请先用 GitHub 登录后在账户页绑定邮箱。" => locale.pick(
+            notice,
+            "If the email is eligible (already linked to an existing account), a code will be sent. Check your inbox or spam folder. Unlinked emails will not receive a code; sign in with GitHub first to link an email.",
+        ),
         "无法核验验证码。请检查邮箱与验证码，或重新获取。" => locale.pick(
             notice,
             "The code could not be verified. Check your email and code or request a new one.",
@@ -654,16 +668,12 @@ async fn request(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let generic = || {
-        forms(
-            &app,
-            binding,
-            EmailStep::Verify,
-            &form.email,
-            site::Locale::current().pick(
-                "如果邮箱符合条件，验证码将会发出。请检查收件箱。",
-                "If the email is eligible, a code will be sent. Check your inbox.",
-            ),
-        )
+        let notice = if binding {
+            "如果邮箱符合条件，验证码将会发出。请检查收件箱。"
+        } else {
+            "如果邮箱符合条件（已绑定到现有账户），验证码将会发出，请检查收件箱或垃圾邮件。未绑定邮箱的新用户不会收到验证码，请先用 GitHub 登录后在账户页绑定邮箱。"
+        };
+        forms(&app, binding, EmailStep::Verify, &form.email, notice)
     };
     let Some(email) = normalize(&form.email) else {
         return generic();
