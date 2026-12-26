@@ -253,6 +253,8 @@ impl Pending {
 #[serde(deny_unknown_fields)]
 pub(super) struct TerminalConsentClients {
     #[serde(default)]
+    pub(super) allow_authenticated_owner: bool,
+    #[serde(default)]
     publisher_client_hashes: std::collections::BTreeSet<String>,
     #[serde(default)]
     consumer_client_hashes: std::collections::BTreeSet<String>,

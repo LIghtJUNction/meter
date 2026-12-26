@@ -9,14 +9,7 @@ pub(crate) struct Pair {
     publish_resource: String,
 }
 
-fn grant_for<'a>(
-    app: &App,
-    all: &'a BTreeMap<String, Grant>,
-    raw: &str,
-    role: Scope,
-    resource: &str,
-    now: u64,
-) -> Option<&'a Grant> {
+fn verify_bearer_subject(app: &App, raw: &str, role: Scope, resource: &str) -> Option<String> {
     let origin = &app.settings.public_url;
     if Scope::for_resource(origin, resource) != Some(role)
         || (role == Scope::Mcp && resource != format!("{origin}/mcp"))
@@ -44,6 +37,19 @@ fn grant_for<'a>(
     {
         return None;
     }
+    Some(subject.to_owned())
+}
+
+fn grant_for<'a>(
+    app: &App,
+    all: &'a BTreeMap<String, Grant>,
+    raw: &str,
+    role: Scope,
+    resource: &str,
+    now: u64,
+) -> Option<&'a Grant> {
+    let subject = verify_bearer_subject(app, raw, role, resource)?;
+    let origin = &app.settings.public_url;
     let access_hash = hash(raw);
     let issuer = format!("{origin}{}", app.settings.oauth_issuer_path);
     let clients = &app.settings.owner_terminal_consent;
@@ -85,34 +91,58 @@ pub(crate) async fn owner_terminal_consent_gate(
     let Ok(Json(input)) = input else {
         return StatusCode::BAD_REQUEST;
     };
-    let Ok(all) = app.protocol.refresh.lock() else {
-        return StatusCode::SERVICE_UNAVAILABLE;
-    };
-    let now = crate::commerce::now();
     let origin = &app.settings.public_url;
-    let pair = grant_for(
-        &app,
-        &all,
-        &input.publisher_bearer,
-        Scope::Publish,
-        &input.publish_resource,
-        now,
-    )
-    .zip(grant_for(
-        &app,
-        &all,
-        consumer,
-        Scope::Mcp,
-        &format!("{origin}/mcp"),
-        now,
-    ));
-    let Some((publisher, consumer)) = pair else {
-        return StatusCode::FORBIDDEN;
+    let subject = if app
+        .settings
+        .owner_terminal_consent
+        .allow_authenticated_owner
+    {
+        let Some(pub_subject) = verify_bearer_subject(
+            &app,
+            &input.publisher_bearer,
+            Scope::Publish,
+            &input.publish_resource,
+        ) else {
+            return StatusCode::FORBIDDEN;
+        };
+        let Some(con_subject) =
+            verify_bearer_subject(&app, consumer, Scope::Mcp, &format!("{origin}/mcp"))
+        else {
+            return StatusCode::FORBIDDEN;
+        };
+        if pub_subject != con_subject {
+            return StatusCode::FORBIDDEN;
+        }
+        pub_subject
+    } else {
+        let Ok(all) = app.protocol.refresh.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        let now = crate::commerce::now();
+        let pair = grant_for(
+            &app,
+            &all,
+            &input.publisher_bearer,
+            Scope::Publish,
+            &input.publish_resource,
+            now,
+        )
+        .zip(grant_for(
+            &app,
+            &all,
+            consumer,
+            Scope::Mcp,
+            &format!("{origin}/mcp"),
+            now,
+        ));
+        let Some((publisher, consumer)) = pair else {
+            return StatusCode::FORBIDDEN;
+        };
+        if publisher.subject != consumer.subject || publisher.session_id == consumer.session_id {
+            return StatusCode::FORBIDDEN;
+        }
+        publisher.subject.clone()
     };
-    if publisher.subject != consumer.subject || publisher.session_id == consumer.session_id {
-        return StatusCode::FORBIDDEN;
-    }
-    let subject = publisher.subject.clone();
     let name = input
         .publish_resource
         .rsplit('/')
@@ -156,29 +186,39 @@ pub(crate) async fn owner_terminal_publication_gate(
     let Ok(Json(input)) = input else {
         return StatusCode::BAD_REQUEST;
     };
-    let Ok(all) = app.protocol.refresh.lock() else {
-        return StatusCode::SERVICE_UNAVAILABLE;
+    let (subject, resource) = if app
+        .settings
+        .owner_terminal_consent
+        .allow_authenticated_owner
+    {
+        let Some(subject) =
+            verify_bearer_subject(&app, bearer, Scope::Publish, &input.publish_resource)
+        else {
+            return StatusCode::FORBIDDEN;
+        };
+        (subject, input.publish_resource.clone())
+    } else {
+        let Ok(all) = app.protocol.refresh.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        let Some(grant) = grant_for(
+            &app,
+            &all,
+            bearer,
+            Scope::Publish,
+            &input.publish_resource,
+            crate::commerce::now(),
+        ) else {
+            return StatusCode::FORBIDDEN;
+        };
+        (grant.subject.clone(), grant.resource.clone())
     };
-    let Some(grant) = grant_for(
-        &app,
-        &all,
-        bearer,
-        Scope::Publish,
-        &input.publish_resource,
-        crate::commerce::now(),
-    ) else {
-        return StatusCode::FORBIDDEN;
-    };
-    let name = grant
-        .resource
-        .rsplit('/')
-        .next()
-        .expect("verified resource");
-    if !app.allowed(&grant.subject)
+    let name = resource.rsplit('/').next().expect("verified resource");
+    if !app.allowed(&subject)
         || !app
             .directory
             .lock()
-            .is_ok_and(|directory| directory.matches_name(&grant.subject, name))
+            .is_ok_and(|directory| directory.matches_name(&subject, name))
     {
         return StatusCode::FORBIDDEN;
     }
