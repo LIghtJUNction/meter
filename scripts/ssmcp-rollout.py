@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """Verify the same official SSMCP release on each leg of a rolling update."""
+import contextlib
 import importlib.util
+import io
 import os
 from pathlib import Path
 import re
+import ssl
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("updater", Path(__file__).with_name("meter-ssmcp-update.py"))
@@ -14,6 +21,52 @@ require = updater.require
 
 # These identities only check the response. The remote helper owns the URLs it uses.
 RESOURCES = {"ssmcp": "https://ssmcp.lmm.best/mcp", "lmm_api": "https://api.lmm.best/mcp"}
+
+
+class RolloutHTTP(updater.HTTP):
+    """Attach optional GH_TOKEN/GITHUB_TOKEN only for the GitHub API metadata request."""
+
+    def read(self, url, limit, destination=None, github=True):
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+        if url != updater.API or not token or destination is not None:
+            return super().read(url, limit, destination=destination, github=github)
+        require(re.fullmatch(r"[!-~]+", token) is not None, "invalid GitHub API token format")
+        parsed = urllib.parse.urlsplit(url)
+        hosts = {"api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"} if github else {parsed.hostname}
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile="/etc/ssl/certs/ca-certificates.crt")
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=context),
+            updater.RestrictedRedirect(hosts),
+        )
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "meter-ssmcp-update/1",
+            "Accept": "application/vnd.github+json",
+            "Accept-Encoding": "identity",
+            "Authorization": f"Bearer {token}",
+        })
+        started = time.monotonic()
+        sink = io.BytesIO()
+        try:
+            with contextlib.closing(sink), opener.open(request, timeout=20) as response:
+                require(response.status == 200, "download did not return HTTP 200")
+                length = response.headers.get("Content-Length")
+                if length is not None:
+                    require(length.isdigit() and int(length) <= limit, "download exceeds size limit")
+                total = 0
+                for chunk in iter(lambda: response.read(65536), b""):
+                    total += len(chunk)
+                    require(total <= limit and time.monotonic() - started < 180,
+                            "download exceeds size or duration limit")
+                    sink.write(chunk)
+                if length is not None:
+                    require(total == int(length), "incomplete download")
+                return sink.getvalue()
+        except urllib.error.HTTPError as error:
+            raise updater.UpdateError("HTTPS request failed with status " + str(error.code)) from error
+        except (OSError, urllib.error.URLError) as error:
+            raise updater.UpdateError("HTTPS transport failed") from error
 
 
 def resolve(http, rollout_id="", expected_tag="", expected_digest=None):
@@ -53,7 +106,7 @@ def summary(line):
 
 def main():
     require(len(sys.argv) == 2 and sys.argv[1] in ("pin", "before", "after"), "invalid rollout step")
-    http = updater.HTTP()
+    http = RolloutHTTP()
     if sys.argv[1] == "pin":
         release = resolve(http, os.environ.get("ROLLOUT_ID", ""), os.environ.get("EXPECTED_TAG", ""))
         for key, value in release.items():

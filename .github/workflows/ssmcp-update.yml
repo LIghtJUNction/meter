@@ -56,6 +56,7 @@ jobs:
       - name: Pin the verified release for both sites
         id: pin
         env:
+          GH_TOKEN: ${{ github.token }}
           ROLLOUT_ID: ${{ inputs.rollout_id }}
           EXPECTED_TAG: ${{ inputs.expected_tag }}
         run: python3 -I scripts/ssmcp-rollout.py pin >> "$GITHUB_OUTPUT"
@@ -77,6 +78,7 @@ jobs:
           persist-credentials: false
       - name: Update and verify this receiver and publisher
         env:
+          GH_TOKEN: ${{ github.token }}
           SSMCP_MANIFEST_SHA256: ${{ needs.release.outputs.manifest_sha256 }}
           DEPLOY_SSH_TARGET: ${{ vars.DEPLOY_SSH_TARGET }}
           DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
