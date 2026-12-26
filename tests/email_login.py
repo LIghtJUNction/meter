@@ -73,11 +73,11 @@ def main(binary):
                 status, _, html = site.request(route, authenticated)
                 assert status == 200 and text in html and 'lang="en"' in html and 'data-theme="dark"' in html, route
                 if route.startswith("/_/resource"):
-                    assert "Access permissions" in html and "Read, write and execute" in html and "Program SHA-256" in html
+                    assert "Octal mode" in html and "Password lock" in html
             status, _, html = site.request("/_/profile", fake)
             assert status == 200 and "用户可见性" in html and 'data-theme="system"' in html
             status, _, html = site.request("/account", "ssmcp_appearance=zh.light")
-            assert status == 200 and "欢迎回来" in html and 'data-theme="light"' in html
+            assert status == 200 and "登录或注册 SSMCP" in html and 'data-theme="light"' in html
 
             status, headers, _ = site.request("/account/mounts")
             assert status == 303 and headers["Location"] == "/account/email"
@@ -90,7 +90,7 @@ def main(binary):
             assert status == 200 and html.count('name=email') == 1 and html.count('name=code') == 1
             assert 'action="/account/email/confirm"' in html and 'href="/account/email"' in html
             status, _, html = site.request("/account")
-            assert status == 200 and "欢迎回来" in html and "设备码审批" in html and "手机 App 审批" in html
+            assert status == 200 and "登录或注册 SSMCP" in html and "输入设备码审批" in html and "为其他设备授权" in html
             assert 'href="/oauth/device"' in html and 'href="/account/email"' in html
 
             data = urlencode({"email": "unbound@example.invalid", "purpose": "login"})
