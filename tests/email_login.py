@@ -53,7 +53,7 @@ def main(binary):
             assert site.request("/appearance?language=unexpected&theme=dark")[0] == 400
             assert site.request("/appearance?language=en&theme=unexpected")[0] == 400
             for route, text in (("/", "Your devices."),
-                                ("/account", "Welcome back"),
+                                ("/account", "Sign in to SSMCP"),
                                 ("/account/email", "Email sign-in"),
                                 ("/account/email?verify=1", "Verification code"),
                                 ("/appearance", "Appearance and language")):
