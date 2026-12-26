@@ -714,137 +714,113 @@ body[data-surface="standalone"] .notification-preferences button {
     font: 400 .875rem/1.5 var(--mono);
 }
 
-/* Prominent one-click install & rescue command cards on home page */
-.install-card {
-    margin: 2.25rem 0 1.75rem;
-    padding: 1.35rem 1.45rem;
-    border: 1.5px solid var(--ink);
-    border-radius: 12px;
-    background: var(--code);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.06);
-}
-.install-card-head,
-.cmd-card-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: .75rem 1rem;
-}
-.install-badge {
-    margin: 0 0 .25rem;
-    font: 650 .72rem/1.2 var(--mono);
-    letter-spacing: .08em;
-    color: var(--muted);
-    text-transform: uppercase;
-}
-.install-card h2,
-.rescue-card h2 {
-    margin: 0;
-    font-size: 1.15rem;
-    line-height: 1.35;
-}
-.install-desc {
-    margin: .75rem 0 1rem;
-    color: var(--text);
-    font-size: .92rem;
-    line-height: 1.65;
-}
-.install-tabs {
-    display: inline-flex;
-    gap: .25rem;
-    padding: .2rem;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: var(--page);
-}
-.install-tab {
-    border: 0;
-    background: transparent;
-    color: var(--muted);
-    font: 600 .8rem/1.2 var(--mono);
-    padding: .42rem .75rem;
-    border-radius: 6px;
-    cursor: pointer;
-}
-.install-tab:hover { color: var(--ink); }
-.install-tab.active {
-    background: var(--ink);
-    color: var(--page);
-}
-.install-cmd-row {
-    display: flex;
-    align-items: stretch;
-    gap: .55rem;
-}
-.install-cmd-row .cmd-box {
-    flex: 1 1 auto;
-    margin: 0;
-}
-.cmd-box {
-    margin: .75rem 0 0;
-    padding: .85rem 1rem;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: var(--page);
-    overflow-x: auto;
-    font: 500 .86rem/1.55 var(--mono);
-    user-select: all;
-}
-.cmd-box code {
-    background: transparent;
-    padding: 0;
-    font-family: var(--mono);
-    white-space: pre;
-}
-.copy-btn {
-    flex: 0 0 auto;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: .35rem;
-    min-height: 2.5rem;
-    padding: .5rem 1.05rem;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: var(--page);
-    color: var(--ink);
-    font: 600 .84rem/1.2 system-ui, sans-serif;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: transform .08s ease, background-color .15s ease, color .15s ease, border-color .15s ease;
-}
-.copy-btn:hover { background: var(--hover); border-color: var(--ink); }
-.copy-btn:active { transform: translateY(1px); }
-.copy-btn.primary {
-    background: var(--ink);
-    color: var(--page);
-    border-color: var(--ink);
-}
-.copy-btn.primary:hover { opacity: .9; }
-.copy-btn.copied {
-    background: #1b6b3a;
-    color: #fff;
-    border-color: #1b6b3a;
-}
-.install-meta {
-    margin: .65rem 0 0;
-    color: var(--muted);
-    font-size: .8rem;
-    line-height: 1.5;
-}
-.rescue-card {
-    margin: 1.5rem 0 2rem;
-    padding: 1.1rem 1.35rem;
+/* Editorial terminal command bar & one-click copy */
+.cmd-bar {
+    margin: 1.15rem 0 0;
     border: 1px solid var(--line);
     border-radius: 10px;
+    background: var(--code);
+    overflow: hidden;
 }
-.rescue-card p {
-    margin: .6rem 0 .2rem;
-    color: var(--text);
-    font-size: .92rem;
+.cmd-bar-install {
+    margin: 1.75rem 0 0;
+    border-color: color-mix(in srgb, var(--accent, var(--ink)) 26%, var(--line));
+    background: color-mix(in srgb, var(--accent, var(--ink)) 4%, var(--code));
 }
-@media (max-width: 600px) {
-    .install-cmd-row { flex-direction: column; }
-    .copy-btn { width: 100%; }
+.cmd-bar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .5rem;
+    padding: .45rem .65rem .45rem .85rem;
+    border-bottom: 1px solid var(--line);
+}
+.cmd-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: .25rem;
+}
+body[data-surface="standalone"] button.cmd-tab {
+    min-height: 1.85rem;
+    padding: .2rem .65rem;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font: 500 .8rem/1.2 var(--mono);
+    letter-spacing: .01em;
+}
+body[data-surface="standalone"] button.cmd-tab:hover {
+    color: var(--ink);
+    background: var(--hover);
+}
+body[data-surface="standalone"] button.cmd-tab.active {
+    color: var(--ink);
+    background: color-mix(in srgb, var(--accent, var(--ink)) 16%, transparent);
+    font-weight: 600;
+}
+body[data-surface="standalone"] button.cmd-copy {
+    flex: 0 0 auto;
+    min-height: 1.85rem;
+    padding: .2rem .72rem;
+    border: 1px solid color-mix(in srgb, var(--accent, var(--ink)) 32%, var(--line));
+    border-radius: 6px;
+    background: transparent;
+    color: var(--accent, var(--ink));
+    font: 600 .78rem/1.2 system-ui, sans-serif;
+    white-space: nowrap;
+}
+body[data-surface="standalone"] button.cmd-copy:hover {
+    background: color-mix(in srgb, var(--accent, var(--ink)) 14%, transparent);
+}
+body[data-surface="standalone"] button.cmd-copy.copied {
+    background: var(--accent, var(--ink));
+    color: var(--accent-ink, var(--page));
+    border-color: var(--accent, var(--ink));
+}
+.cmd-bar-body {
+    display: flex;
+    align-items: center;
+    gap: .65rem;
+    padding: .85rem .95rem;
+}
+.cmd-bar-body[hidden] {
+    display: none;
+}
+.cmd-prompt {
+    flex: 0 0 auto;
+    color: var(--accent, var(--muted));
+    font: 600 .86rem/1.5 var(--mono);
+    user-select: none;
+}
+.cmd-bar-body pre {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    overflow-x: auto;
+    scrollbar-width: thin;
+}
+.cmd-bar-body pre code {
+    display: block;
+    padding: 0;
+    background: transparent;
+    color: var(--ink);
+    font: 450 .84rem/1.55 var(--mono);
+    white-space: pre;
+    user-select: all;
+}
+.cmd-note {
+    margin: 0;
+    padding: .5rem .95rem .65rem;
+    border-top: 1px solid color-mix(in srgb, var(--line) 65%, transparent);
+    color: var(--muted);
+    font-size: .78rem;
+    line-height: 1.5;
+}
+/* Prevent duplicate legacy nginx-injected install block on home page */
+body.home-page main > section[aria-labelledby="install-title"] {
+    display: none;
 }

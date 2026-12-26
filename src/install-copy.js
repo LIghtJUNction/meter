@@ -12,6 +12,10 @@
       const active = panel.getAttribute("data-install-panel") === os;
       panel.hidden = !active;
     });
+    const copyBtn = document.querySelector("[data-install-copy]");
+    if (copyBtn) {
+      copyBtn.setAttribute("data-copy-target", os === "windows" ? "install-cmd-windows" : "install-cmd-unix");
+    }
   }
 
   tabs.forEach((btn) => {
@@ -26,7 +30,7 @@
 
   document.querySelectorAll("[data-copy-target]").forEach((btn) => {
     const defaultLabel = btn.textContent;
-    const copiedLabel = btn.getAttribute("data-copied-label") || "Copied";
+    const copiedLabel = btn.getAttribute("data-copied-label") || "Copied ✓";
     let timer = null;
 
     btn.addEventListener("click", async () => {
