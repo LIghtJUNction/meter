@@ -66,7 +66,7 @@ def main(binary):
             for route, text in (("/account", "My Resources"),
                                 ("/account/settings", "Profile settings"),
                                 ("/account/context", "Cloud context"),
-                                ("/_/resource?device=fixture&path=%2Ftest.txt", "Resource access"),
+                                ("/_/resource?device=fixture&path=%2Ftest.txt", "Share &amp; access"),
                                 ("/_/profile", "Profile visibility"),
                                 ("/_/collaboration", "Collaboration"),
                                 ("/_/shares", "My shares")):
