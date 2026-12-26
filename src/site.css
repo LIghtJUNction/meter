@@ -824,3 +824,7 @@ body[data-surface="standalone"] button.cmd-copy.copied {
 body.home-page main > section[aria-labelledby="install-title"] {
     display: none;
 }
+
+.tool-calls-count { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem 1.15rem; }
+.tool-calls-mine { color: var(--muted); font: 450 .88rem/1.4 system-ui, sans-serif; }
+.tool-calls-mine span { font-family: var(--mono); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink); }

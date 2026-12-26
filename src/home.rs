@@ -39,7 +39,8 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             directory.announcement(),
         )
     };
-    let account_link = if app.subject(&headers).is_some() {
+    let subject = app.subject(&headers);
+    let account_link = if subject.is_some() {
         format!(
             r#"<a href="/account">{}</a>"#,
             locale.pick("账户", "Account")
@@ -84,7 +85,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         account_link = account_link,
         announcement = announcement,
         hosting = hosting,
-        tool_calls = crate::tool_calls::display(&app, None),
+        tool_calls = crate::tool_calls::display_home(&app, subject.as_deref()),
         lang = locale.language(),
         theme = crate::site::theme(),
         surface = crate::site::surface_attribute(),

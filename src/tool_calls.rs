@@ -521,6 +521,38 @@ pub(super) fn display(app: &App, subject: Option<&str>) -> String {
     )
 }
 
+pub(super) fn display_home(app: &App, subject: Option<&str>) -> String {
+    let Some(ledger) = &app.tool_calls else {
+        return String::new();
+    };
+    let l = crate::site::Locale::current();
+    let title = l.pick("全站工具调用", "Server tool calls");
+    let Ok(ledger) = try_read(ledger) else {
+        let notice = l.pick(
+            "统计暂不可用，请稍后刷新。",
+            "Statistics temporarily unavailable. Refresh later.",
+        );
+        return format!(
+            r#"<section class="tool-calls"><h2>{title}</h2><p class="tool-calls-note">{notice}</p></section>"#
+        );
+    };
+    let total = ledger.total();
+    let mine_html = subject
+        .map(|s| {
+            let mine = ledger.count(s);
+            let label = l.pick("我的调用", "Yours");
+            format!(r#" <span class="tool-calls-mine">{label} <span>{mine}</span></span>"#)
+        })
+        .unwrap_or_default();
+    let explanation = l.pick("累计统计启用期间已接受的工具调用，不代表执行成功。", "Cumulative accepted tool calls during periods when statistics were enabled; not a success count.");
+    let first_enabled = crate::commerce::expiry_label(ledger.since(), 0)
+        .unwrap_or_else(|_| ledger.since().to_string());
+    let since_label = l.pick("首次启用时间", "First enabled");
+    format!(
+        r#"<section class="tool-calls"><h2>{title}</h2><p class="tool-calls-count"><strong>{total}</strong>{mine_html}</p><p class="tool-calls-note">{explanation}</p><p class="tool-calls-since">{since_label}: {first_enabled}</p></section>"#
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
