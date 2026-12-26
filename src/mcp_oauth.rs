@@ -68,6 +68,9 @@ impl Scope {
         if path == "/mcp" || path.starts_with("/mcp/") {
             return Some(Self::Mcp);
         }
+        if path == "/tunnel" {
+            return Some(Self::Publish);
+        }
         path.strip_prefix("/tunnel/")
             .filter(|name| !name.contains('/') && name.len() <= 64)
             .map(|_| Self::Publish)
@@ -1784,9 +1787,13 @@ async fn approve(
         };
         let registration = if let Some(identity) = flow.verified_handle {
             directory.set_verified_handle(subject, &identity.handle, identity.lmm_user)
-        } else {
-            let name = &flow.resource[app.settings.public_url.len() + "/tunnel/".len()..];
+        } else if let Some(name) = flow
+            .resource
+            .strip_prefix(&format!("{}/tunnel/", app.settings.public_url))
+        {
             directory.register_connection_with_discovery(subject, name, !app.hosted_admin())
+        } else {
+            Ok(())
         };
         if let Err(problem) = registration {
             let error = match problem {
@@ -2262,10 +2269,9 @@ async fn resource(
     };
     let mut document = json!({"resource":resource,"authorization_servers":[issuer],
         "scopes_supported":[scope.name()],"bearer_methods_supported":["header"]});
-    if scope == Scope::Publish {
-        let name = path
-            .strip_prefix("tunnel/")
-            .expect("publish resource has a name");
+    if scope == Scope::Publish
+        && let Some(name) = path.strip_prefix("tunnel/")
+    {
         let Ok(directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };

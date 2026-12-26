@@ -183,6 +183,13 @@ fn page(prefix: &str, title: &str, body: &str) -> Response {
     crate::site::document(title, layout, body).into_response()
 }
 
+fn publisher_name(resource: &str) -> Option<&str> {
+    let idx = resource.find("/tunnel")?;
+    resource[idx + "/tunnel".len()..]
+        .strip_prefix('/')
+        .filter(|name| !name.is_empty())
+}
+
 fn entry(prefix: &str, error: bool) -> Response {
     let l = crate::site::Locale::current();
     let message = if error {
@@ -198,8 +205,8 @@ fn entry(prefix: &str, error: bool) -> Response {
         l.pick("设备码登录", "Device code sign-in"),
         &crate::ui_format!(
             l,
-            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker">SSMCP · DEVICE</p><h1>设备码登录</h1><p>输入新设备或终端上显示的 8 位短码。</p></header>{message}<form class="signin-form" method="get" action="{prefix}/device"><label for="device-user-code">设备码</label><input id="device-user-code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"><button class="signin-primary primary" type="submit"><span>继续</span><span aria-hidden="true">→</span></button></form></div>"#,
-            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker">SSMCP · DEVICE</p><h1>Device code sign-in</h1><p>Enter the 8-character code displayed on the new device.</p></header>{message}<form class="signin-form" method="get" action="{prefix}/device"><label for="device-user-code">Device code</label><input id="device-user-code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"><button class="signin-primary primary" type="submit"><span>Continue</span><span aria-hidden="true">→</span></button></form></div>"#
+            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker">SSMCP · DEVICE</p><h1>设备码登录</h1><p>输入新设备或终端上显示的 8 位短码，或直接使用 SSMCP 安卓版扫码授权。</p></header>{message}<form class="signin-form" method="get" action="{prefix}/device"><label for="device-user-code">设备码</label><input id="device-user-code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"><button class="signin-primary primary" type="submit"><span>继续</span><span aria-hidden="true">→</span></button></form></div>"#,
+            r#"<div class="signin"><header class="signin-heading"><p class="signin-kicker">SSMCP · DEVICE</p><h1>Device code sign-in</h1><p>Enter the 8-character code displayed on the new device, or scan the terminal QR code with SSMCP Android.</p></header>{message}<form class="signin-form" method="get" action="{prefix}/device"><label for="device-user-code">Device code</label><input id="device-user-code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"><button class="signin-primary primary" type="submit"><span>Continue</span><span aria-hidden="true">→</span></button></form></div>"#
         ),
     );
     if error {
@@ -308,12 +315,9 @@ pub(super) async fn start(
         Some("mobile") if scope == Scope::Publish && terminal_approval.is_none() => true,
         Some(_) => return failure("invalid_request"),
     };
-    let owner = if scope == Scope::Publish {
-        let name = input
-            .resource
-            .rsplit('/')
-            .next()
-            .expect("publisher resource");
+    let owner = if scope == Scope::Publish
+        && let Some(name) = publisher_name(&input.resource)
+    {
         let Ok(directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
@@ -481,22 +485,19 @@ pub(crate) fn mobile_decide(
             })
             .ok_or(StatusCode::GONE)?;
         if decision == "approve" {
-            request
-                .resource
-                .rsplit('/')
-                .next()
-                .expect("publisher resource")
-                .to_owned()
+            publisher_name(&request.resource).map(str::to_owned)
         } else {
-            String::new()
+            None
         }
     };
-    if decision == "approve" {
+    if decision == "approve"
+        && let Some(name) = name.as_deref()
+    {
         let Ok(mut directory) = app.directory.lock() else {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         };
         directory
-            .register_connection_with_discovery(subject, &name, !app.hosted_admin())
+            .register_connection_with_discovery(subject, name, !app.hosted_admin())
             .map_err(|_| StatusCode::BAD_REQUEST)?;
     }
     devices
@@ -788,15 +789,13 @@ pub(super) async fn approve(
         }
         _ => return failure("access_denied"),
     };
-    if approved && request.scope == Scope::Publish {
+    if approved
+        && request.scope == Scope::Publish
+        && let Some(name) = publisher_name(&request.resource)
+    {
         let Ok(mut directory) = app.directory.lock() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
-        let name = request
-            .resource
-            .rsplit('/')
-            .next()
-            .expect("publisher resource");
         let verified_profiles = app
             .publisher_frontend(&headers)
             .is_some_and(|frontend| frontend.identity.profile_handles());

@@ -65,6 +65,15 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         intro = locale.pick("用 SSMCP 发布本地 MCP 服务、命令行工具、技能和文件。在 MCP 客户端连接 <code>/mcp</code>，也可以在网页上浏览挂载目录。", "Publish selected files, commands, skills and local MCP services. Connect your MCP client at <code>/mcp</code> or browse the authorized mounts."),
         browse = locale.pick("我的资源", "My Resources"),
         quickstart = locale.pick("快速入门", "Quickstart"),
+        rescue_section = format!(
+            r#"<section aria-labelledby="rescue-title"><h2 id="rescue-title">{}</h2><p>{}</p><pre><code>ssmcp rescue {}</code></pre></section>"#,
+            locale.pick("一行救援模式 · 零配置启动", "One-line rescue mode · zero config"),
+            locale.pick(
+                "无需配置文件与用户名，前台自动挂载当前系统的可用 Shell，并同时展示授权链接、授权码与终端二维码（支持 SSMCP 安卓版扫码授权）。追加 <code>--init</code> 可初始化本地配置。",
+                "No config file or username required. Runs in the foreground, auto-mounts available shells, and shows the verification link, code, and terminal QR code (scannable with SSMCP Android). Add <code>--init</code> to save config.toml."
+            ),
+            app.settings.public_url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/'),
+        ),
     ))
     .into_response()
 }
