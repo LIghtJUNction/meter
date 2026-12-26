@@ -2,13 +2,13 @@
 name = "meter"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100"
+rust-version = "1.101"
 description = "Account and traffic billing service"
 license-file = "LICENSE"
 publish = false
 
 [dependencies]
-webauthn-rs = { version = "=0.6.2", default-features = false, features = ["conditional-ui"] }
+webauthn-rs = { version = "=0.6.3", default-features = false, features = ["conditional-ui"] }
 axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 data-encoding = "2"
