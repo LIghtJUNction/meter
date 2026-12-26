@@ -633,6 +633,7 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     } else {
         String::new()
     };
+    let rename_notice = manage::default_name_reminder_for_account(&app, subject, &account, true);
     let mut html = format!(
         r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{inbox_nav}{passkey_nav}{email_nav}{admin}</nav>{rename_notice}<p>{instructions}</p>{announcement}"#,
         navigation=locale.pick("账户导航","Account navigation"), mounts=locale.pick("我的资源","My Resources"),

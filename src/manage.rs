@@ -158,42 +158,21 @@ async fn mutate(
     .map_err(|_| Problem::Storage)?
 }
 
-pub(super) fn default_name_reminder(
+pub(super) fn default_name_reminder_for_account(
     app: &App,
-    subject: Option<&str>,
+    subject: &str,
+    account: &crate::accounts::Account,
     include_link: bool,
 ) -> String {
-    let Some(subject) = subject else {
-        return String::new();
-    };
     if !app.settings.mobile_username_policy.enabled()
         || app.hosted_admin()
         || subject.starts_with("oidc-")
+        || !account.uses_default_name()
     {
-        return String::new();
-    }
-    let Ok(directory) = app.directory.lock() else {
-        return String::new();
-    };
-    let account = directory.account(subject);
-    if !account.uses_default_name() {
         return String::new();
     }
     let l = crate::site::Locale::current();
     let name = escape(&account.name());
-    let reminder = if account.uses_default_name()
-        && app.settings.mobile_username_policy.enabled()
-        && !app.hosted_admin()
-        && !subject.starts_with("oidc-")
-    {
-        crate::ui_format!(
-            l,
-            r#"<p class="rename-notice" role="status">当前仍在使用默认用户名 <code>{name}</code>，建议立即在下方修改为你自己的用户名。</p>"#,
-            r#"<p class="rename-notice" role="status">You are still using the default username <code>{name}</code>. Consider choosing your own username below.</p>"#
-        )
-    } else {
-        String::new()
-    };
     if include_link {
         crate::ui_format!(
             l,
@@ -209,6 +188,21 @@ pub(super) fn default_name_reminder(
     }
 }
 
+pub(super) fn default_name_reminder(
+    app: &App,
+    subject: Option<&str>,
+    include_link: bool,
+) -> String {
+    let Some(subject) = subject else {
+        return String::new();
+    };
+    let Ok(directory) = app.directory.lock() else {
+        return String::new();
+    };
+    let account = directory.account(subject);
+    default_name_reminder_for_account(app, subject, &account, include_link)
+}
+
 async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let l = crate::site::Locale::current();
     let Some(subject) = app.subject(&headers) else {
@@ -219,6 +213,7 @@ async fn profile(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     };
     let account = directory.account(subject);
     let name = escape(&account.name());
+    let reminder = default_name_reminder_for_account(&app, subject, &account, false);
     let policy = app.settings.mobile_username_policy;
     let form = if policy.enabled() && !app.hosted_admin() && !subject.starts_with("oidc-") {
         crate::ui_format!(
