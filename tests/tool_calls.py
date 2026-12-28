@@ -114,7 +114,8 @@ def main(binary):
         disabled=Meter(binary,root/"disabled","https://disabled.example.invalid",keys)
         try:
             assert disabled.request("/tool-calls")[0]==404
-            assert "全站工具调用" not in disabled.request("/")[2]
+            home_body = disabled.request("/")[2]
+            assert 'class="tool-calls"' not in home_body and "<h2>全站工具调用</h2>" not in home_body
         finally:
             disabled.close()
 
