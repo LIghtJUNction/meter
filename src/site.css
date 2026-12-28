@@ -831,3 +831,111 @@ body.home-page main > section[aria-labelledby="install-title"] {
 
 .rename-notice { margin: 1.25rem 0 0; padding: .75rem 1rem; border-left: 2px solid var(--accent, var(--ink)); border-radius: 0 8px 8px 0; background: color-mix(in srgb, var(--accent, var(--ink)) 8%, transparent); color: var(--text); font-size: .9rem; line-height: 1.6; }
 .rename-notice a { color: var(--accent, var(--ink)); font-weight: 600; }
+
+/* Landing page solutions & contact — restrained typographic layout */
+body[data-surface="standalone"] .hero-actions .muted-link {
+    color: var(--muted);
+    font-weight: 500;
+}
+body[data-surface="standalone"] .hero-actions .muted-link:hover,
+body[data-surface="standalone"] .hero-actions .muted-link:focus-visible {
+    color: var(--ink);
+}
+.section-lead {
+    margin-top: .45rem;
+    color: var(--muted);
+    font-size: .95rem;
+}
+.solution-list {
+    margin: 1.5rem 0 0;
+    padding: 0;
+    list-style: none;
+    border-top: 1px solid var(--line);
+}
+.solution-row {
+    display: grid;
+    grid-template-columns: minmax(7.5rem, 9.5rem) minmax(0, 1fr);
+    gap: .35rem 1.4rem;
+    padding: 1.15rem 0;
+    border-bottom: 1px solid var(--line);
+    align-items: baseline;
+}
+.solution-meta {
+    display: flex;
+    flex-direction: column;
+    gap: .2rem;
+    font-family: var(--mono);
+}
+.solution-num {
+    font-size: .82rem;
+    font-weight: 650;
+    color: var(--accent, var(--ink));
+    letter-spacing: .04em;
+}
+.solution-tag {
+    font-size: .7rem;
+    color: var(--muted);
+    letter-spacing: .08em;
+}
+.solution-body h3 {
+    margin: 0;
+    color: var(--ink);
+    font: 600 1.02rem/1.45 system-ui, sans-serif;
+}
+.solution-body p {
+    margin: .4rem 0 0;
+    font-size: .92rem;
+    line-height: 1.72;
+}
+.arch-specs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .45rem .65rem;
+    margin-top: 1.25rem;
+}
+.arch-specs span {
+    padding: .22rem .58rem;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--code);
+    color: var(--muted);
+    font: 500 .76rem/1.45 var(--mono);
+}
+.contact-bar .cmd-bar-body {
+    flex-wrap: wrap;
+}
+.contact-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: .5rem;
+    margin-inline-start: auto;
+}
+a.contact-mailto {
+    display: inline-flex;
+    align-items: center;
+    padding: .26rem .65rem;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--ink);
+    background: transparent;
+    font: 500 .76rem/1.45 var(--mono);
+    text-decoration: none;
+    white-space: nowrap;
+}
+a.contact-mailto:hover,
+a.contact-mailto:focus-visible {
+    background: var(--hover);
+    border-color: var(--muted);
+    text-decoration: none;
+}
+@media (max-width: 600px) {
+    .solution-row {
+        grid-template-columns: 1fr;
+        gap: .35rem;
+    }
+    .solution-meta {
+        flex-direction: row;
+        align-items: baseline;
+        gap: .6rem;
+    }
+}

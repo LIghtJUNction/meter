@@ -14,6 +14,7 @@ use crate::{App, manage, site::Locale};
 
 const INSTALL_UNIX_CMD: &str = "curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://github.com/LIghtJUNction/ssmcp/releases/latest/download/install.sh | sh";
 const INSTALL_WIN_CMD: &str = r#"$f = "$env:TEMP\ssmcp-$([guid]::NewGuid()).ps1"; try { irm 'https://github.com/LIghtJUNction/ssmcp/releases/latest/download/install.ps1' -OutFile $f -ErrorAction Stop; & $f } finally { Remove-Item -LiteralPath $f -ErrorAction SilentlyContinue }"#;
+const CONTACT_EMAIL: &str = "ssmcp@lmm.best";
 
 pub(super) fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -65,6 +66,8 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         .trim_start_matches("http://")
         .trim_end_matches('/');
     let install_section = install_bar(locale);
+    let solutions_section = solutions_block(locale);
+    let contact_section = contact_block(locale);
     let rescue_section = format!(
         r#"<section aria-labelledby="rescue-title"><h2 id="rescue-title">{title}</h2><p>{desc}</p><div class="cmd-bar"><div class="cmd-bar-body"><span class="cmd-prompt" aria-hidden="true">$</span><pre><code id="rescue-cmd">ssmcp rescue {host}</code></pre><button type="button" class="cmd-copy" data-copy-target="rescue-cmd" data-copied-label="{copied}">{copy}</button></div></div></section>"#,
         title = locale.pick(
@@ -101,8 +104,13 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         browse = locale.pick("我的资源", "My Resources"),
         quickstart = locale.pick("快速入门", "Quickstart"),
         rename_notice = manage::default_name_reminder(&app, subject.as_deref(), true),
+        solutions_nav = locale.pick("解决方案", "Solutions"),
+        contact_nav = locale.pick("联系", "Contact"),
+        contact_cta = locale.pick("邮件咨询", "Contact"),
         install_section = install_section,
+        solutions_section = solutions_section,
         rescue_section = rescue_section,
+        contact_section = contact_section,
     ))
     .into_response();
     response.headers_mut().insert(
@@ -147,6 +155,92 @@ fn install_bar(locale: Locale) -> String {
     )
 }
 
+fn solutions_block(locale: Locale) -> String {
+    let items: [(&str, &str, &str, &str); 4] = [
+        (
+            "01",
+            "OPS / NAT",
+            locale.pick("AI Agent 远程运维与排障", "Remote ops & diagnostics for AI agents"),
+            locale.pick(
+                "客户端主动通过出站 HTTPS 接入中继，无需开放公网 SSH 端口或配置内网穿透。按目录和命令白名单开放只读日志与排障能力，让 Claude、Codex 或自研 Agent 安全接入测试与生产主机。",
+                "Outbound HTTPS tunnels through NAT and firewalls with no exposed SSH ports. Scope mounts to read-only logs or explicit commands so Claude, Codex, or custom agents can inspect remote hosts safely.",
+            ),
+        ),
+        (
+            "02",
+            "FLEET / MCP",
+            locale.pick("跨设备文件、命令与本地 MCP 收口", "Unified gateway across heterogeneous devices"),
+            locale.pick(
+                "把 Linux 服务器、macOS / Windows 开发机与 Android 边缘设备统一暴露为单个 <code>/mcp</code> 端点。支持本地 MCP 服务桥接、技能分发，以及跨设备大文件局域网直传与中继回退。",
+                "Bring Linux servers, macOS/Windows workstations, and Android devices behind one <code>/mcp</code> endpoint. Bridge local MCP servers, distribute skills, and transfer large files directly over LAN with relay fallback.",
+            ),
+        ),
+        (
+            "03",
+            "RESCUE / EPHEMERAL",
+            locale.pick("零配置应急救援与临时协作", "Zero-config rescue & ephemeral access"),
+            locale.pick(
+                "执行一行 <code>ssmcp rescue</code> 即可前台拉起受控会话，终端输出授权链接与二维码，支持手机扫码确认。退出即刻撤销授权，不留持久配置，适合临时救火与跨团队协作。",
+                "Run one <code>ssmcp rescue</code> command for an ephemeral foreground session with a verification link and terminal QR code. Exit to revoke immediately—no config files left behind.",
+            ),
+        ),
+        (
+            "04",
+            "SELF-HOST / TEAM",
+            locale.pick("私有化部署与团队安全网关", "Self-hosted & team deployment"),
+            locale.pick(
+                "原生核心采用 Rust 单二进制零依赖架构（MIT 开源），可完全部署在自有 VPC 或内网；配合 OAuth / Bearer 鉴权、路径级读写隔离与全站工具调用计量，兼顾自主可控与可审计性。",
+                "Single zero-dependency Rust binaries under MIT for full VPC or on-prem deployment. Combine OAuth/Bearer auth, path-scoped read/write isolation, and tool-call metering for auditable team rollouts.",
+            ),
+        ),
+    ];
+
+    let mut rows = String::new();
+    for (num, tag, title, desc) in items {
+        rows.push_str(&format!(
+            r#"<li class="solution-row"><div class="solution-meta"><span class="solution-num">{num}</span><span class="solution-tag">{tag}</span></div><div class="solution-body"><h3>{title}</h3><p>{desc}</p></div></li>"#
+        ));
+    }
+
+    let specs = locale.pick(
+        "<span>Rust 单二进制</span><span>出站 HTTPS 穿透</span><span>路径级只读隔离</span><span>MIT 开源核心</span>",
+        "<span>Single Rust binary</span><span>Outbound HTTPS</span><span>Path-scoped isolation</span><span>MIT core</span>",
+    );
+
+    format!(
+        r#"<section id="solutions" class="solutions" aria-labelledby="solutions-title"><h2 id="solutions-title">{heading}</h2><p class="section-lead">{lead}</p><ol class="solution-list">{rows}</ol><div class="arch-specs" aria-label="{specs_aria}">{specs}</div></section>"#,
+        heading = locale.pick("解决方案", "Solutions"),
+        lead = locale.pick(
+            "围绕真实工程场景设计，克制边界、零额外依赖。",
+            "Built for real engineering workflows—explicit boundaries, zero runtime bloat.",
+        ),
+        rows = rows,
+        specs_aria = locale.pick("架构特性", "Architecture highlights"),
+        specs = specs,
+    )
+}
+
+fn contact_block(locale: Locale) -> String {
+    let subject_q = locale.pick("SSMCP%20%E5%92%A8%E8%AF%A2", "SSMCP%20Inquiry");
+    format!(
+        r#"<section id="contact" class="contact" aria-labelledby="contact-title"><h2 id="contact-title">{heading}</h2><p>{desc}</p><div class="cmd-bar contact-bar"><div class="cmd-bar-body"><span class="cmd-prompt" aria-hidden="true">@</span><pre><code id="contact-email">{email}</code></pre><div class="contact-actions"><a class="contact-mailto" href="mailto:{email}?subject={subject_q}">{send}</a><button type="button" class="cmd-copy" data-copy-target="contact-email" data-copied-label="{copied}">{copy}</button></div></div><p class="cmd-note">{note}</p></div></section>"#,
+        heading = locale.pick("技术与企业咨询", "Enterprise & technical inquiries"),
+        desc = locale.pick(
+            "如需私有化部署、团队安全网关定制、托管中继额度或技术合作，欢迎直接发送邮件说明你的设备规模与使用场景。",
+            "For self-hosted rollouts, custom agent gateway policies, managed relay capacity, or technical partnerships, email us with your fleet size and use case.",
+        ),
+        email = CONTACT_EMAIL,
+        subject_q = subject_q,
+        send = locale.pick("发送邮件", "Send email"),
+        copy = locale.pick("复制邮箱", "Copy"),
+        copied = locale.pick("已复制 ✓", "Copied ✓"),
+        note = locale.pick(
+            "支持中文与英文沟通 · 开源问题与建议也可以直接在 GitHub 提交 Issue。",
+            "English and Chinese supported · Open-source bug reports and feature requests are also welcome on GitHub.",
+        ),
+    )
+}
+
 // This offer and the static legal documents belong to this hosted instance,
 // not a generic standalone installation or a hosted account frontend.
 fn hosting_note(locale: Locale, standalone: bool, origin: &str, paid_traffic: bool) -> String {
@@ -177,6 +271,22 @@ mod tests {
             assert!(html.contains("releases/latest/download/install.sh | sh"));
             assert!(html.contains("releases/latest/download/install.ps1"));
             assert!(html.contains(r#"data-copy-target="install-cmd-unix""#));
+        }
+    }
+
+    #[test]
+    fn solutions_and_contact_blocks_are_bilingual_with_email_copy() {
+        for locale in [Locale::Zh, Locale::En] {
+            let solutions = solutions_block(locale);
+            assert!(solutions.contains(r#"id="solutions""#));
+            assert!(solutions.contains("OPS / NAT"));
+            assert!(solutions.contains("SELF-HOST / TEAM"));
+
+            let contact = contact_block(locale);
+            assert!(contact.contains(r#"id="contact""#));
+            assert!(contact.contains("mailto:ssmcp@lmm.best"));
+            assert!(contact.contains(r#"id="contact-email""#));
+            assert!(contact.contains(r#"data-copy-target="contact-email""#));
         }
     }
 
