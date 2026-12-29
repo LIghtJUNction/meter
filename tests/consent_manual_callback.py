@@ -56,7 +56,7 @@ def checks(site, keys):
         location = urlsplit(location)
         assert location.scheme + "://" + location.netloc + location.path == callback
         params = parse_qs(location.query)
-        assert set(params) == {"code", "state", "iss"} and params["state"] == [state] and params["iss"] == [ORIGIN + PREFIX]
+        assert set(params) == {"code", "state", "iss"} and params["state"] == [state] and params["iss"] == [ORIGIN]
         fields = dict(grant_type="authorization_code", client_id=client, resource=ORIGIN + "/mcp",
                       scope="mcp", redirect_uri=callback, code_verifier=VERIFIER, code=params["code"][0])
         status, _, body = request(site, PREFIX + "/token", fields=fields)
