@@ -189,7 +189,7 @@ fn solutions_block(locale: Locale) -> String {
             "SELF-HOST / TEAM",
             locale.pick("私有化部署与团队安全网关", "Self-hosted & team deployment"),
             locale.pick(
-                "原生核心采用 Rust 单二进制零依赖架构（MIT 开源），可完全部署在自有 VPC 或内网；配合 OAuth / Bearer 鉴权、路径级读写隔离与全站工具调用计量，兼顾自主可控与可审计性。",
+                "原生核心采用 Rust 单二进制零依赖架构（MIT 开源），可完全部署在自有 VPC 或内网；配合 OAuth / Bearer 鉴权、路径级读写隔离与用量计量审计，兼顾自主可控与可审计性。",
                 "Single zero-dependency Rust binaries under MIT for full VPC or on-prem deployment. Combine OAuth/Bearer auth, path-scoped read/write isolation, and tool-call metering for auditable team rollouts.",
             ),
         ),
