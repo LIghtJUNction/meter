@@ -663,6 +663,17 @@ fn query_redirect(uri: &str, fields: &[(&str, &str)]) -> Option<String> {
     Some(url.into())
 }
 
+fn response_issuer(app: &App, headers: &HeaderMap) -> String {
+    if let Some(frontend) = app.publisher_frontend(headers) {
+        format!("{}/ssmcp", frontend.origin)
+    } else {
+        format!(
+            "{}{}",
+            app.settings.public_url, app.settings.oauth_issuer_path
+        )
+    }
+}
+
 fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
     headers.get(header::ORIGIN).is_none() || app.check_origin(headers)
 }
@@ -1136,6 +1147,7 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
                 &[
                     ("error", "invalid_connection_name"),
                     ("state", &request.state),
+                    ("iss", &response_issuer(&app, &headers)),
                 ],
             ) {
                 Some(location) => Redirect::to(&location).into_response(),
@@ -1210,7 +1222,11 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
             }
             let Some(location) = query_redirect(
                 &request.redirect_uri,
-                &[("code", &code), ("state", &request.state)],
+                &[
+                    ("code", &code),
+                    ("state", &request.state),
+                    ("iss", &response_issuer(&app, &headers)),
+                ],
             ) else {
                 return failure("invalid_request");
             };
@@ -1744,7 +1760,11 @@ async fn approve(
             if input.terminal.as_deref() == Some("deny") {
                 let Some(location) = query_redirect(
                     &flow.request.redirect_uri,
-                    &[("error", "access_denied"), ("state", &flow.request.state)],
+                    &[
+                        ("error", "access_denied"),
+                        ("state", &flow.request.state),
+                        ("iss", &response_issuer(&app, &headers)),
+                    ],
                 ) else {
                     return failure("access_denied");
                 };
@@ -1762,7 +1782,11 @@ async fn approve(
         (Some(_), Some("deny")) => {
             let Some(location) = query_redirect(
                 &flow.request.redirect_uri,
-                &[("error", "access_denied"), ("state", &flow.request.state)],
+                &[
+                    ("error", "access_denied"),
+                    ("state", &flow.request.state),
+                    ("iss", &response_issuer(&app, &headers)),
+                ],
             ) else {
                 return failure("access_denied");
             };
@@ -1806,7 +1830,11 @@ async fn approve(
             };
             return match query_redirect(
                 &flow.request.redirect_uri,
-                &[("error", error), ("state", &flow.request.state)],
+                &[
+                    ("error", error),
+                    ("state", &flow.request.state),
+                    ("iss", &response_issuer(&app, &headers)),
+                ],
             ) {
                 Some(location) => Redirect::to(&location).into_response(),
                 None => failure(error),
@@ -1822,7 +1850,11 @@ async fn approve(
     }
     let Some(location) = query_redirect(
         &flow.request.redirect_uri,
-        &[("code", &code), ("state", &flow.request.state)],
+        &[
+            ("code", &code),
+            ("state", &flow.request.state),
+            ("iss", &response_issuer(&app, &headers)),
+        ],
     ) else {
         return failure("invalid_request");
     };
@@ -2181,7 +2213,8 @@ fn authorization_metadata(
         "device_authorization_endpoint":format!("{origin}{prefix}/device/code"),
         "token_endpoint_auth_methods_supported":["none","client_secret_basic","client_secret_post"],"response_types_supported":["code"],
         "grant_types_supported":["authorization_code","refresh_token",device::GRANT_TYPE],"code_challenge_methods_supported":["S256"],
-        "scopes_supported":scopes
+        "scopes_supported":scopes,
+        "authorization_response_iss_parameter_supported":true
     });
     if scopes.contains(&"publish") {
         metadata["ssmcp_mobile_device_approval"] = json!(true);
@@ -2516,7 +2549,11 @@ async fn identity_callback(State(app): State<Arc<App>>, headers: HeaderMap, uri:
         if let Some(error) = handle_error {
             return match query_redirect(
                 &current.request.redirect_uri,
-                &[("error", error), ("state", &current.request.state)],
+                &[
+                    ("error", error),
+                    ("state", &current.request.state),
+                    ("iss", &response_issuer(&app, &headers)),
+                ],
             ) {
                 Some(location) => Redirect::to(&location).into_response(),
                 None => failure(error),
