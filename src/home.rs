@@ -80,7 +80,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     let solutions_section = solutions_block(locale);
     let contact_section = contact_block(locale);
     let rescue_section = format!(
-        r#"<section aria-labelledby="rescue-title"><h2 id="rescue-title">{title}</h2><p>{desc}</p><div class="cmd-bar"><div class="cmd-bar-body"><span class="cmd-prompt" aria-hidden="true">$</span><pre><code id="rescue-cmd">ssmcp rescue {host}</code></pre><button type="button" class="cmd-copy" data-copy-target="rescue-cmd" data-copied-label="{copied}">{copy}</button></div></div><p><a href="/oauth/device">{device_link} →</a></p></section>"#,
+        r#"<section aria-labelledby="rescue-title"><h2 id="rescue-title">{title}</h2><p>{desc}</p><div class="cmd-bar"><div class="cmd-bar-body"><span class="cmd-prompt" aria-hidden="true">$</span><pre><code id="rescue-cmd">ssmcp rescue {host}</code></pre><button type="button" class="cmd-copy" data-copy-target="rescue-cmd" data-copied-label="{copied}">{copy}</button></div></div></section>"#,
         title = locale.pick(
             "一行救援模式 · 零配置启动",
             "One-line rescue mode · zero config"
@@ -92,7 +92,6 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
             "No config file or username required. Runs in the foreground, auto-mounts available shells, and shows the verification link, code, and terminal QR code (scannable with SSMCP Android). Add <code>--init</code> to save config.toml."
         ),
         host = relay_host,
-        device_link = locale.pick("打开设备码授权页", "Open device code authorization"),
     );
 
     let mut response = Html(format!(
@@ -114,7 +113,8 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         heading = locale.pick("把本机资源<br>挂到同一个入口", "Your devices.<br>One MCP gateway."),
         intro = locale.pick("用 SSMCP 发布本地 MCP 服务、命令行工具、技能和文件。在 MCP 客户端连接 <code>/mcp</code>，也可以在网页上浏览挂载目录。", "Publish selected files, commands, skills and local MCP services. Connect your MCP client at <code>/mcp</code> or browse the authorized mounts."),
         browse = locale.pick("我的资源", "My Resources"),
-        device_auth = locale.pick("设备码授权", "Device auth"),
+        device_nav = locale.pick("设备码授权", "Device Code"),
+        device_cta = locale.pick("设备码授权", "Device Code Auth"),
         device_quick_section = device_quick_section,
         quickstart = locale.pick("快速入门", "Quickstart"),
         rename_notice = manage::default_name_reminder(&app, subject.as_deref(), true),

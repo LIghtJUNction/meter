@@ -11,11 +11,11 @@
   <header class="masthead">
     <a class="wordmark" href="/" aria-current="page">SSMCP</a>
     <nav aria-label="{navigation}">
+      <a class="nav-device" href="/oauth/device">{device_nav}</a>
       <a href="/docs">{docs}</a>
       <a href="/guide/{guide_lang}">{guide}</a>
       <a href="#solutions">{solutions_nav}</a>
       <a href="#contact">{contact_nav}</a>
-      <a class="nav-device" href="/oauth/device">{device_auth}</a>
       <a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a>
       {account_link}
     </nav>{appearance}
@@ -25,7 +25,7 @@
       <p class="eyebrow">OPEN SOURCE / MCP GATEWAY</p>
       <h1 id="home-title">{heading}</h1>
       <p class="intro">{intro}</p>
-      <div class="hero-actions"><a class="button primary" href="/account/mounts">{browse}</a><a class="button device-cta" href="/oauth/device">{device_auth} →</a><a class="text-link" href="/guide/{guide_lang}">{quickstart} →</a><a class="text-link muted-link" href="#contact">{contact_cta} →</a></div>
+      <div class="hero-actions"><a class="button primary" href="/account/mounts">{browse}</a><a class="button device-cta" href="/oauth/device">{device_cta} →</a><a class="text-link" href="/guide/{guide_lang}">{quickstart} →</a><a class="text-link muted-link" href="#contact">{contact_cta} →</a></div>
       {device_quick_section}
       {rename_notice}
       {install_section}

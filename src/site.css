@@ -940,28 +940,13 @@ a.contact-mailto:focus-visible {
     }
 }
 
-.sr-only {
-  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
-  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
-}
-.account-device { margin-top: 1.5rem; }
-.account-device-form {
-  display: flex; flex-wrap: wrap; align-items: center; gap: .65rem;
-  margin-top: .75rem;
-}
-.account-device-form input {
-  width: 11.5rem; max-width: 100%; padding: .55rem .75rem;
-  border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; text-transform: uppercase;
-}
-
 /* Prominent device-code authorization entry points */
 .masthead nav a.nav-device {
     display: inline-flex;
     align-items: center;
     padding: .24rem .78rem;
     border-radius: 999px;
-    border: 1.5px solid var(--accent, currentColor);
+    border: 1px solid var(--accent, currentColor);
     color: var(--accent, var(--ink));
     font-weight: 600;
     text-decoration: none;
@@ -1049,4 +1034,26 @@ a.contact-mailto:focus-visible {
 .device-quick-form input[name="user_code"]:focus {
     outline: 2px solid var(--accent, var(--ink));
     outline-offset: 1px;
+}
+.sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+.account-device { margin-top: 1.5rem; }
+.account-device-form {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .65rem;
+  margin-top: .75rem;
+}
+.account-device-form input {
+  width: 11.5rem; max-width: 100%; padding: .55rem .75rem;
+  border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; text-transform: uppercase;
 }

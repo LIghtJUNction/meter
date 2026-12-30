@@ -321,8 +321,8 @@ pub(super) fn localized_document(
         r#"<a class="wordmark" href="/ssmcp">SSMCP</a><nav aria-label="网站导航"><a class="nav-device" href="/ssmcp/oauth/device">设备码授权</a><a href="/ssmcp/docs">文档</a></nav>"#
     } else {
         locale.pick(
-            r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="网站导航"><a href="/docs">文档</a><a href="/guide/zh">使用指南</a><a class="nav-device" href="/oauth/device">设备码授权</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>"#,
-            r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="Site navigation"><a href="/docs">Docs</a><a href="/guide/en">Guide</a><a class="nav-device" href="/oauth/device">Device auth</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">Account</a></nav>"#,
+            r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="网站导航"><a class="nav-device" href="/oauth/device">设备码授权</a><a href="/docs">文档</a><a href="/guide/zh">使用指南</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>"#,
+            r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="Site navigation"><a class="nav-device" href="/oauth/device">Device Code</a><a href="/docs">Docs</a><a href="/guide/en">Guide</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">Account</a></nav>"#,
         )
     };
     let standalone = css == "/site.css";
