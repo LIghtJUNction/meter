@@ -1067,11 +1067,7 @@ async fn reserve(
                 .into_response();
         }
         if let Some(client) = app.protocol.oauth_client_for_bearer(subject, &headers) {
-            return (
-                StatusCode::NO_CONTENT,
-                [("x-ssmcp-oauth-client", client)],
-            )
-                .into_response();
+            return (StatusCode::NO_CONTENT, [("x-ssmcp-oauth-client", client)]).into_response();
         }
         return StatusCode::NO_CONTENT.into_response();
     }
