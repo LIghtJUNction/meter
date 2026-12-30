@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use data_encoding::{BASE64, BASE64URL_NOPAD};
+use data_encoding::{BASE64, BASE64URL_NOPAD, HEXLOWER};
 use reqwest::Url;
 use ring::{digest, hmac};
 use serde::{Deserialize, Serialize};
@@ -309,6 +309,8 @@ struct TerminalApprovalV1 {
 struct Grant {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_terminal_v1: Option<TerminalApprovalV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    access_hashes: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     session_id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -829,6 +831,28 @@ impl Flow {
         })
     }
 
+    pub(super) fn oauth_client_for_bearer(
+        &self,
+        subject: &str,
+        headers: &HeaderMap,
+    ) -> Option<String> {
+        let token = bearer_value(headers)?;
+        let token_hash = hash(token);
+        let now = crate::commerce::now();
+        let all = self.refresh.lock().ok()?;
+        let grant = all.values().find(|g| {
+            g.subject == subject
+                && g.expires > now
+                && !g.session_id.is_empty()
+                && g.access_hashes.iter().any(|h| h == &token_hash)
+        })?;
+        let digest = digest::digest(
+            &digest::SHA256,
+            format!("ssmcp-oauth-session-v1\0{}\0{}", grant.subject, grant.session_id).as_bytes(),
+        );
+        Some(HEXLOWER.encode(digest.as_ref()))
+    }
+
     pub(super) fn mobile_sessions(
         &self,
         subject: &str,
@@ -1234,6 +1258,7 @@ async fn authorization(State(app): State<Arc<App>>, headers: HeaderMap, uri: Uri
                 hash(&code),
                 Code {
                     grant: Grant {
+        access_hashes: Vec::new(),
                         owner_terminal_v1: None,
                         session_id: String::new(),
                         client_label: client.client_name,
@@ -1862,6 +1887,7 @@ async fn approve(
         hash(&code),
         Code {
             grant: Grant {
+        access_hashes: Vec::new(),
                 owner_terminal_v1: flow.terminal_approval,
                 session_id: String::new(),
                 client_label: flow.client.client_name.clone(),
@@ -2019,8 +2045,15 @@ async fn exchange(
         |grant, now| {
             let lifetime = ACCESS.min(Duration::from_secs(grant.expires.saturating_sub(now)));
             let token = issue_access(&app, &grant.subject, grant.scope, &grant.resource, lifetime)?;
+            let token_hash = hash(&token);
+            grant.access_hashes.retain(|existing| existing != &token_hash);
+            grant.access_hashes.push(token_hash.clone());
+            if grant.access_hashes.len() > 2 {
+                let excess = grant.access_hashes.len() - 2;
+                grant.access_hashes.drain(0..excess);
+            }
             if let Some(approval) = grant.owner_terminal_v1.as_mut() {
-                approval.access_hash = Some(hash(&token));
+                approval.access_hash = Some(token_hash);
             }
             Ok(token)
         },
@@ -2693,4 +2726,78 @@ mod consent_submit_policy_tests {
         assert_eq!(hosted_policy, format!("; script-src 'sha256-{checksum}'"));
         assert!(hosted_html.contains("/ssmcp/oauth/consent?check=1"));
     }
+}
+
+
+#[test]
+fn oauth_client_id_survives_refresh_and_isolates_distinct_grants() {
+    let dir = std::env::temp_dir().join(format!("meter-oauth-client-test-{}", nonce().unwrap()));
+    fs::create_dir_all(&dir).unwrap();
+    let dir_file = File::open(&dir).unwrap();
+    let protocol = Flow::open(&dir_file, None, "https://relay.example").unwrap();
+    let receiver = auth::Credentials::new(b"oauth-client-id-test-signing-key");
+    let resource = "https://relay.example/mcp";
+
+    let initial_grant = |client: &str| Grant {
+        access_hashes: Vec::new(),
+        owner_terminal_v1: None,
+        session_id: String::new(),
+        client_label: String::new(),
+        management: None,
+        subject: "42".into(),
+        client: client.into(),
+        scope: Scope::Mcp,
+        resource: resource.into(),
+        expires: 0,
+    };
+
+    let (refresh1, _, access1) = protocol
+        .rotate_with(None, "client-a", Some(resource), Some(initial_grant("client-a")), |g, _| {
+            let tok = issue_access_token(&receiver, &g.subject, g.scope, &g.resource, ACCESS)?;
+            g.access_hashes.push(hash(&tok));
+            Ok(tok)
+        })
+        .unwrap()
+        .unwrap();
+
+    let (_, _, access2) = protocol
+        .rotate_with(Some(&refresh1), "client-a", Some(resource), None, |g, _| {
+            let tok = issue_access_token(&receiver, &g.subject, g.scope, &g.resource, ACCESS)?;
+            g.access_hashes.push(hash(&tok));
+            if g.access_hashes.len() > 2 {
+                let excess = g.access_hashes.len() - 2;
+                g.access_hashes.drain(0..excess);
+            }
+            Ok(tok)
+        })
+        .unwrap()
+        .unwrap();
+    assert_ne!(access1, access2);
+
+    let (_, _, other_access) = protocol
+        .rotate_with(None, "client-b", Some(resource), Some(initial_grant("client-b")), |g, _| {
+            let tok = issue_access_token(&receiver, &g.subject, g.scope, &g.resource, ACCESS)?;
+            g.access_hashes.push(hash(&tok));
+            Ok(tok)
+        })
+        .unwrap()
+        .unwrap();
+
+    let mk_headers = |tok: &str| {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Bearer {tok}")).unwrap());
+        h
+    };
+
+    let c1 = protocol.oauth_client_for_bearer("42", &mk_headers(&access1)).unwrap();
+    let c2 = protocol.oauth_client_for_bearer("42", &mk_headers(&access2)).unwrap();
+    let c_other = protocol.oauth_client_for_bearer("42", &mk_headers(&other_access)).unwrap();
+
+    assert_eq!(c1.len(), 64);
+    assert!(c1.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert_eq!(c1, c2, "refreshed access token must map to the same stable OAuth client ID");
+    assert_ne!(c1, c_other, "distinct OAuth grants must remain isolated");
+    assert!(protocol.oauth_client_for_bearer("99", &mk_headers(&access1)).is_none());
+
+    let _ = fs::remove_dir_all(&dir);
 }

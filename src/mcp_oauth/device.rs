@@ -126,6 +126,7 @@ impl Devices {
             Decision::Approved(subject) => subject.clone(),
         };
         let grant = Grant {
+            access_hashes: Vec::new(),
             owner_terminal_v1: request.terminal_approval.clone(),
             session_id: String::new(),
             client_label: String::new(),
