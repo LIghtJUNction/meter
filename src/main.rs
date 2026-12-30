@@ -634,11 +634,21 @@ async fn account(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         String::new()
     };
     let rename_notice = manage::default_name_reminder_for_account(&app, subject, &account, true);
+    let device_prefix = if site::standalone(&app) {
+        "/oauth/device"
+    } else {
+        "/ssmcp/oauth/device"
+    };
     let mut html = format!(
-        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{inbox_nav}{passkey_nav}{email_nav}{admin}</nav>{rename_notice}<p>{instructions}</p>{announcement}"#,
+        r#"<h1>{account_name}</h1><nav class="account-nav" aria-label="{navigation}"><a href="/account/mounts">{mounts}</a><a href="{device_prefix}">{device_auth}</a><a href="/account/settings">{settings}</a><a href="/account/context">{context}</a>{inbox_nav}{passkey_nav}{email_nav}{admin}</nav>{rename_notice}<p>{instructions}</p><section class="account-device" aria-labelledby="account-device-title"><h2 id="account-device-title">{device_title}</h2><p>{device_desc}</p><form class="account-device-form" method="get" action="{device_prefix}"><label class="sr-only" for="account-device-code">{device_label}</label><input id="account-device-code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"><button class="primary" type="submit">{device_go}</button></form></section>{announcement}"#,
         navigation=locale.pick("账户导航","Account navigation"), mounts=locale.pick("我的资源","My Resources"),
+        device_auth=locale.pick("设备码授权","Device auth"),
         settings=locale.pick("个人设置","Profile settings"), context=locale.pick("云端上下文","Cloud context"),
         instructions=locale.pick("发布端运行 <code>ssmcp login</code> 加连接名与主机，MCP 客户端添加挂载地址后用 GitHub 授权。","Run <code>ssmcp login</code> with the connection name and host on the publishing device. Authorize the mount in your MCP client."),
+        device_title=locale.pick("设备码授权","Authorize a device"),
+        device_desc=locale.pick("在新设备或终端看到 8 位短码时，直接输入并确认授权。","Enter the 8-character code shown on a new device or terminal to approve it."),
+        device_label=locale.pick("设备码","Device code"),
+        device_go=locale.pick("继续 →","Continue →"),
     );
     if account.discovery_setup_pending && !app.hosted_admin() {
         html.push_str(locale.pick(

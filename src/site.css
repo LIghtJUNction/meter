@@ -939,3 +939,18 @@ a.contact-mailto:focus-visible {
         gap: .6rem;
     }
 }
+
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+.account-device { margin-top: 1.5rem; }
+.account-device-form {
+  display: flex; flex-wrap: wrap; align-items: center; gap: .65rem;
+  margin-top: .75rem;
+}
+.account-device-form input {
+  width: 11.5rem; max-width: 100%; padding: .55rem .75rem;
+  border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .08em; text-transform: uppercase;
+}

@@ -316,13 +316,13 @@ pub(super) fn localized_document(
         Layout::HostedOAuth => ("account", "/ssmcp/oauth/style.css", ""),
     };
     let header = if layout == "mounts" && css == "/ssmcp/oauth/style.css" {
-        r#"<a class="wordmark" href="/ssmcp">LMM API · SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/docs">文档</a><a href="/ssmcp/oauth/context">云端上下文</a><a href="/ssmcp">返回 SSMCP</a></nav>"#
+        r#"<a class="wordmark" href="/ssmcp">LMM API · SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/oauth/device">设备码授权</a><a href="/ssmcp/docs">文档</a><a href="/ssmcp/oauth/context">云端上下文</a><a href="/ssmcp">返回 SSMCP</a></nav>"#
     } else if css == "/ssmcp/oauth/style.css" {
-        r#"<a class="wordmark" href="/ssmcp">SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/docs">文档</a></nav>"#
+        r#"<a class="wordmark" href="/ssmcp">SSMCP</a><nav aria-label="网站导航"><a href="/ssmcp/oauth/device">设备码授权</a><a href="/ssmcp/docs">文档</a></nav>"#
     } else {
         locale.pick(
-            r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="网站导航"><a href="/docs">文档</a><a href="/guide/zh">使用指南</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>"#,
-            r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="Site navigation"><a href="/docs">Docs</a><a href="/guide/en">Guide</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">Account</a></nav>"#,
+            r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="网站导航"><a href="/docs">文档</a><a href="/guide/zh">使用指南</a><a href="/oauth/device">设备码授权</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">账户</a></nav>"#,
+            r#"<a class="wordmark" href="/">SSMCP</a><nav aria-label="Site navigation"><a href="/docs">Docs</a><a href="/guide/en">Guide</a><a href="/oauth/device">Device auth</a><a href="https://github.com/LIghtJUNction/ssmcp">GitHub</a><a href="/account">Account</a></nav>"#,
         )
     };
     let standalone = css == "/site.css";
