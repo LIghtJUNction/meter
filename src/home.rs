@@ -65,6 +65,17 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         .trim_start_matches("https://")
         .trim_start_matches("http://")
         .trim_end_matches('/');
+    let device_quick_section = format!(
+        r#"<section class="device-quick-card" aria-labelledby="device-quick-title"><div class="device-quick-head"><h2 id="device-quick-title">{title}</h2><span class="device-quick-badge">{badge}</span></div><p class="device-quick-desc">{desc}</p><form class="device-quick-form" method="get" action="/oauth/device"><label class="sr-only" for="home-device-code">{label}</label><input id="home-device-code" name="user_code" required maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"><button class="button primary" type="submit">{submit} →</button></form></section>"#,
+        title = locale.pick("设备码快速授权", "Authorize a device"),
+        badge = locale.pick("8 位短码", "8-CHAR CODE"),
+        desc = locale.pick(
+            "输入终端或桌面端显示的 8 位设备码即可直接授权，或使用 SSMCP 安卓版扫码确认。",
+            "Enter the 8-character code shown on your terminal or desktop client, or scan the QR code with SSMCP Android."
+        ),
+        label = locale.pick("设备码", "Device code"),
+        submit = locale.pick("立即授权", "Authorize"),
+    );
     let install_section = install_bar(locale);
     let solutions_section = solutions_block(locale);
     let contact_section = contact_block(locale);
@@ -104,6 +115,7 @@ async fn index(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         intro = locale.pick("用 SSMCP 发布本地 MCP 服务、命令行工具、技能和文件。在 MCP 客户端连接 <code>/mcp</code>，也可以在网页上浏览挂载目录。", "Publish selected files, commands, skills and local MCP services. Connect your MCP client at <code>/mcp</code> or browse the authorized mounts."),
         browse = locale.pick("我的资源", "My Resources"),
         device_auth = locale.pick("设备码授权", "Device auth"),
+        device_quick_section = device_quick_section,
         quickstart = locale.pick("快速入门", "Quickstart"),
         rename_notice = manage::default_name_reminder(&app, subject.as_deref(), true),
         solutions_nav = locale.pick("解决方案", "Solutions"),
