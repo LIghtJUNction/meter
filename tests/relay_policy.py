@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -229,6 +230,302 @@ profile_handles = true'''
             assert "Fixture notice" in request(site, base, cookie=admin)[2]
 
 
+
+def internal_json(site, path, payload, *, meter_key=None, token=None):
+    connection = http.client.HTTPConnection("127.0.0.1", site.port, timeout=5)
+    headers = {"Content-Type": "application/json"}
+    if meter_key is not None:
+        headers["X-Meter-Key"] = meter_key
+    if token is not None:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        connection.request("POST", path, json.dumps(payload), headers)
+        with connection.getresponse() as reply:
+            raw = reply.read().decode()
+            parsed = json.loads(raw) if raw else None
+            return reply.status, parsed
+    finally:
+        connection.close()
+
+
+def approve_action(site, user_cookie, action_url, extra_fields=None):
+    path = urlsplit(action_url).path
+    status, _, page = request(site, path, cookie=user_cookie)
+    assert status == 200, (status, page)
+    match = re.search(r'name="csrf" value="([^"]+)"', page)
+    assert match, page
+    fields = {"csrf": match.group(1), "decision": "approve"}
+    if extra_fields:
+        fields.update(extra_fields)
+    status, _, body = request(site, path, cookie=user_cookie, origin=site.origin, fields=fields)
+    assert status == 200, (status, body)
+
+
+def check_access_and_sharing_errors(binary, root, keys):
+    user = signed_cookie(keys["TEST_SESSION"], "gh-web1", "github-456")
+    client_id = "a" * 64
+    meter_key = keys["TEST_INTERNAL"]
+    with relay(binary, root, keys, 'billing_mode = "free"') as site:
+        token = access_token(site, user)
+
+        # 401 structured errors on /internal/shares and /internal/access
+        status, body = internal_json(site, "/internal/shares", {"op": "index"})
+        assert status == 401 and body["code"] == "meter_auth_failed", (status, body)
+
+        status, body = internal_json(site, "/internal/access", {"op": "users"})
+        assert status == 401 and body["code"] == "meter_auth_failed", (status, body)
+
+        status, body = internal_json(site, "/internal/access", {"op": "users"}, meter_key=meter_key)
+        assert status == 401 and body["code"] == "authorization_header_invalid", (status, body)
+
+        status, body = internal_json(
+            site, "/internal/access", {"op": "users"}, meter_key=meter_key, token="invalid-token"
+        )
+        assert status == 401 and body["code"] == "bearer_token_invalid", (status, body)
+
+        # 404 for unknown share id
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": "b" * 32, "tail": "", "operation": "download"},
+            meter_key=meter_key,
+        )
+        assert status == 404 and body["code"] == "share_not_found", (status, body)
+
+        # Create anonymous unlisted single-file share via /internal/access + confirmation
+        status, created = internal_json(
+            site,
+            "/internal/access",
+            {
+                "op": "action",
+                "client": client_id,
+                "device": "light",
+                "path": "/docs/report.txt",
+                "action": {
+                    "kind": "grant",
+                    "visibility": "unlisted",
+                    "directory": False,
+                    "expires_in": 3600,
+                },
+            },
+            meter_key=meter_key,
+            token=token,
+        )
+        assert status == 200 and created["status"] == "human_action_required", (status, created)
+        approve_action(site, user, created["url"])
+        status, done = internal_json(
+            site,
+            "/internal/access",
+            {"op": "status", "action_id": created["action_id"]},
+            meter_key=meter_key,
+            token=token,
+        )
+        assert status == 200 and done["status"] == "completed", (status, done)
+        share_id = done["share_id"]
+
+        # 200 anonymous valid share link path
+        status, ok = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": share_id, "tail": "", "operation": "download"},
+            meter_key=meter_key,
+        )
+        assert status == 200 and ok["anonymous"] is True and ok["visibility"] == "unlisted", (status, ok)
+
+        # 403 disallowed operation on anonymous read-only share
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": share_id, "tail": "", "operation": "write"},
+            meter_key=meter_key,
+        )
+        assert status == 403 and body["code"] == "share_operation_forbidden", (status, body)
+
+        # 409 directory/file kind conflicts on single-file share
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": share_id, "tail": "", "operation": "download", "directory": True},
+            meter_key=meter_key,
+        )
+        assert status == 409 and body["code"] == "share_kind_conflict", (status, body)
+
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": share_id, "tail": "/child", "operation": "download"},
+            meter_key=meter_key,
+        )
+        assert status == 409 and body["code"] == "share_kind_conflict", (status, body)
+
+        # 423 node_offline on live share
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": share_id, "tail": "", "operation": "download", "node_online": False},
+            meter_key=meter_key,
+        )
+        assert status == 423 and body["code"] == "node_offline", (status, body)
+
+        # Password-lock the shared file -> 423 resource_locked
+        status, lock_act = internal_json(
+            site,
+            "/internal/access",
+            {
+                "op": "action",
+                "client": client_id,
+                "device": "light",
+                "path": "/docs/report.txt",
+                "action": {"kind": "set_password"},
+            },
+            meter_key=meter_key,
+            token=token,
+        )
+        assert status == 200, (status, lock_act)
+        approve_action(
+            site,
+            user,
+            lock_act["url"],
+            {"password": "correct-horse-battery", "repeat_password": "correct-horse-battery"},
+        )
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": share_id, "tail": "", "operation": "download"},
+            meter_key=meter_key,
+        )
+        assert status == 423 and body["code"] == "resource_locked", (status, body)
+
+        # Remove password lock -> 200 again
+        status, unlock_act = internal_json(
+            site,
+            "/internal/access",
+            {
+                "op": "action",
+                "client": client_id,
+                "device": "light",
+                "path": "/docs/report.txt",
+                "action": {"kind": "remove_password"},
+            },
+            meter_key=meter_key,
+            token=token,
+        )
+        assert status == 200, (status, unlock_act)
+        approve_action(site, user, unlock_act["url"])
+        status, ok = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": share_id, "tail": "", "operation": "download"},
+            meter_key=meter_key,
+        )
+        assert status == 200 and ok["anonymous"] is True, (status, ok)
+
+        # Revoke share -> 403 share_revoked (distinct from 404 share_not_found)
+        status, rev_act = internal_json(
+            site,
+            "/internal/access",
+            {
+                "op": "action",
+                "client": client_id,
+                "device": "light",
+                "path": "/docs/report.txt",
+                "action": {"kind": "revoke_link", "share_id": share_id},
+            },
+            meter_key=meter_key,
+            token=token,
+        )
+        assert status == 200, (status, rev_act)
+        approve_action(site, user, rev_act["url"])
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": share_id, "tail": "", "operation": "download"},
+            meter_key=meter_key,
+        )
+        assert status == 403 and body["code"] == "share_revoked", (status, body)
+
+        # Short-lived share expiry -> 403 share_expired
+        status, exp_act = internal_json(
+            site,
+            "/internal/access",
+            {
+                "op": "action",
+                "client": client_id,
+                "device": "light",
+                "path": "/docs/report.txt",
+                "action": {
+                    "kind": "grant",
+                    "visibility": "unlisted",
+                    "directory": False,
+                    "expires_in": 1,
+                },
+            },
+            meter_key=meter_key,
+            token=token,
+        )
+        assert status == 200, (status, exp_act)
+        approve_action(site, user, exp_act["url"])
+        status, exp_done = internal_json(
+            site,
+            "/internal/access",
+            {"op": "status", "action_id": exp_act["action_id"]},
+            meter_key=meter_key,
+            token=token,
+        )
+        exp_id = exp_done["share_id"]
+        time.sleep(2.1)
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": exp_id, "tail": "", "operation": "download"},
+            meter_key=meter_key,
+        )
+        assert status == 403 and body["code"] == "share_expired", (status, body)
+
+        # Directory share root kind conflict -> 409 share_kind_conflict
+        status, dir_act = internal_json(
+            site,
+            "/internal/access",
+            {
+                "op": "action",
+                "client": client_id,
+                "device": "light",
+                "path": "/docs",
+                "action": {
+                    "kind": "grant",
+                    "visibility": "public",
+                    "directory": True,
+                    "expires_in": 3600,
+                },
+            },
+            meter_key=meter_key,
+            token=token,
+        )
+        assert status == 200, (status, dir_act)
+        approve_action(site, user, dir_act["url"])
+        status, dir_done = internal_json(
+            site,
+            "/internal/access",
+            {"op": "status", "action_id": dir_act["action_id"]},
+            meter_key=meter_key,
+            token=token,
+        )
+        dir_id = dir_done["share_id"]
+        status, ok = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": dir_id, "tail": "", "operation": "download", "directory": True},
+            meter_key=meter_key,
+        )
+        assert status == 200 and ok["visibility"] == "public", (status, ok)
+        status, body = internal_json(
+            site,
+            "/internal/shares",
+            {"op": "check", "id": dir_id, "tail": "", "operation": "download", "directory": False},
+            meter_key=meter_key,
+        )
+        assert status == 409 and body["code"] == "share_kind_conflict", (status, body)
+
 def main(binary):
     keys = {name: os.urandom(32).hex() for name in
             ("TEST_SESSION", "TEST_RECEIVER", "TEST_INTERNAL", "TEST_GITHUB", "TEST_WALLET")}
@@ -272,6 +569,9 @@ max_gb_per_order = 10'''
         hosted = root / "hosted"
         hosted.mkdir()
         check_oidc(binary, hosted, keys)
+        sharing_root = root / "sharing"
+        sharing_root.mkdir()
+        check_access_and_sharing_errors(binary, sharing_root, keys)
     print("PASS four billing modes, relay discovery, quota/free transitions, startup conflicts, GitHub and OIDC roles")
 
 

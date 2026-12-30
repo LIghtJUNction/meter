@@ -143,6 +143,16 @@ impl Default for Policy {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ExportDenial {
+    Invalid,
+    Expired,
+    OutOfScope,
+    KindConflict,
+    Locked,
+    Forbidden,
+}
+
 #[derive(Clone, Default)]
 struct State {
     revision: u64,
@@ -150,6 +160,7 @@ struct State {
     rules: BTreeMap<Resource, Policy>,
     exports: BTreeMap<String, Export>,
     retired: BTreeMap<String, (String, u64)>,
+    revoked_exports: BTreeMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -163,6 +174,8 @@ struct DiskState {
     exports: BTreeMap<String, Export>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retired: BTreeMap<String, (String, u64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    revoked_exports: BTreeMap<String, u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -328,12 +341,15 @@ impl Store {
                     || disk.exports.iter().any(|(id, link)| {
                         !super::valid_id(id) || !valid_resource(&link.root) || !link.valid()
                     })
+                    || disk.revoked_exports.len() > MAX_RULES
+                    || disk.revoked_exports.keys().any(|id| !super::valid_id(id))
                 {
                     return Err(invalid("invalid file share"));
                 }
                 let mut state = State {
                     exports: disk.exports,
                     retired: disk.retired,
+                    revoked_exports: disk.revoked_exports,
                     revision: disk.revision,
                     visible: disk.visible,
                     rules: BTreeMap::new(),
@@ -363,6 +379,10 @@ impl Store {
 
     pub(super) fn exports(&self) -> &BTreeMap<String, Export> {
         &self.state.exports
+    }
+
+    pub(super) fn is_revoked_export(&self, id: &str) -> bool {
+        self.state.revoked_exports.contains_key(id)
     }
 
     pub(super) fn stage_object(&mut self, object: &super::snapshot::Object) -> crate::Result<()> {
@@ -450,6 +470,7 @@ impl Store {
                 x.active()
                     && !(x.root == *root && link.subject.is_some() && x.subject == link.subject)
             });
+            next.revoked_exports.remove(id);
             if next.exports.len() >= MAX_RULES
                 || next
                     .exports
@@ -463,38 +484,69 @@ impl Store {
             }
         } else if next.exports.remove(id).is_none_or(|x| x.root != *root) {
             return Err(invalid("no matching share"));
+        } else {
+            if next.revoked_exports.len() >= MAX_RULES
+                && let Some(oldest) = next
+                    .revoked_exports
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(key, _)| key.clone())
+            {
+                next.revoked_exports.remove(&oldest);
+            }
+            next.revoked_exports
+                .insert(id.to_owned(), crate::commerce::now());
         }
         self.commit(next)?;
         Ok(())
     }
 
     pub(super) fn export_allowed(&self, link: &Export, target: &Resource, directory: bool) -> bool {
-        if !link.valid()
-            || !link.active()
-            || !same_namespace(&link.root, target)
-            || !contains_path(&link.root.path, &target.path)
-            || (link.root == *target && directory != link.directory)
+        self.check_export(link, target, directory).is_ok()
+    }
+
+    pub(super) fn check_export(
+        &self,
+        link: &Export,
+        target: &Resource,
+        directory: bool,
+    ) -> std::result::Result<(), ExportDenial> {
+        if !link.valid() {
+            return Err(ExportDenial::Invalid);
+        }
+        if !link.active() {
+            return Err(ExportDenial::Expired);
+        }
+        if !same_namespace(&link.root, target) || !contains_path(&link.root.path, &target.path) {
+            return Err(ExportDenial::OutOfScope);
+        }
+        if (link.root == *target && directory != link.directory)
             || (!link.directory && target != &link.root)
         {
-            return false;
+            return Err(ExportDenial::KindConflict);
         }
         // Active grants never inherit down a directory. The owner must retain
         // the corresponding permission at use time, including parent access
         // for atomic file replacement. No create right is delegated to peers.
         if link.rights() == "--x" {
+            if target != &link.root || directory {
+                return Err(ExportDenial::KindConflict);
+            }
             let decision = self.check(&target.owner, "external-share", target, Operation::Exec);
-            return target == &link.root
-                && !directory
-                && decision.allowed
-                && decision.exec_allowed
-                && decision.locked.is_none();
+            if decision.locked.is_some() {
+                return Err(ExportDenial::Locked);
+            }
+            if !decision.allowed || !decision.exec_allowed {
+                return Err(ExportDenial::Forbidden);
+            }
+            return Ok(());
         }
         if link.rights() == "rw-" {
             if target != &link.root || directory {
-                return false;
+                return Err(ExportDenial::KindConflict);
             }
             let Some((base, _)) = target.path.rsplit_once('/') else {
-                return false;
+                return Err(ExportDenial::OutOfScope);
             };
             let parent = Resource {
                 path: if base.is_empty() {
@@ -506,8 +558,11 @@ impl Store {
             };
             for (node, op) in [(target, Operation::Write), (&parent, Operation::Create)] {
                 let d = self.check(&target.owner, "external-share", node, op);
-                if !d.allowed || d.locked.is_some() {
-                    return false;
+                if d.locked.is_some() {
+                    return Err(ExportDenial::Locked);
+                }
+                if !d.allowed {
+                    return Err(ExportDenial::Forbidden);
                 }
             }
         }
@@ -521,15 +576,17 @@ impl Store {
                 Operation::Read
             },
         );
+        if decision.locked.is_some() {
+            return Err(ExportDenial::Locked);
+        }
         if !decision.allowed
-            || decision.locked.is_some()
             || decision.permissions & 4 == 0
             || (directory && decision.permissions & 1 == 0)
         {
-            return false;
+            return Err(ExportDenial::Forbidden);
         }
         // A separately restricted descendant must never inherit a broader directory export.
-        ancestors(target)
+        let allowed = ancestors(target)
             .iter()
             .filter(|r| r.path != link.root.path && contains_path(&link.root.path, &r.path))
             .all(|r| {
@@ -542,7 +599,11 @@ impl Store {
                     .rules
                     .get(r)
                     .is_none_or(|p| p.grant_mask & required == required)
-            })
+            });
+        if !allowed {
+            return Err(ExportDenial::Forbidden);
+        }
+        Ok(())
     }
 
     /// List only the authenticated owner's explicit grants. Bounded, ordered
@@ -1169,6 +1230,7 @@ impl Store {
             revision: next.revision,
             exports: next.exports.clone(),
             retired: next.retired.clone(),
+            revoked_exports: next.revoked_exports.clone(),
             visible: next.visible.clone(),
             rules: next
                 .rules
@@ -2159,5 +2221,78 @@ mod tests {
         assert!(Store::open(&directory.1).is_err());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Store::open(&directory.1).is_err());
+    }
+
+    #[test]
+    fn check_export_distinguishes_kind_conflict_lock_expiry_and_revocation() {
+        use serde_json::json;
+        let fixture = TestDirectory::new();
+        let target = resource("/docs/file.txt");
+        let mut store = fixture.store();
+        let link: Export = serde_json::from_value(json!({
+            "root": target,
+            "directory": false,
+            "visibility": "unlisted",
+            "expires": 0
+        }))
+        .unwrap();
+        let id = crate::random().unwrap();
+        store
+            .change_export("owner", &target, store.revision(), &id, Some(link.clone()))
+            .unwrap();
+        assert_eq!(store.check_export(&link, &target, false), Ok(()));
+        assert_eq!(
+            store.check_export(&link, &target, true),
+            Err(ExportDenial::KindConflict)
+        );
+        assert_eq!(
+            store.check_export(&link, &resource("/docs/file.txt/sub"), false),
+            Err(ExportDenial::KindConflict)
+        );
+        assert_eq!(
+            store.check_export(&link, &resource("/other/file.txt"), false),
+            Err(ExportDenial::OutOfScope)
+        );
+
+        // Password lock surfaces ExportDenial::Locked
+        store
+            .set_password(
+                "owner",
+                &target,
+                "correct horse battery staple",
+                store.revision(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.check_export(&link, &target, false),
+            Err(ExportDenial::Locked)
+        );
+        store
+            .remove_password("owner", &target, store.revision())
+            .unwrap();
+        assert_eq!(store.check_export(&link, &target, false), Ok(()));
+
+        // Expired export surfaces ExportDenial::Expired
+        let expired: Export = serde_json::from_value(json!({
+            "root": target,
+            "directory": false,
+            "visibility": "unlisted",
+            "expires": 1
+        }))
+        .unwrap();
+        assert_eq!(
+            store.check_export(&expired, &target, false),
+            Err(ExportDenial::Expired)
+        );
+
+        // Revocation persists across store reload
+        store
+            .change_export("owner", &target, store.revision(), &id, None)
+            .unwrap();
+        assert!(store.is_revoked_export(&id));
+        drop(store);
+        let reloaded = fixture.store();
+        assert!(reloaded.is_revoked_export(&id));
+        assert!(!reloaded.is_revoked_export(&"0".repeat(32)));
     }
 }

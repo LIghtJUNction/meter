@@ -34,6 +34,130 @@ const MAX_ACTIONS: usize = 4096;
 const MAX_ACCOUNT_ACTIONS: usize = 64;
 const RETURN_COOKIE: &str = "__Host-meter-access-return";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ApiError {
+    pub(super) status: StatusCode,
+    pub(super) code: &'static str,
+    pub(super) detail: String,
+}
+
+pub(super) type ApiResult<T> = std::result::Result<T, ApiError>;
+
+impl ApiError {
+    pub(super) fn new(status: StatusCode, code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    pub(super) fn bad_request(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, detail)
+    }
+
+    pub(super) fn unauthorized(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, code, detail)
+    }
+
+    pub(super) fn forbidden(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, code, detail)
+    }
+
+    pub(super) fn not_found(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, code, detail)
+    }
+
+    pub(super) fn conflict(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, detail)
+    }
+
+    pub(super) fn locked(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::LOCKED, code, detail)
+    }
+
+    pub(super) fn too_many_requests(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, code, detail)
+    }
+
+    pub(super) fn unavailable(code: &'static str, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, code, detail)
+    }
+}
+
+impl From<StatusCode> for ApiError {
+    fn from(status: StatusCode) -> Self {
+        let code = match status {
+            StatusCode::BAD_REQUEST => "bad_request",
+            StatusCode::UNAUTHORIZED => "unauthorized",
+            StatusCode::PAYMENT_REQUIRED => "quota_exceeded",
+            StatusCode::FORBIDDEN => "forbidden",
+            StatusCode::NOT_FOUND => "not_found",
+            StatusCode::CONFLICT => "conflict",
+            StatusCode::GONE => "gone",
+            StatusCode::LOCKED => "resource_locked",
+            StatusCode::TOO_MANY_REQUESTS => "too_many_requests",
+            StatusCode::SERVICE_UNAVAILABLE => "service_unavailable",
+            _ => "internal_error",
+        };
+        let detail = status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_owned();
+        Self::new(status, code, detail)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({
+                "status": self.status.as_u16(),
+                "code": self.code,
+                "detail": self.detail,
+            })),
+        )
+            .into_response()
+    }
+}
+
+pub(super) fn map_action_error(err: Box<dyn std::error::Error + Send + Sync>) -> ApiError {
+    let message = err.to_string();
+    match message.as_str() {
+        "multiple shares, specify share_id" => {
+            ApiError::conflict("ambiguous_share_revoke", message)
+        }
+        "share resource kind conflict" => ApiError::conflict("share_kind_conflict", message),
+        "resource permissions changed; create a new request" => {
+            ApiError::conflict("policy_revision_conflict", message)
+        }
+        "share not found" => ApiError::not_found("share_not_found", message),
+        "resource is password-locked" => ApiError::locked("resource_locked", message),
+        "only the resource owner may change access" | "resource access denied" => {
+            ApiError::forbidden("action_forbidden", message)
+        }
+        "too many pending actions" => {
+            ApiError::too_many_requests("too_many_pending_actions", message)
+        }
+        _ => ApiError::bad_request("invalid_action", message),
+    }
+}
+
+pub(super) fn resolve_owner_api(
+    app: &App,
+    actor: &str,
+    name: Option<&str>,
+) -> ApiResult<(String, String)> {
+    owner(app, actor, name).map_err(|status| match status {
+        StatusCode::NOT_FOUND => ApiError::not_found("owner_not_found", "target account not found"),
+        StatusCode::SERVICE_UNAVAILABLE => {
+            ApiError::unavailable("directory_busy", "account directory is unavailable")
+        }
+        other => ApiError::from(other),
+    })
+}
+
 pub(super) struct State {
     store: Store,
     teams: teams::Teams,
@@ -938,25 +1062,48 @@ async fn internal(
     headers: HeaderMap,
     Json(query): Json<AccessRequest>,
 ) -> Response {
-    if !app.verify_meter(&headers) || headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if !app.verify_meter(&headers) {
+        return ApiError::unauthorized(
+            "meter_auth_failed",
+            "missing or invalid internal meter key",
+        )
+        .into_response();
+    }
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+        return ApiError::unauthorized(
+            "authorization_header_invalid",
+            "exactly one Authorization header is required",
+        )
+        .into_response();
     }
     if mcp_oauth_bearer_is_workload(&headers) {
-        let Some(grant) = app
-            .workload(&headers)
-            .filter(|grant| app.allowed(&grant.owner))
-        else {
-            return StatusCode::UNAUTHORIZED.into_response();
+        let Some(grant) = app.workload(&headers) else {
+            return ApiError::unauthorized(
+                "workload_token_invalid",
+                "workload bearer token is invalid or expired",
+            )
+            .into_response();
         };
+        if !app.allowed(&grant.owner) {
+            return ApiError::unauthorized(
+                "account_disabled",
+                "workload owner account is disabled",
+            )
+            .into_response();
+        }
         return match tokio::task::spawn_blocking(move || process_workload(&app, &grant, query))
             .await
         {
             Ok(Ok(value)) => Json(value).into_response(),
-            Ok(Err(status)) => status.into_response(),
-            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Ok(Err(err)) => err.into_response(),
+            Err(_) => ApiError::unavailable(
+                "access_worker_unavailable",
+                "access worker failed to execute request",
+            )
+            .into_response(),
         };
     }
-    let subject = headers
+    let Some(verified) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.split_once(' '))
@@ -964,42 +1111,59 @@ async fn internal(
         .and_then(|(_, token)| app.receiver.verify(token))
         .filter(|(kind, _)| *kind == "gh-oauth1")
         .and_then(|(_, value)| value.split_once('~'))
-        .filter(|(_, grant)| {
-            grant
-                .split_once('~')
-                .is_some_and(|(scope, _)| scope == "mcp")
-        })
-        .map(|(subject, _)| subject.to_owned())
-        .filter(|subject| app.allowed(subject));
-    let Some(subject) = subject else {
-        return StatusCode::UNAUTHORIZED.into_response();
+    else {
+        return ApiError::unauthorized("bearer_token_invalid", "invalid or expired bearer token")
+            .into_response();
     };
+    let (subject_str, grant) = verified;
+    if !grant
+        .split_once('~')
+        .is_some_and(|(scope, _)| scope == "mcp")
+    {
+        return ApiError::unauthorized(
+            "insufficient_scope",
+            "bearer token lacks required mcp scope",
+        )
+        .into_response();
+    }
+    let subject = subject_str.to_owned();
+    if !app.allowed(&subject) {
+        return ApiError::unauthorized("account_disabled", "account is disabled").into_response();
+    }
     if query.op == "federate" {
         return match peer::outbound(&app, &subject, query.action.unwrap_or_default()).await {
             Ok(result) => Json(result).into_response(),
-            Err(status) => status.into_response(),
+            Err(status) => ApiError::from(status).into_response(),
         };
     }
     if query.op == "action"
         && let Some(raw) = query.action.as_ref()
     {
         if raw["kind"] == "publish" {
-            return StatusCode::BAD_REQUEST.into_response();
+            return ApiError::bad_request(
+                "invalid_action_kind",
+                "publish cannot be submitted directly; use grant with visibility",
+            )
+            .into_response();
         }
         if let Ok(spec) = serde_json::from_value::<ActionSpec>(raw.clone())
             && sharing::external(&spec)
         {
             return match sharing::action(&app, &subject, &query, spec).await {
                 Ok(value) => Json(value).into_response(),
-                Err(status) => status.into_response(),
+                Err(err) => err.into_response(),
             };
         }
     }
     let result = tokio::task::spawn_blocking(move || process(&app, &subject, query)).await;
     match result {
         Ok(Ok(value)) => Json(value).into_response(),
-        Ok(Err(status)) => status.into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => ApiError::unavailable(
+            "access_worker_unavailable",
+            "access worker failed to execute request",
+        )
+        .into_response(),
     }
 }
 
@@ -1011,16 +1175,19 @@ fn process_workload(
     app: &App,
     grant: &crate::wag::Authorization,
     query: AccessRequest,
-) -> std::result::Result<Value, StatusCode> {
-    let (owner, name) = owner(app, &grant.owner, query.owner.as_deref())?;
+) -> ApiResult<Value> {
+    let (owner, name) = resolve_owner_api(app, &grant.owner, query.owner.as_deref())?;
     if owner != grant.owner {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(ApiError::forbidden(
+            "workload_owner_mismatch",
+            "workload credential cannot access another owner's namespace",
+        ));
     }
     let client = query
         .client
         .as_deref()
         .filter(|value| valid_client(value))
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or_else(|| ApiError::bad_request("invalid_client_id", "valid client id is required"))?;
     if query.op == "resolve" {
         return Ok(json!({"owner_key":receiver_key(&owner),"name":name,"is_owner":false}));
     }
@@ -1031,20 +1198,25 @@ fn process_workload(
     }
     // Workload credentials cannot approve changes, manage sharing or inspect human actions.
     if !matches!(query.op.as_str(), "check" | "decorate") {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(ApiError::forbidden(
+            "workload_operation_forbidden",
+            "workload credentials only permit resolve, users, check, and decorate operations",
+        ));
     }
     let resource = Resource {
         owner: owner.clone(),
         device: query.device.unwrap_or_else(|| "default".into()),
         path: query.path.unwrap_or_else(|| "/".into()),
     };
-    let state = app
-        .access
-        .lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let state = app.access.lock().map_err(|_| {
+        ApiError::unavailable("access_store_busy", "access state lock is unavailable")
+    })?;
     if query.op == "decorate" {
         if query.entries.len() > 4096 {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(ApiError::bad_request(
+                "entries_limit_exceeded",
+                "entries list exceeds maximum of 4096 items",
+            ));
         }
         let mut entries = Vec::new();
         for mut entry in query.entries {
@@ -1087,8 +1259,12 @@ fn process_workload(
         }
         return Ok(json!({"entries":entries}));
     }
-    let permission_name = query.permission.as_deref().ok_or(StatusCode::BAD_REQUEST)?;
-    let permission = operation(permission_name).ok_or(StatusCode::BAD_REQUEST)?;
+    let permission_name = query
+        .permission
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("missing_permission", "permission is required"))?;
+    let permission = operation(permission_name)
+        .ok_or_else(|| ApiError::bad_request("invalid_permission", "unsupported permission"))?;
     let decision = state.store.check(&owner, client, &resource, permission);
     let allowed =
         decision.allowed && grant.allows(&resource.device, &resource.path, permission_name);
@@ -1174,46 +1350,46 @@ fn recipient_snapshot_valid(directory: &crate::accounts::Directory, action: &Act
         .all(|(name, subject)| directory.matches_name(subject, name))
 }
 
-fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<Value, StatusCode> {
+fn process(app: &App, actor: &str, query: AccessRequest) -> ApiResult<Value> {
     if query.op == "context" {
         if query.owner.is_some() || query.device.is_some() {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(ApiError::forbidden(
+                "context_scope_forbidden",
+                "context lookup cannot specify owner or device",
+            ));
         }
-        return crate::context::lookup(
-            app,
-            actor,
-            query.path.as_deref().ok_or(StatusCode::BAD_REQUEST)?,
-        );
+        let path = query
+            .path
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("missing_path", "path is required"))?;
+        return crate::context::lookup(app, actor, path).map_err(ApiError::from);
     }
     if matches!(
         query.op.as_str(),
         "workspace" | "collaboration" | "inbox" | "cancel"
     ) {
-        return collaboration::process(app, actor, &query);
+        return collaboration::process(app, actor, &query).map_err(ApiError::from);
     }
     if query.op == "status" {
-        let state = app
-            .access
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let state = app.access.lock().map_err(|_| {
+            ApiError::unavailable("access_store_busy", "access state lock is unavailable")
+        })?;
         let action = query
             .action_id
             .as_ref()
             .and_then(|id| state.actions.get(id))
             .filter(|action| action.requester == actor)
-            .ok_or(StatusCode::NOT_FOUND)?;
+            .ok_or_else(|| ApiError::not_found("action_not_found", "pending action not found"))?;
         return Ok(sharing::result(app, action, status_reply(action)));
     }
-    let (owner, name) = owner(app, actor, query.owner.as_deref())?;
-    let mut state = app
-        .access
-        .lock()
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (owner, name) = resolve_owner_api(app, actor, query.owner.as_deref())?;
+    let mut state = app.access.lock().map_err(|_| {
+        ApiError::unavailable("access_store_busy", "access state lock is unavailable")
+    })?;
     if query.op == "users" {
-        let directory = app
-            .directory
-            .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let directory = app.directory.lock().map_err(|_| {
+            ApiError::unavailable("directory_busy", "account directory is unavailable")
+        })?;
         let mut users = if app.hosted_admin() {
             directory.access_names()
         } else {
@@ -1253,17 +1429,22 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
         .client
         .as_deref()
         .filter(|client| valid_client(client))
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or_else(|| ApiError::bad_request("invalid_client_id", "valid client id is required"))?;
     if query.op == "action" {
-        let spec =
-            serde_json::from_value::<ActionSpec>(query.action.ok_or(StatusCode::BAD_REQUEST)?)
-                .map_err(|_| StatusCode::BAD_REQUEST)?;
+        let raw_action = query
+            .action
+            .ok_or_else(|| ApiError::bad_request("missing_action", "action payload is required"))?;
+        let spec = serde_json::from_value::<ActionSpec>(raw_action)
+            .map_err(|_| ApiError::bad_request("invalid_action", "malformed action payload"))?;
         return new_action(app, &mut state, actor, client, resource, name, spec)
-            .map_err(|_| StatusCode::BAD_REQUEST);
+            .map_err(map_action_error);
     }
     if query.op == "decorate" {
         if query.entries.len() > 4096 {
-            return Err(StatusCode::BAD_REQUEST);
+            return Err(ApiError::bad_request(
+                "entries_limit_exceeded",
+                "entries list exceeds maximum of 4096 items",
+            ));
         }
         let mut entries = Vec::new();
         for mut entry in query.entries {
@@ -1310,20 +1491,28 @@ fn process(app: &App, actor: &str, query: AccessRequest) -> std::result::Result<
         return Ok(json!({"entries":entries}));
     }
     if query.op != "check" {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(ApiError::bad_request(
+            "invalid_op",
+            "unsupported access operation",
+        ));
     }
     let permission = query
         .permission
         .as_deref()
         .and_then(operation)
-        .ok_or(StatusCode::BAD_REQUEST)?;
+        .ok_or_else(|| ApiError::bad_request("invalid_permission", "unsupported permission"))?;
     let decision = state.store.check(actor, client, &resource, permission);
     let mut result = json!({"allowed":decision.allowed,"locked":decision.locked.is_some(),"reason":decision.reason,
         "mode":format!("{:04o}",decision.mode),"permissions":decision.permissions,"exec_allowed":decision.exec_allowed,
         "owner_key":receiver_key(&owner),"name":name,"is_owner":owner==actor});
     if let Some(locked) = unlock_target(&decision, permission) {
-        let action = pending_unlock(app, &mut state, actor, client, locked, name)
-            .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+        let action =
+            pending_unlock(app, &mut state, actor, client, locked, name).map_err(|_| {
+                ApiError::too_many_requests(
+                    "too_many_pending_actions",
+                    "too many pending unlock actions",
+                )
+            })?;
         for field in ["status", "action_id", "url", "expires_at", "summary"] {
             result[field] = action[field].clone();
         }
