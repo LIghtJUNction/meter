@@ -213,7 +213,7 @@ async fn bounded(mut response: reqwest::Response, max: usize) -> Http<Vec<u8>> {
 
 pub(super) async fn read(app: &App, q: &Value) -> Http<Value> {
     let _slot = READERS.try_acquire().map_err(|_| BUSY)?;
-    let (_, info) = sharing::authorize(app, q)?;
+    let (_, info) = sharing::authorize(app, q).map_err(|e| e.status)?;
     let bucket = configured().ok_or(BUSY)?;
     let object = {
         let state = app.access.lock().map_err(|_| BUSY)?;
@@ -252,7 +252,7 @@ pub(super) async fn read(app: &App, q: &Value) -> Http<Value> {
     if &hash(&bytes) != expected || info["snapshot_size"] != object.size {
         return Err(BUSY);
     }
-    sharing::authorize(app, q)?;
+    sharing::authorize(app, q).map_err(|e| e.status)?;
     Ok(json!({"data": BASE64.encode(&bytes)}))
 }
 

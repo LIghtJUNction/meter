@@ -1,10 +1,53 @@
 //! Live native shares never store an account credential.
 use super::*;
 use serde::Serialize;
-type Http<T> = std::result::Result<T, StatusCode>;
-const MISSING: StatusCode = StatusCode::NOT_FOUND;
-const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const BUSY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
+
+fn export_denial_error(denial: store::ExportDenial) -> ApiError {
+    match denial {
+        store::ExportDenial::Locked => ApiError::locked(
+            "resource_locked",
+            "resource is password-locked and unavailable via share link",
+        ),
+        store::ExportDenial::KindConflict => ApiError::conflict(
+            "share_kind_conflict",
+            "share resource kind conflicts between file and directory",
+        ),
+        store::ExportDenial::Expired => {
+            ApiError::forbidden("share_expired", "share link has expired")
+        }
+        store::ExportDenial::Forbidden => ApiError::forbidden(
+            "share_permission_denied",
+            "resource permissions do not allow this share",
+        ),
+        store::ExportDenial::OutOfScope => ApiError::not_found(
+            "share_path_not_found",
+            "requested path is outside share scope",
+        ),
+        store::ExportDenial::Invalid => {
+            ApiError::forbidden("share_invalid", "share definition is invalid")
+        }
+    }
+}
+
+fn denial_priority(denial: store::ExportDenial) -> u8 {
+    match denial {
+        store::ExportDenial::Locked => 5,
+        store::ExportDenial::Expired => 4,
+        store::ExportDenial::Forbidden => 3,
+        store::ExportDenial::KindConflict => 2,
+        store::ExportDenial::OutOfScope => 1,
+        store::ExportDenial::Invalid => 0,
+    }
+}
+
+fn pick_export_denial(a: store::ExportDenial, b: store::ExportDenial) -> store::ExportDenial {
+    if denial_priority(a) >= denial_priority(b) {
+        a
+    } else {
+        b
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -131,7 +174,7 @@ pub(super) fn external(spec: &ActionSpec) -> bool {
         || spec.user.as_deref().is_some_and(|s| s.contains('@'))
 }
 
-pub(super) async fn prepare(app: &App, actor: &str, mut spec: ActionSpec) -> Http<ActionSpec> {
+pub(super) async fn prepare(app: &App, actor: &str, mut spec: ActionSpec) -> ApiResult<ActionSpec> {
     let remote = spec.user.as_deref().filter(|name| name.contains('@'));
     if spec.snapshot == Some(true)
         && (spec.kind != "grant"
@@ -139,7 +182,10 @@ pub(super) async fn prepare(app: &App, actor: &str, mut spec: ActionSpec) -> Htt
             || !matches!(spec.permissions.as_deref(), None | Some("r--"))
             || !snapshot::enabled())
     {
-        return Err(BAD);
+        return Err(ApiError::bad_request(
+            "invalid_snapshot_share",
+            "snapshot shares require a single read-only file and enabled snapshot storage",
+        ));
     }
     if spec.group.is_some()
         || spec.mode.is_some()
@@ -148,38 +194,63 @@ pub(super) async fn prepare(app: &App, actor: &str, mut spec: ActionSpec) -> Htt
         || !spec.choices.is_empty()
         || (spec.sha256.is_some() && (spec.kind != "grant" || remote.is_none()))
     {
-        return Err(BAD);
+        return Err(ApiError::bad_request(
+            "invalid_share_spec",
+            "unexpected fields in share action specification",
+        ));
     }
     match spec.kind.as_str() {
         "grant" if spec.share_id.is_none() => {
             if let Some(name) = remote {
+                let directory = spec.directory.ok_or_else(|| {
+                    ApiError::bad_request("missing_directory_flag", "directory flag is required")
+                })?;
+                let permissions = spec.permissions.as_deref().ok_or_else(|| {
+                    ApiError::bad_request("missing_permissions", "permissions are required")
+                })?;
                 if spec.visibility.is_some()
-                    || !valid_rights(
-                        spec.directory.ok_or(BAD)?,
-                        spec.permissions.as_deref().ok_or(BAD)?,
-                        spec.sha256.as_deref(),
-                    )
+                    || !valid_rights(directory, permissions, spec.sha256.as_deref())
                 {
-                    return Err(BAD);
+                    return Err(ApiError::bad_request(
+                        "invalid_share_rights",
+                        "invalid permissions or visibility for cross-site share",
+                    ));
                 }
-                spec.remote_id = Some(peer::resolve(app, actor, name).await?);
+                spec.remote_id = Some(
+                    peer::resolve(app, actor, name)
+                        .await
+                        .map_err(ApiError::from)?,
+                );
                 spec.visibility = Some("restricted".into());
             } else if spec.user.is_some()
                 || !matches!(spec.visibility.as_deref(), Some("public" | "unlisted"))
                 || spec.permissions.is_some()
             {
-                return Err(BAD);
+                return Err(ApiError::bad_request(
+                    "invalid_share_visibility",
+                    "public/unlisted shares cannot set recipient or custom permissions",
+                ));
             }
             if spec.expires_in.is_some_and(|s| s > 31_536_000) {
-                return Err(BAD);
+                return Err(ApiError::bad_request(
+                    "invalid_expiry",
+                    "share expiry cannot exceed 365 days",
+                ));
             }
             spec.expires_in.get_or_insert(86_400);
             spec.kind = "publish".into();
-            spec.share_id = Some(crate::random().map_err(|_| BUSY)?);
+            spec.share_id = Some(crate::random().map_err(|_| {
+                ApiError::unavailable("random_unavailable", "failed to generate share id")
+            })?);
         }
         "revoke" if remote.is_some() && spec.share_id.is_none() => spec.kind = "revoke_link".into(),
         "revoke_link" if spec.share_id.as_deref().is_some_and(valid_id) && spec.user.is_none() => {}
-        _ => return Err(BAD),
+        _ => {
+            return Err(ApiError::bad_request(
+                "invalid_share_action",
+                "unsupported share action specification",
+            ));
+        }
     }
     Ok(spec)
 }
@@ -221,11 +292,15 @@ pub(super) fn pending(state: &State, root: &Resource, spec: &mut ActionSpec) -> 
         || spec.share_id.is_none()
         || spec.directory.is_none()
         || (link.subject.is_some() && spec.permissions.is_none())
-        || !state.store.export_allowed(&link, root, link.directory)
     {
         return Err("invalid share".into());
     }
-    Ok(())
+    match state.store.check_export(&link, root, link.directory) {
+        Ok(()) => Ok(()),
+        Err(store::ExportDenial::Locked) => Err("resource is password-locked".into()),
+        Err(store::ExportDenial::KindConflict) => Err("share resource kind conflict".into()),
+        Err(_) => Err("invalid share".into()),
+    }
 }
 pub(super) fn apply(state: &mut State, a: &Action) -> Result<()> {
     if a.spec.kind == "publish" && (a.spec.snapshot == Some(true)) != a.spec.object.is_some() {
@@ -463,31 +538,47 @@ pub(super) async fn action(
     actor: &str,
     q: &AccessRequest,
     spec: ActionSpec,
-) -> Http<Value> {
-    let (id, name) = owner(app, actor, q.owner.as_deref())?;
+) -> ApiResult<Value> {
+    let (id, name) = resolve_owner_api(app, actor, q.owner.as_deref())?;
     if id != actor {
-        return Err(MISSING);
+        return Err(ApiError::forbidden(
+            "share_owner_mismatch",
+            "only the resource owner may manage external shares",
+        ));
     }
     let resource = Resource {
         owner: id,
-        device: q.device.clone().ok_or(BAD)?,
-        path: q.path.clone().ok_or(BAD)?,
+        device: q
+            .device
+            .clone()
+            .ok_or_else(|| ApiError::bad_request("missing_device", "device is required"))?,
+        path: q
+            .path
+            .clone()
+            .ok_or_else(|| ApiError::bad_request("missing_path", "path is required"))?,
     };
     let spec = prepare(app, actor, spec).await?;
-    let mut state = app.access.lock().map_err(|_| BUSY)?;
+    let mut state = app.access.lock().map_err(|_| {
+        ApiError::unavailable("access_store_busy", "access state lock is unavailable")
+    })?;
     new_action(
         app,
         &mut state,
         actor,
-        q.client.as_deref().ok_or(BAD)?,
+        q.client
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("invalid_client_id", "client id is required"))?,
         resource,
         name,
         spec,
     )
-    .map_err(|_| BAD)
+    .map_err(map_action_error)
 }
-fn account(app: &App, name: &str) -> Http<String> {
-    let directory = app.directory.lock().map_err(|_| BUSY)?;
+fn account(app: &App, name: &str) -> ApiResult<String> {
+    let directory = app
+        .directory
+        .lock()
+        .map_err(|_| ApiError::unavailable("directory_busy", "account directory is unavailable"))?;
     directory
         .resolve_name(name)
         .or_else(|| {
@@ -496,10 +587,12 @@ fn account(app: &App, name: &str) -> Http<String> {
                 .contains_key(name)
                 .then(|| name.to_owned())
         })
-        .ok_or(MISSING)
+        .ok_or_else(|| ApiError::not_found("account_not_found", "target account does not exist"))
 }
-fn index(app: &App) -> Http<Value> {
-    let state = app.access.lock().map_err(|_| BUSY)?;
+fn index(app: &App) -> ApiResult<Value> {
+    let state = app.access.lock().map_err(|_| {
+        ApiError::unavailable("access_store_busy", "access state lock is unavailable")
+    })?;
     let entries: Vec<_> = state
         .store
         .exports()
@@ -513,12 +606,18 @@ fn index(app: &App) -> Http<Value> {
         .collect();
     Ok(json!({"entries":entries}))
 }
-fn inbound(app: &App, envelope: Value) -> Http<Value> {
-    let (id, _, request) = peer::incoming(app, envelope)?;
-    let operation = request["op"].as_str().ok_or(BAD)?;
-    let path = request["path"].as_str().ok_or(BAD)?;
+fn inbound(app: &App, envelope: Value) -> ApiResult<Value> {
+    let (id, _, request) = peer::incoming(app, envelope).map_err(ApiError::from)?;
+    let operation = request["op"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("missing_op", "inbound op is required"))?;
+    let path = request["path"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("missing_path", "inbound path is required"))?;
     if let Some(rest) = path.strip_prefix("/_shared/") {
-        let state = app.access.lock().map_err(|_| BUSY)?;
+        let state = app.access.lock().map_err(|_| {
+            ApiError::unavailable("access_store_busy", "access state lock is unavailable")
+        })?;
         let store = &state.store;
         let visible = |l: &Export| {
             l.subject.as_deref() == Some(&id)
@@ -534,7 +633,12 @@ fn inbound(app: &App, envelope: Value) -> Http<Value> {
                     let owner = app
                         .directory
                         .lock()
-                        .map_err(|_| BUSY)?
+                        .map_err(|_| {
+                            ApiError::unavailable(
+                                "directory_busy",
+                                "account directory is unavailable",
+                            )
+                        })?
                         .account(&l.root.owner)
                         .name();
                     let alias = format!("{}~{key}", l.name());
@@ -545,111 +649,314 @@ fn inbound(app: &App, envelope: Value) -> Http<Value> {
             return Ok(json!({"listing":node}));
         };
         let (first, tail) = relative.split_at(relative.find('/').unwrap_or(relative.len()));
-        let (name, key) = first.rsplit_once('~').ok_or(MISSING)?;
-        let _ = store
-            .exports()
-            .get(key)
-            .filter(|l| visible(l) && l.name() == name && l.permits(operation, tail))
-            .ok_or(MISSING)?;
+        let (name, key) = first
+            .rsplit_once('~')
+            .ok_or_else(|| ApiError::not_found("share_not_found", "invalid shared alias"))?;
+        let Some(link) = store.exports().get(key) else {
+            if store.is_revoked_export(key) {
+                return Err(ApiError::forbidden(
+                    "share_revoked",
+                    "share link has been revoked",
+                ));
+            }
+            return Err(ApiError::not_found(
+                "share_not_found",
+                "share link does not exist",
+            ));
+        };
+        if link.subject.as_deref() != Some(&id) {
+            return Err(ApiError::forbidden(
+                "share_subject_mismatch",
+                "caller subject does not match share recipient",
+            ));
+        }
+        if !link.active() {
+            return Err(ApiError::forbidden(
+                "share_expired",
+                "share link has expired",
+            ));
+        }
+        if !app.allowed(&link.root.owner) {
+            return Err(ApiError::forbidden(
+                "share_owner_disabled",
+                "share owner account is disabled",
+            ));
+        }
+        if link.name() != name {
+            return Err(ApiError::not_found(
+                "share_not_found",
+                "shared alias does not match export name",
+            ));
+        }
+        if !tail.is_empty() && !link.directory {
+            return Err(ApiError::conflict(
+                "share_kind_conflict",
+                "cannot access subpath on a single-file share",
+            ));
+        }
+        if let Err(denial) = store.check_export(link, &link.root, link.directory) {
+            return Err(export_denial_error(denial));
+        }
+        if !link.permits(operation, tail) {
+            return Err(ApiError::forbidden(
+                "share_operation_forbidden",
+                "operation is not permitted by this share link",
+            ));
+        }
         return Ok(json!({"id":key,"tail":tail,"request":request,"subject":id}));
     }
-    let mut parts = path.strip_prefix("/_users/").ok_or(BAD)?.splitn(3, '/');
-    let (name, site) = parts.next().and_then(|s| s.split_once('@')).ok_or(BAD)?;
+    let mut parts = path
+        .strip_prefix("/_users/")
+        .ok_or_else(|| ApiError::bad_request("invalid_path", "path must start with /_users/"))?
+        .splitn(3, '/');
+    let (name, site) = parts
+        .next()
+        .and_then(|s| s.split_once('@'))
+        .ok_or_else(|| {
+            ApiError::bad_request("invalid_user_address", "expected user@site segment")
+        })?;
     if site != authority(app) {
-        return Err(MISSING);
+        return Err(ApiError::not_found(
+            "site_not_found",
+            "target site does not match this authority",
+        ));
     }
     let subject = account(app, name)?;
     if !app.allowed(&subject) {
-        return Err(MISSING);
+        return Err(ApiError::forbidden(
+            "share_owner_disabled",
+            "target owner account is disabled",
+        ));
     }
-    let state = app.access.lock().map_err(|_| BUSY)?;
+    let state = app.access.lock().map_err(|_| {
+        ApiError::unavailable("access_store_busy", "access state lock is unavailable")
+    })?;
     if request["op"] == "resolve" {
         if name != subject && !state.store.visible(&subject) {
-            return Err(MISSING);
+            return Err(ApiError::not_found(
+                "account_not_found",
+                "target account is not discoverable",
+            ));
         }
         return Ok(json!({"identity":format!("{subject}@{site}")}));
     }
-    let device = parts.next().and_then(|s| s.strip_prefix('~')).ok_or(BAD)?;
+    let device = parts
+        .next()
+        .and_then(|s| s.strip_prefix('~'))
+        .ok_or_else(|| ApiError::bad_request("invalid_device", "expected ~device segment"))?;
     let target = Resource {
         owner: subject,
         device: device.into(),
-        path: format!("/{}", parts.next().ok_or(BAD)?),
+        path: format!(
+            "/{}",
+            parts.next().ok_or_else(|| ApiError::bad_request(
+                "missing_path",
+                "resource path is required"
+            ))?
+        ),
     };
     if !safe(&target.path) {
-        return Err(BAD);
+        return Err(ApiError::bad_request(
+            "invalid_target_path",
+            "resource path is not allowed",
+        ));
     }
-    let (key, l) = state
+    let mut best_match: Option<(&String, &Export)> = None;
+    let mut best_denial: Option<store::ExportDenial> = None;
+    for (key, link) in state
         .store
         .exports()
         .iter()
-        .filter(|(_, l)| {
-            l.subject.as_deref() == Some(&id)
-                && l.active()
-                && (state.store.export_allowed(l, &target, true)
-                    || state.store.export_allowed(l, &target, false))
-        })
-        .max_by_key(|(_, l)| l.root.path.len())
-        .ok_or(MISSING)?;
-    let tail = target.path.strip_prefix(&l.root.path).ok_or(MISSING)?;
+        .filter(|(_, l)| l.subject.as_deref() == Some(&id))
+    {
+        let dir_check = state.store.check_export(link, &target, true);
+        let file_check = state.store.check_export(link, &target, false);
+        if dir_check.is_ok() || file_check.is_ok() {
+            if best_match.is_none_or(|(_, prev)| link.root.path.len() > prev.root.path.len()) {
+                best_match = Some((key, link));
+            }
+        } else if let (Err(d_err), Err(f_err)) = (dir_check, file_check) {
+            let candidate = pick_export_denial(d_err, f_err);
+            if candidate != store::ExportDenial::OutOfScope {
+                best_denial = Some(match best_denial {
+                    Some(prev) => pick_export_denial(prev, candidate),
+                    None => candidate,
+                });
+            }
+        }
+    }
+    let Some((key, l)) = best_match else {
+        if let Some(denial) = best_denial {
+            return Err(export_denial_error(denial));
+        }
+        return Err(ApiError::not_found(
+            "share_not_found",
+            "no matching cross-site share found",
+        ));
+    };
+    let tail = target
+        .path
+        .strip_prefix(&l.root.path)
+        .ok_or_else(|| ApiError::not_found("share_path_not_found", "target outside share root"))?;
     if !l.permits(operation, tail) {
-        return Err(MISSING);
+        return Err(ApiError::forbidden(
+            "share_operation_forbidden",
+            "operation is not permitted by this share link",
+        ));
     }
     Ok(json!({"id":key,"tail":tail,"request":request,"subject":id}))
 }
 
-pub(super) fn authorize(app: &App, q: &Value) -> Http<(String, Value)> {
-    let id = q["id"].as_str().filter(|s| valid_id(s)).ok_or(MISSING)?;
-    let state = app.access.lock().map_err(|_| BUSY)?;
+pub(super) fn authorize(app: &App, q: &Value) -> ApiResult<(String, Value)> {
+    let id = q["id"]
+        .as_str()
+        .filter(|s| valid_id(s))
+        .ok_or_else(|| ApiError::not_found("share_not_found", "share link does not exist"))?;
+    let state = app.access.lock().map_err(|_| {
+        ApiError::unavailable("access_store_busy", "access state lock is unavailable")
+    })?;
     let store = &state.store;
-    let link = store.exports().get(id).ok_or(MISSING)?;
-    if !link.active()
-        || !app.allowed(&link.root.owner)
-        || link.subject.as_deref() != q["subject"].as_str()
-        || link.subject.as_deref().is_some_and(|s| {
-            s.split_once('@')
+    let Some(link) = store.exports().get(id) else {
+        if store.is_revoked_export(id) {
+            return Err(ApiError::forbidden(
+                "share_revoked",
+                "share link has been revoked",
+            ));
+        }
+        return Err(ApiError::not_found(
+            "share_not_found",
+            "share link does not exist",
+        ));
+    };
+    if !link.active() {
+        return Err(ApiError::forbidden(
+            "share_expired",
+            "share link has expired",
+        ));
+    }
+    if !app.allowed(&link.root.owner) {
+        return Err(ApiError::forbidden(
+            "share_owner_disabled",
+            "share owner account is disabled",
+        ));
+    }
+    let caller_subject = q["subject"].as_str();
+    match (link.subject.as_deref(), caller_subject) {
+        (None, None) => {}
+        (Some(_), None) => {
+            return Err(ApiError::unauthorized(
+                "share_auth_required",
+                "authenticated cross-site subject is required for restricted share",
+            ));
+        }
+        (expected, actual) if expected != actual => {
+            return Err(ApiError::forbidden(
+                "share_subject_mismatch",
+                "caller subject does not match share recipient",
+            ));
+        }
+        (Some(subject), Some(_)) => {
+            if subject
+                .split_once('@')
                 .is_none_or(|(_, site)| !peer::configured(site))
-        })
-    {
-        return Err(MISSING);
+            {
+                return Err(ApiError::forbidden(
+                    "share_peer_unconfigured",
+                    "cross-site peer for share subject is not configured",
+                ));
+            }
+        }
+        _ => {}
     }
-    let tail = q["tail"].as_str().ok_or(BAD)?;
-    if !tail.is_empty() && (!link.directory || !tail.starts_with('/')) {
-        return Err(MISSING);
+    let tail = q["tail"]
+        .as_str()
+        .ok_or_else(|| ApiError::bad_request("missing_tail", "tail path is required"))?;
+    if !tail.is_empty() {
+        if !link.directory {
+            return Err(ApiError::conflict(
+                "share_kind_conflict",
+                "cannot access subpath on a single-file share",
+            ));
+        }
+        if !tail.starts_with('/') {
+            return Err(ApiError::bad_request(
+                "invalid_tail",
+                "non-empty tail must start with '/'",
+            ));
+        }
     }
+    let anonymous = link.subject.is_none();
     match q.get("operation").and_then(Value::as_str) {
-        Some("download") if link.subject.is_none() => (),
+        // Explicit anonymous valid share link 200 verification path.
+        Some("download") if anonymous => (),
+        Some("download") => {
+            return Err(ApiError::forbidden(
+                "share_operation_forbidden",
+                "anonymous download is not permitted for restricted shares",
+            ));
+        }
         Some(op) if link.permits(op, tail) => (),
         // Earlier receivers only support read-only checks.
         None if matches!(link.rights(), "r--" | "r-x") => (),
-        _ => return Err(MISSING),
+        _ => {
+            return Err(ApiError::forbidden(
+                "share_operation_forbidden",
+                "operation is not permitted by this share link",
+            ));
+        }
     }
     let target = Resource {
         path: format!("{}{tail}", link.root.path),
         ..link.root.clone()
     };
     if !safe(&target.path) {
-        return Err(MISSING);
+        return Err(ApiError::bad_request(
+            "invalid_target_path",
+            "resolved target path is not allowed",
+        ));
     }
-    let can = |d| store.export_allowed(link, &target, d);
-    let allowed = match q["directory"].as_bool() {
-        Some(d) => can(d),
-        None => can(false) || can(true),
+    let check = match q["directory"].as_bool() {
+        Some(d) => store.check_export(link, &target, d),
+        None => match store.check_export(link, &target, false) {
+            Ok(()) => Ok(()),
+            Err(file_err) => match store.check_export(link, &target, true) {
+                Ok(()) => Ok(()),
+                Err(dir_err) => Err(pick_export_denial(file_err, dir_err)),
+            },
+        },
     };
-    if !allowed {
-        return Err(MISSING);
+    if let Err(denial) = check {
+        return Err(export_denial_error(denial));
     }
     if let Some(object) = &link.object {
         // Omit publisher identity entirely. An older receiver must never
         // substitute the live file for an immutable share.
         return Ok((
             target.owner.clone(),
-            json!({"path":target.path,"snapshot_size":object.size,"permissions":"r--"}),
+            json!({
+                "path": target.path,
+                "snapshot_size": object.size,
+                "permissions": "r--",
+                "anonymous": anonymous,
+            }),
+        ));
+    }
+    if q.get("node_online").and_then(Value::as_bool) == Some(false) {
+        return Err(ApiError::locked(
+            "node_offline",
+            "publisher node is offline and share has no offline snapshot",
         ));
     }
     let mut names = vec![];
     if let Some(entries) = q["entries"].as_array() {
-        if entries.len() > 4096 || !can(true) {
-            return Err(BAD);
+        if entries.len() > 4096 {
+            return Err(ApiError::bad_request(
+                "entries_limit_exceeded",
+                "entries list exceeds maximum of 4096 items",
+            ));
+        }
+        if let Err(denial) = store.check_export(link, &target, true) {
+            return Err(export_denial_error(denial));
         }
         for e in entries {
             let Some(n) = e["name"].as_str().filter(|n| component(n)) else {
@@ -666,7 +973,17 @@ pub(super) fn authorize(app: &App, q: &Value) -> Http<(String, Value)> {
     }
     Ok((
         target.owner.clone(),
-        json!({"owner_key":receiver_key(&target.owner),"device":target.device,"path":target.path,"names":names,"root":link.root.path,"permissions":link.rights(),"sha256":link.sha256}),
+        json!({
+            "owner_key": receiver_key(&target.owner),
+            "device": target.device,
+            "path": target.path,
+            "names": names,
+            "root": link.root.path,
+            "permissions": link.rights(),
+            "sha256": link.sha256,
+            "anonymous": anonymous,
+            "visibility": link.visibility,
+        }),
     ))
 }
 
@@ -676,19 +993,28 @@ pub(super) async fn internal(
     Json(q): Json<Value>,
 ) -> Response {
     if !app.verify_meter(&headers) {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return ApiError::unauthorized(
+            "meter_auth_failed",
+            "missing or invalid internal meter key",
+        )
+        .into_response();
     }
-    let result = match q["op"].as_str() {
+    let result: ApiResult<Value> = match q["op"].as_str() {
         Some("index") => index(&app),
-        Some("capture") => snapshot::capture(&app, &q),
-        Some("snapshot") => snapshot::read(&app, &q).await,
+        Some("capture") => snapshot::capture(&app, &q).map_err(ApiError::from),
+        Some("snapshot") => snapshot::read(&app, &q).await.map_err(ApiError::from),
         Some("incoming") => {
             tokio::task::spawn_blocking(move || inbound(&app, q["envelope"].clone()))
                 .await
-                .unwrap_or(Err(BUSY))
+                .unwrap_or_else(|_| {
+                    Err(ApiError::unavailable(
+                        "share_worker_unavailable",
+                        "share worker failed to execute request",
+                    ))
+                })
         }
         Some("check") => match authorize(&app, &q) {
-            Err(s) => Err(s),
+            Err(err) => Err(err),
             Ok((subject, info)) => {
                 let bytes = q["bytes"].as_u64().unwrap_or_default();
                 if bytes > 0 {
@@ -704,17 +1030,20 @@ pub(super) async fn internal(
                     .await
                     .status();
                     if !status.is_success() {
-                        return status.into_response();
+                        return ApiError::from(status).into_response();
                     }
                 }
                 Ok(info)
             }
         },
-        _ => Err(BAD),
+        _ => Err(ApiError::bad_request(
+            "invalid_op",
+            "unsupported share operation",
+        )),
     };
     match result {
         Ok(data) => Json(data).into_response(),
-        Err(s) => s.into_response(),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -878,5 +1207,50 @@ mod tests {
                 assert!(!link.permits(op, "/file"));
             }
         }
+    }
+
+    #[test]
+    fn export_denial_and_action_errors_map_to_distinct_status_codes() {
+        assert_eq!(
+            export_denial_error(store::ExportDenial::Locked).status,
+            StatusCode::LOCKED
+        );
+        assert_eq!(
+            export_denial_error(store::ExportDenial::Locked).code,
+            "resource_locked"
+        );
+        assert_eq!(
+            export_denial_error(store::ExportDenial::KindConflict).status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            export_denial_error(store::ExportDenial::KindConflict).code,
+            "share_kind_conflict"
+        );
+        assert_eq!(
+            export_denial_error(store::ExportDenial::Expired).status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            export_denial_error(store::ExportDenial::Expired).code,
+            "share_expired"
+        );
+        assert_eq!(
+            export_denial_error(store::ExportDenial::OutOfScope).status,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            pick_export_denial(
+                store::ExportDenial::KindConflict,
+                store::ExportDenial::Locked
+            ),
+            store::ExportDenial::Locked
+        );
+        let conflict = map_action_error("multiple shares, specify share_id".into());
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        assert_eq!(conflict.code, "ambiguous_share_revoke");
+        let locked = map_action_error("resource is password-locked".into());
+        assert_eq!(locked.status, StatusCode::LOCKED);
+        assert_eq!(locked.code, "resource_locked");
     }
 }
